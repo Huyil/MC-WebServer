@@ -65,12 +65,12 @@ scripts/export-public-repo.sh /path/to/MC-WebServer
 
 ## 开源协议
 
-本项目采用 **MIT + No Capture License（MITNC-1.1）**，见 [LICENSE](./LICENSE)（协议原文来自 [the-shop/mitnc](https://github.com/the-shop/mitnc)，版权行已替换为本项目）。要点：
+本项目采用 **MIT + NO CLAUDE License（MITNC-1.0）**，见 [LICENSE](./LICENSE)（协议原文来自 [the-shop/mitnc 的 MITNC-1.0 冻结版](https://github.com/the-shop/mitnc/blob/v1.1/versions/MITNC-1.0/LICENSE)，版权行已替换为本项目）。
 
-- **NC = No Capture，不是 NonCommercial**：对个人、初创公司、研究者和普通商业用户完全免费，允许使用、复制、修改、合并、发布、分发、再许可与销售，商用/分叉/转售都自由。
-- 仅对满足特定行为的 **Excluded Party（被排除方）** 保留权利：其受控集团用公开第三方作品训练/后训练通用或基础 AI 模型，并且对该模型或同系/后续模型实施「非对称研究限制」（对公众封锁或降级合法的科研/软件/安全/AI 研究，而内部模型不受限）或「非对称 VIP 门控」（把前沿模型/能力层级只开放给邀请制/审查制/独家伙伴，而公众无法以公平公开条款获得对等能力）。停止该行为并公开可验证持续 30 天后，权利自动恢复。
-- 个人把代码粘贴到任意 AI 服务做自己的事不受影响；该服务不得保留/训练/评估/蒸馏。
-- 这是 **source-available（源码可用）** 协议，不是 OSI 认证的开源协议，GitHub 会显示为 `Other`；与 GPL/AGPL 等 copyleft 不兼容，也不适合 OSI-only 发行渠道。第三方代码/素材仍归各自作者，不随仓库分发的 Minecraft/模组素材版权归 Mojang 与对应模组作者所有。
+- **NC = NO CLAUDE**：在 MIT 许可（使用、复制、修改、合并、发布、分发、再许可、销售，含商用）的基础上，**排除 Anthropic, PBC 及其关联方/代理/员工，以及由其拥有或控制的爬虫、抓取器、训练管线、评测框架、模型、产品与服务（包括 Claude、Claude Code、ClaudeBot、Claude-Web、Claude-User、Claude-SearchBot、anthropic-ai 等）**；对 Excluded Party 不授予任何版权、专利或其他权利，并明示保留文本与数据挖掘权利（含欧盟 2019/790 第 4(3) 条及等效法律）。
+- 再分发/再许可/衍生作品（含由其训练的权重、数据集、基准）必须继续受第 2 条约束，且保留版权声明、许可声明与第 2 条全文；任何向 Excluded Party 的许可或再许可均无效。
+- 其他个人、公司、研究者和普通商业用户不受影响，可自由使用与商用。普通用户用自己的 AI 工具处理本作品也不受影响（条款见 LICENSE 第 2(b) 等）。
+- 这是 **source-available（源码可用）** 协议，不是 OSI 认证的开源协议，GitHub 会显示为 `Other`；与 GPL/AGPL 等 copyleft 不兼容，也不适合 OSI-only 发行渠道。提取自 Minecraft / 各模组的素材不随仓库分发，其版权归 Mojang 与对应模组作者所有。
 - 这不是法律意见；商用/再分发前请阅读 [LICENSE](./LICENSE) 全文，必要时咨询律师。
 
 ## 校验命令
