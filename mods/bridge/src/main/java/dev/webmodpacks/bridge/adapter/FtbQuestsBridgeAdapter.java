@@ -1001,7 +1001,26 @@ public class FtbQuestsBridgeAdapter {
             return;
         } catch (Throwable ignored) {}
         if (!player.getInventory().add(stack)) {
-            player.drop(stack, false);
+            // Unified web backpack: overflow goes into the ender-chest part before dropping.
+            var ender = player.getEnderChestInventory();
+            for (int i = 0; i < ender.getContainerSize() && !stack.isEmpty(); i++) {
+                ItemStack cur = ender.getItem(i);
+                if (!cur.isEmpty() && ItemStack.isSameItemSameComponents(cur, stack) && cur.getCount() < cur.getMaxStackSize()) {
+                    int add = Math.min(cur.getMaxStackSize() - cur.getCount(), stack.getCount());
+                    cur.grow(add);
+                    ender.setItem(i, cur);
+                    stack.shrink(add);
+                }
+            }
+            int maxStack = Math.max(1, stack.getMaxStackSize());
+            for (int i = 0; i < ender.getContainerSize() && !stack.isEmpty(); i++) {
+                if (ender.getItem(i).isEmpty()) {
+                    int put = Math.min(maxStack, stack.getCount());
+                    ender.setItem(i, stack.copyWithCount(put));
+                    stack.shrink(put);
+                }
+            }
+            if (!stack.isEmpty()) player.drop(stack, false);
         }
     }
 

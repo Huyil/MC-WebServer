@@ -13,6 +13,7 @@ import {
 } from '../store/gameStore';
 import { soundManager } from '../lib/sounds';
 import { PlayerHeadAvatar } from './PlayerHeadAvatar';
+import { getUiModePreference, setUiModePreference, type UiModePreference } from '../lib/mobile-input';
 
 interface AccountMenuProps {
   open: boolean;
@@ -35,6 +36,8 @@ export function AccountMenu({ open, onOpenChange }: AccountMenuProps) {
   const logout = useGameStore((s) => s.logout);
   const togglePanel = useGameStore((s) => s.togglePanel);
 
+  const uiRenderMode = useGameStore((s) => s.uiRenderMode);
+  const setUiRenderMode = useGameStore((s) => s.setUiRenderMode);
   const worldRadius = useGameStore((s) => s.worldRadius);
   const setWorldRadius = useGameStore((s) => s.setWorldRadius);
   const showGhostPreview = useGameStore((s) => s.showGhostPreview);
@@ -70,6 +73,13 @@ export function AccountMenu({ open, onOpenChange }: AccountMenuProps) {
 
   const [refreshing, setRefreshing] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
+  const [uiModePref, setUiModePref] = useState<UiModePreference>(() => getUiModePreference());
+  const chooseUiMode = (mode: UiModePreference) => {
+    if (mode === uiModePref) return;
+    setUiModePreference(mode);
+    setUiModePref(mode);
+    window.setTimeout(() => window.location.reload(), 80);
+  };
   // Text drafts for the manual FPS inputs (committed on blur / Enter).
   const [kineticFpsInput, setKineticFpsInput] = useState(String(kineticFps));
   const [backgroundFpsInput, setBackgroundFpsInput] = useState(String(backgroundFps));
@@ -514,6 +524,55 @@ export function AccountMenu({ open, onOpenChange }: AccountMenuProps) {
               >
                 +
               </button>
+            </div>
+
+            <div
+              className="icon-scale-row ui-mode-pref-row"
+              title="强制选择机器/容器界面渲染方式：原版渲染（MC 原版纹理 GUI，顶部滑条可调像素倍率）/ 框架 UI（Web 自绘交互面板）"
+            >
+              <span className="radius-label">界面渲染</span>
+              <div className="ui-mode-seg" role="group" aria-label="界面渲染模式">
+                <button
+                  type="button"
+                  className={`mini-btn ${uiRenderMode === 'vanilla' ? 'accent' : ''}`}
+                  aria-pressed={uiRenderMode === 'vanilla'}
+                  onClick={() => setUiRenderMode('vanilla')}
+                >
+                  原版
+                </button>
+                <button
+                  type="button"
+                  className={`mini-btn ${uiRenderMode === 'real' ? 'accent' : ''}`}
+                  aria-pressed={uiRenderMode === 'real'}
+                  onClick={() => setUiRenderMode('real')}
+                >
+                  框架
+                </button>
+              </div>
+            </div>
+
+            <div
+              className="icon-scale-row ui-mode-pref-row"
+              title="强制选择触控/设备模式：自动跟随设备 / 手机模式（触控操作）/ 电脑模式（桌面操作）。切换后会自动刷新页面"
+            >
+              <span className="radius-label">触控模式</span>
+              <div className="ui-mode-seg" role="group" aria-label="触控模式">
+                {([
+                  ['auto', '自动'],
+                  ['mobile', '手机'],
+                  ['desktop', '电脑'],
+                ] as const).map(([mode, label]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    className={`mini-btn ${uiModePref === mode ? 'accent' : ''}`}
+                    aria-pressed={uiModePref === mode}
+                    onClick={() => chooseUiMode(mode)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div

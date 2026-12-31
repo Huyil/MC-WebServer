@@ -118,7 +118,8 @@ docs/                            gui-layouts.md（Mekanism/AE2/Flux GUI 坐标�
 - 会话：每个网页生成 guest 身份（`guest.ts`），RPC 帧携带 `sessionId`。`auth.login`（皮肤站账号密码）或 `auth.restore`（accessToken/clientToken/uuid/name）把会话绑定到真实账号；登录后由 `PlayerContextService` 的 FakePlayer/背包存档代表玩家，未登录只能观察者浏览。
 - 世界：`world.snapshot {radius,centerX,centerZ,dimension}`（radius 8..256，默认 64）返回调色板方块数组 + `blockEntities`（含 `extra` 运行时数据）+ 实体/掉落物；`world.delta` 推送变更（`changes:[{x,y,z,state,blockEntity}]`，`revision` 递增）。`WorldBridgeService.tickViewportSync` 每 tick 扫描两层、每 10 tick 处理 hot zone/批量 flush；**tracked animation BE（Create 冲压机/搅拌器、Oritech、AE2 铭刻器）在快照前登记到 `vp.trackedAnimBeStates`，每 2 tick 采样并在键变化时立即 flush**（冲压机 256 RPM 时一个工作行程只有 8 tick，不能按 0.5 s 采样）。
 - 乐观更新：`worldPrediction.ts`/`miningPrediction.ts` 先本地预测破坏/放置（草秒破、连锁多目标裂纹、连续挖），服务端 delta/revision 回来后对账；`gameStore` 的 `breakBlock/placeBlock/smartRightClick` 是入口。
-- 合成/拾取：`RecipeBridgeService` 合成前 `canFitAll` 预检，满背包直接报错不扣材料；`WorldBridgeService.pickupItems` 逐堆验证实际入包数量，满时保留掉落物并返回 `inventoryFull/message`。
+- **统一 Web 背包（63 格，2026-12-31）**：网页背包 = 原版主背包 36 格（快捷栏 0..8 + 背包 9..35）+ 玩家末影箱 27 格（统一槽位 36..62），**前端不做区分**，`PlayerState.slots` 固定返回 63 项，`inventory` 聚合包含两部分；`WorkbenchDock` 平铺背包把 36..62 与主背包同样合并显示，标题显示 `已用/63 格`。桥接 `PlayerContextService` 提供 `getInventoryItem/setInventoryItem`（0..35 主背包，36..62 `player.getEnderChestInventory()`），`insertNoDrop` 按 快捷栏→主背包→末影箱 的顺序合并/填空（满 63 格才丢弃/保留），`canFitAll` 用脱离的 `SimpleContainer` 模拟末影箱不污染真实数据；`countItem/consumeItem/giveItem/setHotbarSlot/pickBlock/dropItem/normalizeHotbarUnique/moveHotbarStackToBackpack` 以及容器传输、AE2 样板转移、Create 过滤源槽、FTB 奖励发放都已覆盖 36..62。持久化：`PlayerInventoryStore` 在同一 `world/webmodpacks/players/<uuid>.dat` 写入 `EnderItems`（原版 `createTag/fromTag`），随登录加载/周期保存/退出保存；末影箱内容与主背包同一存档、同一背包语义，不另建仓库。
+- 合成/拾取：`RecipeBridgeService` 合成前 `canFitAll` 预检（现覆盖 63 格），满背包直接报错不扣材料；`WorldBridgeService.pickupItems` 逐堆验证实际入包数量（`countItem` 含末影箱），满时保留掉落物并返回 `inventoryFull/message`；`WorldBridgeService.countAllItems/countMatchingItems` 的连锁掉落校验同样含末影箱。
 - 方块交互：`world.use` 先探测 Create 过滤面板/容器 GUI（`containerService.buildMenuState`），`MachineModal` 展示容器槽；工作盆等“容器+过滤”双用途机器把过滤面板内嵌在容器窗口旁（`createFilterEmbedded`）。
 - 拖拽：`itemDrag.ts` 用 `elementFromPoint(...).closest('[data-drop-zone]')` 命中顶层 drop zone；`WorkbenchDock` 注册 `inventory` 区（快捷栏拖回背包=清空快捷栏），`MachineModal` 注册机器槽，`CreateFilterModal` 每个过滤槽注册自己的 `data-drop-zone`（优先级高于外层背包区）。
 - Create 过滤：`CreateFilterBridgeAdapter` 处理漏斗/智能溜槽/工作盆/手持列表过滤等（RPC `create.filterGet/filterSet/filterItemGet/filterItemSet`）。槽内可幽灵复制普通物品；FilterItem 安装按服务端规则消耗/返还。
@@ -218,7 +219,7 @@ cd /mnt/d/Code/web-modpacks/apps/gateway && npx tsx src/cli-deploy-mod.ts --inst
 
 ### 挖掘 / 交互 / 合成 / 拾取
 - 裂纹用 `minecraft:block/destroy_stage_0..9` 真实贴图；连锁所有目标都显示裂纹；草等 `instantBreak` 秒破；长按连续挖（`scheduleAutoContinue`）；本地预测+服务端 revision 对账降低破坏/放置延迟。
-- 快捷栏清空：拖快捷栏物品到背包区或右键 → `player.setHotbarSlot(slot,null)` 把整堆移入背包（先合并部分堆叠，再填空位，溢出留在原槽），客户端校验返回槽为空否则报错。
+- 快捷栏清空：拖快捷栏物品到背包区或右键 → `player.setHotbarSlot(slot,null)` 把整堆移入背包（先合并部分堆叠，再填主背包空位，再填末影箱 36..62，溢出留在原槽），客户端校验返回槽为空否则报错。
 - 连锁掉落：逐目标校验入包（`[Ultimine]` 日志：targets/broken/movedStacks/invItemsBefore/invItemsAfter/leftover…），只有验证入包后才丢弃掉落物实体，否则留在世界。
 - 合成/拾取满背包：`canFitAll` 预检 → 报错不消耗；`pickupItems` 验证插入，满时 `inventoryFull:true`+message 且保留实体；实测有空间时正常合并入包。合成/掉落溢出在站立位置生成实体（站立维度）。
 - AE2 线缆/部件放置（2026-12-31 修复）：`WorldBridgeService.useAe2PartOn` 正常 `stack.useOn` 失败后**总是**用 null-player 上下文重试，再失败走 `placeAe2PartDirect`（反射 AE2 19.2.17：`CableBusBlock.getStateForPlacement` 建/取 `IPartHost` → `addPart` → 碰撞检查失败回滚 → 导入设置 → 播放声 → 生存扣 1）。失败错误带 `normalErr/bypass/direct/mayInteractClicked/mayInteractTarget/hit/loc` 诊断。**目标格若被掉落物等实体占据，AE2 碰撞检查会判定 obstructed，需先清理**。已在基地认领区块实测 `ae2:white_smart_cable` 放置成功为 `ae2:cable_bus` 并拆除恢复空气。

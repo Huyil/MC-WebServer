@@ -7,7 +7,7 @@ import { DragGhostOverlay } from './components/DragGhostOverlay';
 import { AccountMenu } from './components/AccountMenu';
 import { StatusHud } from './components/StatusHud';
 import { getLocalizedNameFromMap } from './lib/i18n';
-import { JeiPanel, JeiRecipePopover } from './panels/JeiPanel';
+import { JeiPanel, JeiRecipePopover, mobileJeiRegionWidth } from './panels/JeiPanel';
 import { WorkbenchDock } from './panels/WorkbenchDock';
 import { DropsWidget } from './panels/DropsWidget';
 import { MachineModal } from './panels/MachineModal';
@@ -56,6 +56,7 @@ export function App() {
   const logErrorCount = clientLogs.reduce((n, l) => n + (l.level === 'error' ? 1 : 0), 0);
   const toasts = useGameStore((s) => s.toasts);
   const mobileTouchUi = isMobileBrowser();
+  const [viewportWidth, setViewportWidth] = useState(() => (typeof window === 'undefined' ? 0 : window.innerWidth));
 
   const togglePanel = useGameStore((s) => s.togglePanel);
   const toggleUiRenderMode = useGameStore((s) => s.toggleUiRenderMode);
@@ -70,6 +71,16 @@ export function App() {
   useEffect(() => {
     void init();
   }, [init]);
+
+  useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    window.addEventListener('orientationchange', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('orientationchange', onResize);
+    };
+  }, []);
 
   // Disable browser native context menu everywhere in the web client
   useEffect(() => {
@@ -273,6 +284,7 @@ export function App() {
             '--clip-right': `${ui.jei && !mobileTouchUi ? Math.round(340 * uiScale) : 0}px`,
             // Phones keep the 3D viewport fixed while the backpack drawer overlays it.
             '--clip-bottom': `${mobileTouchUi ? 46 : Math.round((ui.workbenchDock ? 238 : 46) * uiScale)}px`,
+            '--mobile-jei-width': `${mobileJeiRegionWidth(viewportWidth)}px`,
           } as React.CSSProperties
         }
       >

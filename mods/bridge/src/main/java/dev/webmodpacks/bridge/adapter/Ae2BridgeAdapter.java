@@ -1618,17 +1618,17 @@ public class Ae2BridgeAdapter {
         if (dst == null) throw new IllegalStateException("未找到指定的样板供应器: " + providerId);
 
         if ("to_provider".equals(direction)) {
-            net.minecraft.world.entity.player.Inventory inv = player.getInventory();
             int prefSlot = params.has("playerSlot") && !params.get("playerSlot").isJsonNull()
                 ? params.get("playerSlot").getAsInt() : -1;
             int found = -1;
-            if (prefSlot >= 0 && prefSlot < 36 && Ae2PatternMetadata.isEncodedPattern(inv.getItem(prefSlot))) {
+            if (prefSlot >= 0 && prefSlot < PlayerContextService.TOTAL_INVENTORY_SLOTS
+                && Ae2PatternMetadata.isEncodedPattern(playerService.getInventoryItem(player, prefSlot))) {
                 found = prefSlot;
             } else {
                 String wantedId = params.has("itemId") && !params.get("itemId").isJsonNull()
                     ? params.get("itemId").getAsString() : null;
-                for (int i = 0; i < 36; i++) {
-                    ItemStack st = inv.getItem(i);
+                for (int i = 0; i < PlayerContextService.TOTAL_INVENTORY_SLOTS; i++) {
+                    ItemStack st = playerService.getInventoryItem(player, i);
                     if (Ae2PatternMetadata.isEncodedPattern(st)) {
                         if (wantedId == null || wantedId.equals(BuiltInRegistries.ITEM.getKey(st.getItem()).toString())) {
                             found = i;
@@ -1638,11 +1638,11 @@ public class Ae2BridgeAdapter {
                 }
             }
             if (found < 0) throw new IllegalStateException("背包中没有可放入的已编码样板");
-            ItemStack st = inv.getItem(found);
+            ItemStack st = playerService.getInventoryItem(player, found);
             int placedSlot = insertIntoInternalInv(dst.patternInv, st.copyWithCount(1), slotIndex);
             if (placedSlot < 0) throw new IllegalStateException("目标样板供应器槽位已满或无法接收该样板");
             st.shrink(1);
-            if (st.isEmpty()) inv.setItem(found, ItemStack.EMPTY);
+            if (st.isEmpty()) playerService.setInventoryItem(player, found, ItemStack.EMPTY);
             savePatternHost(dst.host);
         } else if ("to_player".equals(direction)) {
             ItemStack extracted = extractFromInternalInv(dst.patternInv, slotIndex);

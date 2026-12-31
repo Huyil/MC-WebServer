@@ -52,7 +52,7 @@ export interface PlayerState {
   hotbar: Array<string | null>;
   /** Aggregated inventory counts by item ID for fast UI & crafting */
   inventory: Record<string, number>;
-  /** Full 36-slot view when available from live server */
+  /** Unified web backpack view when available from live server: slots 0..35 main inventory + 36..62 ender chest (same storage, no distinction) */
   slots?: Array<ItemStack | null>;
   dimension: string;
   position: { x: number; y: number; z: number };

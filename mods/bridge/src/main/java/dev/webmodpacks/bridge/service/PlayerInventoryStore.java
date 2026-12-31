@@ -18,8 +18,9 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Persists Web FakePlayer inventories, selected hotbar slot, and XP to compressed NBT
- * under `<world>/webmodpacks/players/<accountUuid>.dat` with atomic temp-file swaps.
+ * Persists Web FakePlayer inventories, selected hotbar slot, XP and the ender chest (the extra
+ * 27 unified backpack slots) to compressed NBT under `<world>/webmodpacks/players/<accountUuid>.dat`
+ * with atomic temp-file swaps.
  */
 public class PlayerInventoryStore {
     private final Path dir;
@@ -44,6 +45,11 @@ public class PlayerInventoryStore {
             if (root.contains("Inventory", Tag.TAG_LIST)) {
                 ListTag invTag = root.getList("Inventory", Tag.TAG_COMPOUND);
                 player.getInventory().load(invTag);
+            }
+            // Unified web backpack: the player's vanilla ender chest (27 slots) is persisted alongside the main inventory.
+            if (root.contains("EnderItems", Tag.TAG_LIST)) {
+                ListTag enderTag = root.getList("EnderItems", Tag.TAG_COMPOUND);
+                player.getEnderChestInventory().fromTag(enderTag, player.level().registryAccess());
             }
             if (root.contains("SelectedItemSlot", Tag.TAG_INT)) {
                 int slot = root.getInt("SelectedItemSlot");
@@ -72,6 +78,8 @@ public class PlayerInventoryStore {
             ListTag invTag = new ListTag();
             player.getInventory().save(invTag);
             root.put("Inventory", invTag);
+            // Persist the ender chest as the extra 27 slots of the unified web backpack (same NBT key vanilla uses).
+            root.put("EnderItems", player.getEnderChestInventory().createTag(player.level().registryAccess()));
             root.putInt("SelectedItemSlot", player.getInventory().selected);
             root.putInt("XpLevel", player.experienceLevel);
             root.putFloat("XpProgress", player.experienceProgress);

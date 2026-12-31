@@ -213,6 +213,8 @@ export function WorkbenchDock() {
     window.addEventListener('pointercancel', onEnd);
   };
 
+  const usedSlots = player?.slots ? player.slots.reduce((n, st) => n + (st && st.count > 0 ? 1 : 0), 0) : 0;
+  const totalSlots = player?.slots && player.slots.length > 0 ? player.slots.length : 36;
   const hasGhost = grid.some((s) => s?.ghost);
   const rawGrid = useMemo(() => grid.map((s) => (s ? s.itemId : null)), [grid]);
   const canCraft = Boolean(!hasGhost && craftPreview?.matched && craftPreview.canCraft && craftPreview.output);
@@ -303,7 +305,7 @@ export function WorkbenchDock() {
           <div className="dock-workbench">
             <div className="dock-section-head">
               <span className="dock-section-title">内置 3×3 工作台（拖拽 / JEI 填充）</span>
-              <button className="mini-btn" onClick={clearGrid}>
+              <button className="mini-btn mobile-craft-clear" onClick={clearGrid}>
                 清空
               </button>
               {mobileTouch && (
@@ -541,7 +543,7 @@ export function WorkbenchDock() {
           >
             <div className="dock-section-head">
               <span className="dock-section-title">
-                平铺背包 ({invEntries.length} 种 · Lv.{player.xpLevel})
+                平铺背包 ({invEntries.length} 种 · {usedSlots}/{totalSlots} 格 · Lv.{player.xpLevel})
                 {hasOpenMachine ? ' · 可拖拽/Shift+左键至上方机器' : ''}
                 {hotbarDragSlot !== null ? (
                   <span style={{ color: 'var(--danger)', marginLeft: 6 }}>

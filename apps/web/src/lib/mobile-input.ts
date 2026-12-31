@@ -31,6 +31,25 @@ export interface MobileTouchControlBridge {
   setObserveLatched: (latched: boolean) => void;
 }
 
+export type UiModePreference = 'auto' | 'mobile' | 'desktop';
+
+const UI_MODE_PREF_KEY = 'wmp_ui_mode_v1';
+
+export function getUiModePreference(): UiModePreference {
+  try {
+    const raw = window.localStorage.getItem(UI_MODE_PREF_KEY);
+    if (raw === 'mobile' || raw === 'desktop') return raw;
+  } catch {}
+  return 'auto';
+}
+
+export function setUiModePreference(mode: UiModePreference): void {
+  try {
+    if (mode === 'auto') window.localStorage.removeItem(UI_MODE_PREF_KEY);
+    else window.localStorage.setItem(UI_MODE_PREF_KEY, mode);
+  } catch {}
+}
+
 export function isMobileBrowser(): boolean {
   if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
   try {
@@ -38,6 +57,9 @@ export function isMobileBrowser(): boolean {
     if (forced === '1') return true;
     if (forced === '0') return false;
   } catch {}
+  const pref = getUiModePreference();
+  if (pref === 'mobile') return true;
+  if (pref === 'desktop') return false;
 
   const ua = navigator.userAgent || '';
   const uaMobile = /Android|iPhone|iPad|iPod|Mobile|HarmonyOS|OpenHarmony|Windows Phone|BlackBerry|Opera Mini|IEMobile/i.test(ua);

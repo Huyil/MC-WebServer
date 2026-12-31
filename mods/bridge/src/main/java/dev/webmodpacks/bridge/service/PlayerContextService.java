@@ -20,6 +20,8 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.Container;
+import net.minecraft.world.SimpleContainer;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.food.FoodProperties;
 import net.minecraft.world.item.Item;
@@ -52,6 +54,13 @@ public class PlayerContextService {
     private final SessionManager sessionManager;
     private final PlayerInventoryStore inventoryStore;
     private final Map<UUID, ServerPlayer> activeExecutors = new ConcurrentHashMap<>();
+
+    /** Main inventory (hotbar 0..8 + backpack 9..35). */
+    public static final int MAIN_INVENTORY_SLOTS = 36;
+    /** Vanilla ender chest storage exposed to the web client as part of the same unified backpack. */
+    public static final int ENDER_INVENTORY_SLOTS = 27;
+    /** Unified web backpack: 0..35 main inventory + 36..62 ender chest slots. */
+    public static final int TOTAL_INVENTORY_SLOTS = MAIN_INVENTORY_SLOTS + ENDER_INVENTORY_SLOTS;
 
     private WebSessionContext s() {
         return sessionManager.current();
@@ -135,6 +144,61 @@ public class PlayerContextService {
         }
         for (int i = 9; i < 36; i++) inv.setItem(i, ItemStack.EMPTY);
         inv.selected = Math.max(0, Math.min(8, ctx.selectedHotbar));
+    }
+
+    private static Container enderChestFor(Inventory inv) {
+        if (inv != null && inv.player instanceof ServerPlayer sp && inv == sp.getInventory()) {
+            return sp.getEnderChestInventory();
+        }
+        return null;
+    }
+
+    /** Reads a unified web backpack slot (0..35 main inventory, 36..62 ender chest). */
+    public ItemStack getInventoryItem(ServerPlayer player, int slot) {
+        if (player == null || slot < 0) return ItemStack.EMPTY;
+        if (slot < MAIN_INVENTORY_SLOTS) return player.getInventory().getItem(slot);
+        Container ender = player.getEnderChestInventory();
+        int e = slot - MAIN_INVENTORY_SLOTS;
+        if (ender != null && e < ender.getContainerSize()) return ender.getItem(e);
+        return ItemStack.EMPTY;
+    }
+
+    /** Writes a unified web backpack slot (0..35 main inventory, 36..62 ender chest). */
+    public void setInventoryItem(ServerPlayer player, int slot, ItemStack stack) {
+        if (player == null || slot < 0) return;
+        ItemStack value = stack == null || stack.isEmpty() ? ItemStack.EMPTY : stack;
+        if (slot < MAIN_INVENTORY_SLOTS) {
+            player.getInventory().setItem(slot, value);
+            return;
+        }
+        Container ender = player.getEnderChestInventory();
+        int e = slot - MAIN_INVENTORY_SLOTS;
+        if (ender != null && e < ender.getContainerSize()) {
+            ender.setItem(e, value);
+        }
+    }
+
+    private static ItemStack unifiedGet(Inventory inv, Container ender, int slot) {
+        if (slot < MAIN_INVENTORY_SLOTS) return inv.getItem(slot);
+        int e = slot - MAIN_INVENTORY_SLOTS;
+        if (ender != null && e >= 0 && e < ender.getContainerSize()) return ender.getItem(e);
+        return ItemStack.EMPTY;
+    }
+
+    private static void unifiedSet(Inventory inv, Container ender, int slot, ItemStack stack) {
+        ItemStack value = stack == null || stack.isEmpty() ? ItemStack.EMPTY : stack;
+        if (slot < MAIN_INVENTORY_SLOTS) {
+            inv.setItem(slot, value);
+            return;
+        }
+        int e = slot - MAIN_INVENTORY_SLOTS;
+        if (ender != null && e >= 0 && e < ender.getContainerSize()) {
+            ender.setItem(e, value);
+        }
+    }
+
+    private static int unifiedSlotCount(Container ender) {
+        return MAIN_INVENTORY_SLOTS + (ender != null ? ender.getContainerSize() : 0);
     }
 
     public int getSelectedHotbar() {
@@ -450,8 +514,8 @@ public class PlayerContextService {
             }
             Map<String, Integer> counts = new LinkedHashMap<>();
             JsonArray slots = new JsonArray();
-            for (int i = 0; i < 36; i++) {
-                ItemStack st = guestInv.getItem(i);
+            for (int i = 0; i < TOTAL_INVENTORY_SLOTS; i++) {
+                ItemStack st = getInventoryItem(guestPlayer, i);
                 if (st.isEmpty()) {
                     slots.add(JsonNull.INSTANCE);
                 } else {
@@ -513,8 +577,8 @@ public class PlayerContextService {
 
         Map<String, Integer> counts = new LinkedHashMap<>();
         JsonArray slots = new JsonArray();
-        for (int i = 0; i < 36; i++) {
-            ItemStack st = inv.getItem(i);
+        for (int i = 0; i < TOTAL_INVENTORY_SLOTS; i++) {
+            ItemStack st = getInventoryItem(player, i);
             if (st.isEmpty()) {
                 slots.add(JsonNull.INSTANCE);
             } else {
@@ -734,6 +798,8 @@ public class PlayerContextService {
      * stacks, then moved into empty backpack slots so no items are ever lost.
      */
     public void normalizeHotbarUnique(Inventory inv) {
+        Container ender = enderChestFor(inv);
+        int total = unifiedSlotCount(ender);
         Map<String, Integer> seenHotbar = new HashMap<>();
         for (int h = 0; h < 9; h++) {
             ItemStack st = inv.getItem(h);
@@ -757,13 +823,13 @@ public class PlayerContextService {
                 }
                 inv.setItem(h, st);
             }
-            // 2. Try merging into partial matching stacks in backpack (9..35)
-            for (int bp = 9; bp < 36 && !st.isEmpty(); bp++) {
-                ItemStack cur = inv.getItem(bp);
+            // 2. Try merging into partial matching stacks in backpack (9..35) then ender chest (36..62)
+            for (int bp = 9; bp < total && !st.isEmpty(); bp++) {
+                ItemStack cur = unifiedGet(inv, ender, bp);
                 if (!cur.isEmpty() && ItemStack.isSameItemSameComponents(cur, st) && cur.getCount() < cur.getMaxStackSize()) {
                     int add = Math.min(cur.getMaxStackSize() - cur.getCount(), st.getCount());
                     cur.grow(add);
-                    inv.setItem(bp, cur);
+                    unifiedSet(inv, ender, bp, cur);
                     st.shrink(add);
                 }
             }
@@ -772,35 +838,39 @@ public class PlayerContextService {
                 continue;
             }
             inv.setItem(h, st);
-            // 3. Move remainder to first empty backpack slot (9..35)
-            for (int bp = 9; bp < 36; bp++) {
-                if (inv.getItem(bp).isEmpty()) {
-                    inv.setItem(bp, st.copy());
+            // 3. Move remainder to first empty backpack slot (9..35) or ender slot (36..62)
+            for (int bp = 9; bp < total; bp++) {
+                if (unifiedGet(inv, ender, bp).isEmpty()) {
+                    unifiedSet(inv, ender, bp, st.copy());
                     inv.setItem(h, ItemStack.EMPTY);
                     break;
                 }
             }
-            // 4. If backpack is completely full, keep remainder in slot h so nothing is lost.
+            // 4. If all 63 slots are completely full, keep remainder in slot h so nothing is lost.
         }
     }
 
     public void insertNoDrop(Inventory inv, ItemStack stack, boolean hotbarFirst) {
+        // The web backpack is unified: main inventory 0..35 plus the player's ender chest 36..62.
+        insertNoDrop(inv, enderChestFor(inv), stack, hotbarFirst);
+    }
+
+    private void insertNoDrop(Inventory inv, Container ender, ItemStack stack, boolean hotbarFirst) {
         if (stack.isEmpty()) return;
-        int firstStart = hotbarFirst ? 0 : 9;
-        int firstEnd = hotbarFirst ? 9 : 36;
-        int secondStart = hotbarFirst ? 9 : 0;
-        int secondEnd = hotbarFirst ? 36 : 9;
-        // 1. Merge into matching partial stacks (hotbarFirst controls merge priority)
-        for (int pass = 0; pass < 2 && !stack.isEmpty(); pass++) {
-            int start = pass == 0 ? firstStart : secondStart;
-            int end = pass == 0 ? firstEnd : secondEnd;
-            for (int i = start; i < end && !stack.isEmpty(); i++) {
-                ItemStack cur = inv.getItem(i);
+        int total = unifiedSlotCount(ender);
+        // Merge order: hotbar-first prefers hotbar, backpack, ender chest; otherwise backpack, ender, hotbar.
+        int[][] ranges = hotbarFirst
+            ? new int[][]{{0, 9}, {9, MAIN_INVENTORY_SLOTS}, {MAIN_INVENTORY_SLOTS, total}}
+            : new int[][]{{9, MAIN_INVENTORY_SLOTS}, {MAIN_INVENTORY_SLOTS, total}, {0, 9}};
+        // 1. Merge into matching partial stacks in priority order.
+        for (int[] range : ranges) {
+            for (int i = range[0]; i < range[1] && !stack.isEmpty(); i++) {
+                ItemStack cur = unifiedGet(inv, ender, i);
                 if (!cur.isEmpty() && ItemStack.isSameItemSameComponents(cur, stack) && cur.getCount() < cur.getMaxStackSize()) {
                     int add = Math.min(cur.getMaxStackSize() - cur.getCount(), stack.getCount());
                     cur.grow(add);
                     // Write back explicitly so insertion never depends on getItem() returning a live reference.
-                    inv.setItem(i, cur);
+                    unifiedSet(inv, ender, i, cur);
                     stack.shrink(add);
                 }
             }
@@ -818,15 +888,15 @@ public class PlayerContextService {
                 }
             }
         }
-        // Overflow stacks go into backpack (9..35) first
-        for (int bp = 9; bp < 36 && !stack.isEmpty(); bp++) {
-            if (inv.getItem(bp).isEmpty()) {
+        // Overflow stacks go into backpack (9..35) first, then the ender chest part (36..62).
+        for (int bp = 9; bp < total && !stack.isEmpty(); bp++) {
+            if (unifiedGet(inv, ender, bp).isEmpty()) {
                 int put = Math.min(maxStack, stack.getCount());
-                inv.setItem(bp, stack.copyWithCount(put));
+                unifiedSet(inv, ender, bp, stack.copyWithCount(put));
                 stack.shrink(put);
             }
         }
-        // Only if ALL backpack slots (9..35) are completely full, fall back to any remaining empty hotbar slot
+        // Only if ALL 63 slots (main backpack + ender) are completely full, fall back to any remaining empty hotbar slot
         for (int h = 0; h < 9 && !stack.isEmpty(); h++) {
             if (inv.getItem(h).isEmpty()) {
                 int put = Math.min(maxStack, stack.getCount());
@@ -905,9 +975,9 @@ public class PlayerContextService {
             }
         }
 
-        // 2. Present in backpack (9..35)? Swap to empty hotbar slot or current selectedHotbar.
-        for (int i = 9; i < 36; i++) {
-            ItemStack st = inv.getItem(i);
+        // 2. Present in backpack (9..62, including the unified ender-chest slots)? Swap to empty hotbar slot or current selectedHotbar.
+        for (int i = 9; i < TOTAL_INVENTORY_SLOTS; i++) {
+            ItemStack st = getInventoryItem(player, i);
             if (!st.isEmpty() && BuiltInRegistries.ITEM.getKey(st.getItem()).toString().equals(itemId)) {
                 int target = ctx.selectedHotbar;
                 for (int h = 0; h < 9; h++) {
@@ -918,7 +988,7 @@ public class PlayerContextService {
                 }
                 ItemStack displaced = inv.getItem(target);
                 inv.setItem(target, st);
-                inv.setItem(i, displaced);
+                setInventoryItem(player, i, displaced);
                 ctx.selectedHotbar = target;
                 inv.selected = target;
                 return getPlayerStateJson();
@@ -992,13 +1062,13 @@ public class PlayerContextService {
         }
 
         int remaining = reqCount;
-        for (int i = 0; i < 36 && remaining > 0; i++) {
-            ItemStack st = inv.getItem(i);
+        for (int i = 0; i < TOTAL_INVENTORY_SLOTS && remaining > 0; i++) {
+            ItemStack st = getInventoryItem(player, i);
             if (!st.isEmpty() && BuiltInRegistries.ITEM.getKey(st.getItem()).toString().equals(itemId)) {
                 int take = Math.min(remaining, st.getCount());
                 ItemStack dropped = st.copyWithCount(take);
                 st.shrink(take);
-                if (st.isEmpty()) inv.setItem(i, ItemStack.EMPTY);
+                if (st.isEmpty()) setInventoryItem(player, i, ItemStack.EMPTY);
                 remaining -= take;
 
                 var entity = new net.minecraft.world.entity.item.ItemEntity(level, dx, dy, dz, dropped);
@@ -1049,13 +1119,13 @@ public class PlayerContextService {
             }
         }
 
-        // 2. Otherwise swap matching stack from backpack (9..35) into the target hotbar slot
-        for (int i = 9; i < 36; i++) {
-            ItemStack st = inv.getItem(i);
+        // 2. Otherwise swap matching stack from backpack (9..35) or ender chest (36..62) into the target hotbar slot
+        for (int i = 9; i < TOTAL_INVENTORY_SLOTS; i++) {
+            ItemStack st = getInventoryItem(player, i);
             if (!st.isEmpty() && BuiltInRegistries.ITEM.getKey(st.getItem()).toString().equals(itemId)) {
                 ItemStack prev = inv.getItem(slot);
                 inv.setItem(slot, st);
-                inv.setItem(i, prev);
+                setInventoryItem(player, i, prev);
                 break;
             }
         }
@@ -1072,24 +1142,26 @@ public class PlayerContextService {
         if (slot < 0 || slot > 8) return;
         ItemStack st = inv.getItem(slot);
         if (st.isEmpty()) return;
+        Container ender = enderChestFor(inv);
+        int total = unifiedSlotCount(ender);
         int originalCount = st.getCount();
         String movedItemId = BuiltInRegistries.ITEM.getKey(st.getItem()).toString();
-        // 1. Merge into partial matching stacks in backpack (9..35)
-        for (int bp = 9; bp < 36 && !st.isEmpty(); bp++) {
-            ItemStack cur = inv.getItem(bp);
+        // 1. Merge into partial matching stacks in backpack (9..35) then ender chest (36..62)
+        for (int bp = 9; bp < total && !st.isEmpty(); bp++) {
+            ItemStack cur = unifiedGet(inv, ender, bp);
             if (!cur.isEmpty() && ItemStack.isSameItemSameComponents(cur, st) && cur.getCount() < cur.getMaxStackSize()) {
                 int add = Math.min(cur.getMaxStackSize() - cur.getCount(), st.getCount());
                 cur.grow(add);
-                inv.setItem(bp, cur);
+                unifiedSet(inv, ender, bp, cur);
                 st.shrink(add);
             }
         }
-        // 2. Put remainder into empty backpack slots, splitting if it exceeds one stack
+        // 2. Put remainder into empty backpack slots (9..35), then ender chest slots (36..62)
         int maxStack = Math.max(1, st.getMaxStackSize());
-        for (int bp = 9; bp < 36 && !st.isEmpty(); bp++) {
-            if (inv.getItem(bp).isEmpty()) {
+        for (int bp = 9; bp < total && !st.isEmpty(); bp++) {
+            if (unifiedGet(inv, ender, bp).isEmpty()) {
                 int put = Math.min(maxStack, st.getCount());
-                inv.setItem(bp, st.copyWithCount(put));
+                unifiedSet(inv, ender, bp, st.copyWithCount(put));
                 st.shrink(put);
             }
         }
@@ -1109,9 +1181,8 @@ public class PlayerContextService {
 
     public int countItem(ServerPlayer player, String itemId) {
         int total = 0;
-        Inventory inv = player.getInventory();
-        for (int i = 0; i < 36; i++) {
-            ItemStack st = inv.getItem(i);
+        for (int i = 0; i < TOTAL_INVENTORY_SLOTS; i++) {
+            ItemStack st = getInventoryItem(player, i);
             if (!st.isEmpty() && BuiltInRegistries.ITEM.getKey(st.getItem()).toString().equals(itemId)) {
                 total += st.getCount();
             }
@@ -1123,13 +1194,13 @@ public class PlayerContextService {
         if (countItem(player, itemId) < amount) return false;
         int remaining = amount;
         Inventory inv = player.getInventory();
-        // Consume from backpack (9..35) first so the single hotbar slot stays populated while any remain
-        for (int i = 9; i < 36 && remaining > 0; i++) {
-            ItemStack st = inv.getItem(i);
+        // Consume from backpack (9..35) and ender chest (36..62) first so the single hotbar slot stays populated while any remain
+        for (int i = 9; i < TOTAL_INVENTORY_SLOTS && remaining > 0; i++) {
+            ItemStack st = getInventoryItem(player, i);
             if (!st.isEmpty() && BuiltInRegistries.ITEM.getKey(st.getItem()).toString().equals(itemId)) {
                 int take = Math.min(remaining, st.getCount());
                 st.shrink(take);
-                if (st.isEmpty()) inv.setItem(i, ItemStack.EMPTY);
+                if (st.isEmpty()) setInventoryItem(player, i, ItemStack.EMPTY);
                 remaining -= take;
             }
         }
@@ -1190,12 +1261,20 @@ public class PlayerContextService {
             ListTag tag = inv.save(new ListTag());
             Inventory copy = new Inventory(player);
             copy.load(tag);
+            // Simulate the ender-chest part on a detached copy so canFitAll never mutates real storage.
+            Container realEnder = player.getEnderChestInventory();
+            SimpleContainer simEnder = new SimpleContainer(realEnder != null ? realEnder.getContainerSize() : ENDER_INVENTORY_SLOTS);
+            if (realEnder != null) {
+                for (int i = 0; i < realEnder.getContainerSize(); i++) {
+                    simEnder.setItem(i, realEnder.getItem(i).copy());
+                }
+            }
             int rem = amount;
             int maxStack = Math.max(1, item.getDefaultMaxStackSize());
             while (rem > 0) {
                 int batch = Math.min(rem, maxStack);
                 ItemStack stack = new ItemStack(item, batch);
-                insertNoDrop(copy, stack, true);
+                insertNoDrop(copy, simEnder, stack, true);
                 if (!stack.isEmpty()) return false;
                 rem -= batch;
             }

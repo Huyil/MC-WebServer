@@ -962,9 +962,8 @@ public class WorldBridgeService {
             ItemStack toUse = null;
             int foundSlot = -1;
             if (!playerService.isUnlimitedBuilding()) {
-                var inv = player.getInventory();
-                for (int i = 0; i < 36; i++) {
-                    ItemStack st = inv.getItem(i);
+                for (int i = 0; i < PlayerContextService.TOTAL_INVENTORY_SLOTS; i++) {
+                    ItemStack st = playerService.getInventoryItem(player, i);
                     if (!st.isEmpty() && BuiltInRegistries.ITEM.getKey(st.getItem()).toString().equals(itemId)) {
                         foundSlot = i;
                         toUse = st;
@@ -1002,13 +1001,14 @@ public class WorldBridgeService {
                     if (toUse.getCount() == beforeCount) {
                         toUse.shrink(1);
                     }
-                    player.getInventory().setItem(foundSlot, toUse.isEmpty() ? ItemStack.EMPTY : toUse);
+                    playerService.setInventoryItem(player, foundSlot, toUse.isEmpty() ? ItemStack.EMPTY : toUse);
                 }
                 emitNeighborhoodDelta(level, before);
                 addHotZone(pos, 6);
                 addHotZone(clickedPos, 6);
             } finally {
-                if (playerService.isUnlimitedBuilding() || foundSlot < 0) {
+                // Restore the original main-hand stack unless the consumed stack WAS the selected hotbar slot.
+                if (playerService.isUnlimitedBuilding() || foundSlot < 0 || foundSlot != player.getInventory().selected) {
                     player.setItemInHand(InteractionHand.MAIN_HAND, prevMain);
                 }
                 playerService.restoreIdleSpectator(player);
@@ -1051,8 +1051,8 @@ public class WorldBridgeService {
                 found = inv.getItem(selected);
                 foundSlot = selected;
             } else {
-                for (int i = 0; i < 36; i++) {
-                    ItemStack st = inv.getItem(i);
+                for (int i = 0; i < PlayerContextService.TOTAL_INVENTORY_SLOTS; i++) {
+                    ItemStack st = playerService.getInventoryItem(player, i);
                     if (!st.isEmpty() && BuiltInRegistries.ITEM.getKey(st.getItem()).toString().equals(itemId)) {
                         found = st;
                         foundSlot = i;
@@ -1157,7 +1157,7 @@ public class WorldBridgeService {
                 resultPos = pos;
             }
             if (!playerService.isUnlimitedBuilding() && foundSlot >= 0) {
-                player.getInventory().setItem(foundSlot, placeStack.isEmpty() ? ItemStack.EMPTY : placeStack);
+                playerService.setInventoryItem(player, foundSlot, placeStack.isEmpty() ? ItemStack.EMPTY : placeStack);
             }
             emitNeighborhoodDelta(level, before);
             addHotZone(resultPos, 6);
@@ -1338,16 +1338,27 @@ public class WorldBridgeService {
         }
     }
 
+    /** Unified web backpack (main inventory + ender chest): reads slot i. */
+    private static ItemStack unifiedStack(Inventory inv, int i) {
+        if (i < PlayerContextService.MAIN_INVENTORY_SLOTS) return inv.getItem(i);
+        if (inv.player instanceof ServerPlayer sp && inv == sp.getInventory()) {
+            int e = i - PlayerContextService.MAIN_INVENTORY_SLOTS;
+            var ender = sp.getEnderChestInventory();
+            if (ender != null && e >= 0 && e < ender.getContainerSize()) return ender.getItem(e);
+        }
+        return ItemStack.EMPTY;
+    }
+
     private static int countAllItems(Inventory inv) {
         int total = 0;
-        for (int i = 0; i < 36; i++) total += inv.getItem(i).getCount();
+        for (int i = 0; i < PlayerContextService.TOTAL_INVENTORY_SLOTS; i++) total += unifiedStack(inv, i).getCount();
         return total;
     }
 
     private static int countMatchingItems(Inventory inv, ItemStack prototype) {
         int total = 0;
-        for (int i = 0; i < 36; i++) {
-            ItemStack st = inv.getItem(i);
+        for (int i = 0; i < PlayerContextService.TOTAL_INVENTORY_SLOTS; i++) {
+            ItemStack st = unifiedStack(inv, i);
             if (!st.isEmpty() && ItemStack.isSameItemSameComponents(st, prototype)) total += st.getCount();
         }
         return total;

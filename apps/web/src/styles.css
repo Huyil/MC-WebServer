@@ -3062,6 +3062,29 @@ body.is-item-dragging * {
   min-width: 0;
 }
 
+.ui-mode-pref-row {
+  gap: 6px;
+  padding: 3px 5px;
+}
+
+.ui-mode-seg {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.ui-mode-seg .mini-btn {
+  min-height: 26px;
+  padding: 3px 9px;
+  font-size: 11px;
+}
+
+.ui-mode-seg .mini-btn.accent {
+  border-color: var(--accent);
+  background: rgba(78, 200, 255, 0.22);
+  color: #e8f7ff;
+}
+
 /* v3.5 Floating non-modal Machine GUI above the E-key WorkbenchDock */
 .machine-float-card {
   position: absolute;
@@ -7337,11 +7360,20 @@ input[type='range'].music-volume:focus-visible {
     pointer-events: auto;
   }
 
+  /* Compact phone workbench: no title row. All four actions share one aligned row;
+     the 3×3 input grid, arrow and output slot are centered on the second row. */
   .mobile-craft-popover .dock-workbench {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding: 8px 10px;
+    display: grid;
+    grid-template-columns: 56px 56px 60px 42px;
+    grid-template-areas:
+      "clear close mix1 mix16"
+      "inputs inputs arrow output"
+      "error error error error";
+    align-items: center;
+    justify-content: center;
+    column-gap: 4px;
+    row-gap: 4px;
+    padding: 6px 8px;
     border: 1px solid var(--border-strong);
     border-radius: 15px;
     background: rgba(13, 20, 34, 0.97);
@@ -7349,20 +7381,26 @@ input[type='range'].music-volume:focus-visible {
     backdrop-filter: blur(14px);
   }
 
-  .mobile-craft-popover .dock-section-head {
-    gap: 5px;
+  .mobile-craft-popover .dock-section-head,
+  .mobile-craft-popover .dock-craft-row,
+  .mobile-craft-popover .craft-output-col,
+  .mobile-craft-popover .craft-btns {
+    display: contents;
   }
 
   .mobile-craft-popover .dock-section-title {
-    font-size: 11px;
-    line-height: 1.3;
+    display: none;
   }
 
-  .mobile-craft-popover .dock-craft-row {
-    gap: 8px;
-  }
+  .mobile-craft-popover .mobile-craft-clear { grid-area: clear; }
+  .mobile-craft-popover .mobile-craft-close { grid-area: close; }
+  .mobile-craft-popover .craft-btns .primary-btn.sm { grid-area: mix1; }
+  .mobile-craft-popover .craft-btns .mini-btn { grid-area: mix16; }
 
   .mobile-craft-popover .craft-grid.compact {
+    grid-area: inputs;
+    justify-self: center;
+    align-self: center;
     grid-template-columns: repeat(3, 36px);
     gap: 3px;
   }
@@ -7372,18 +7410,36 @@ input[type='range'].music-volume:focus-visible {
     height: 36px;
   }
 
+  .mobile-craft-popover .craft-arrow {
+    grid-area: arrow;
+    justify-self: center;
+    align-self: center;
+  }
+
   .mobile-craft-popover .craft-output-slot.sm {
+    grid-area: output;
+    justify-self: center;
+    align-self: center;
     width: 42px;
     height: 42px;
   }
 
-  .mobile-craft-popover .craft-btns {
-    gap: 4px;
+  .mobile-craft-popover .craft-output-col > .text-err {
+    grid-area: error;
+    justify-self: center;
+    text-align: center;
   }
 
   .mobile-craft-popover .primary-btn.sm,
   .mobile-craft-popover .mini-btn {
-    min-height: 28px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    min-height: 26px;
+    padding: 2px 4px;
+    font-size: 10.5px;
+    white-space: nowrap;
   }
 
   .mobile-craft-popover .mobile-craft-close {
@@ -7428,7 +7484,7 @@ input[type='range'].music-volume:focus-visible {
     top: 8px;
     right: max(8px, env(safe-area-inset-right));
     bottom: auto;
-    width: min(220px, 38vw);
+    width: var(--mobile-jei-width, min(220px, 38vw));
     height: min(58dvh, 520px, calc(100dvh - var(--clip-bottom, 46px) - 24px));
     z-index: 36;
     overflow: visible;
@@ -7438,7 +7494,7 @@ input[type='range'].music-volume:focus-visible {
     position: relative;
     width: 100%;
     height: 100%;
-    padding: 10px;
+    padding: 8px;
     gap: 8px;
     border: 1px solid var(--border-strong);
     border-radius: 16px;
@@ -7492,6 +7548,15 @@ input[type='range'].music-volume:focus-visible {
     -webkit-user-select: none;
     user-select: none;
     -webkit-touch-callout: none;
+  }
+
+  /* Exact 30px cells: button padding/min-content must not widen columns past the integer layout. */
+  .jei-region .jei-cell {
+    width: 30px;
+    min-width: 0;
+    height: 30px;
+    padding: 0;
+    aspect-ratio: auto;
   }
 
   /* Recipe/uses opens as its own floating card fully inside the phone viewport. */
@@ -7631,6 +7696,203 @@ input[type='range'].music-volume:focus-visible {
   }
 }
 
+/* Quest book on phones: touch-friendly graph gestures and a compact portrait layout. */
+@media (max-width: 760px), (max-height: 500px) and (max-width: 1000px) {
+  .quest-graph-wrap {
+    touch-action: none;
+  }
+
+  .quest-modal-fixed .modal-title,
+  .quest-modal-fixed .modal-sub {
+    min-width: 0;
+  }
+
+  .quest-modal-fixed .modal-header .mini-btn,
+  .quest-modal-fixed .modal-header .icon-btn {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
+  .quest-auth-banner {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    padding: 7px 9px;
+    font-size: 11px;
+    line-height: 1.4;
+  }
+
+  .quest-auth-banner .mini-btn {
+    min-height: 30px;
+    white-space: nowrap;
+  }
+
+  .quest-sidebar-toggle {
+    min-height: 32px;
+    padding: 5px 11px;
+    font-size: 11.5px;
+  }
+
+  .quest-float-bar {
+    min-height: 38px;
+    padding: 4px 6px 4px 12px;
+  }
+
+  .quest-float-bar .icon-btn {
+    width: 32px;
+    height: 32px;
+  }
+
+  .quest-float-body {
+    padding: 10px 12px 12px;
+    gap: 8px;
+  }
+
+  .quest-row {
+    padding: 7px 8px;
+    gap: 9px;
+  }
+
+  .quest-row .mini-btn {
+    min-height: 32px;
+    white-space: nowrap;
+  }
+
+  .quest-detail-float .primary-btn.full {
+    min-height: 38px;
+  }
+}
+
+@media (max-width: 760px) and (orientation: portrait) {
+  .modal-card.quest-modal-fixed {
+    width: calc(100vw - 16px);
+    max-width: calc(100vw - 16px);
+    height: calc(100dvh - 24px);
+    max-height: calc(100dvh - 24px);
+    padding: 10px;
+    gap: 8px;
+    border-radius: 16px;
+    overflow: hidden;
+  }
+
+  .quest-modal-fixed .modal-header {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .quest-modal-fixed .modal-header > div:first-child {
+    min-width: 0;
+  }
+
+  .quest-modal-fixed .modal-title {
+    display: block;
+    font-size: 14px;
+    line-height: 1.35;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .quest-modal-fixed .modal-sub {
+    margin-top: 2px;
+    font-size: 10.5px;
+    line-height: 1.4;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .quest-modal-fixed .modal-header > div:last-child {
+    width: 100%;
+    justify-content: flex-end;
+    flex-wrap: nowrap;
+    gap: 5px !important;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .quest-modal-fixed .modal-header > div:last-child::-webkit-scrollbar {
+    display: none;
+  }
+
+  .quest-modal-fixed .modal-header .mini-btn {
+    min-height: 32px;
+    padding: 5px 9px;
+    font-size: 11.5px;
+  }
+
+  .quest-modal-fixed .modal-header .icon-btn {
+    width: 32px;
+    height: 32px;
+  }
+
+  .quest-layout.fixed {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .quest-graph-wrap {
+    flex: 1 1 42%;
+    min-height: 150px;
+    border-radius: 12px;
+  }
+
+  .quest-detail.quest-detail-float.mobile-sheet {
+    position: relative;
+    flex: 1 1 50%;
+    width: auto;
+    max-width: none;
+    max-height: none;
+    min-height: 0;
+    border-radius: 14px;
+    box-shadow: 0 -10px 28px rgba(0, 0, 0, 0.34);
+  }
+
+  .quest-detail-float.mobile-sheet .quest-float-bar {
+    cursor: default;
+    background: rgba(25, 38, 66, 0.96);
+  }
+
+  .quest-detail-float.mobile-sheet .quest-float-grip {
+    font-size: 12px;
+    letter-spacing: 0.2px;
+  }
+
+  .quest-detail-title {
+    font-size: 15px;
+    line-height: 1.3;
+  }
+
+  .quest-desc p {
+    font-size: 12px;
+    line-height: 1.5;
+  }
+
+  .quest-chapters.overlay {
+    width: min(260px, calc(100% - 12px));
+    padding: 9px;
+    border-radius: 12px;
+  }
+
+  .quest-group-header {
+    min-height: 36px;
+    padding: 7px 10px;
+  }
+
+  .chapter-btn {
+    min-height: 48px;
+    padding: 8px 10px;
+  }
+
+  .quest-zoom-badge {
+    right: 8px;
+    bottom: 8px;
+    font-size: 10.5px;
+  }
+}
+
 /* Short landscape phones: keep the five hold buttons reachable without covering the scene. */
 @media (max-height: 500px) and (orientation: landscape) {
   .account-menu {
@@ -7668,22 +7930,17 @@ input[type='range'].music-volume:focus-visible {
 
   /* Keep the crafting overlay within the short landscape world area above the drawer. */
   .mobile-craft-popover {
-    left: 86px;
+    left: 50%;
+    right: auto;
+    width: 244px;
+    transform: translateX(-50%);
   }
 
   .mobile-craft-popover .dock-workbench {
     padding: 4px 8px;
-    gap: 4px;
+    row-gap: 3px;
+    column-gap: 3px;
     border-radius: 13px;
-  }
-
-  .mobile-craft-popover .dock-section-title {
-    font-size: 10px;
-    line-height: 1.2;
-  }
-
-  .mobile-craft-popover .dock-craft-row {
-    gap: 6px;
   }
 
   .mobile-craft-popover .craft-grid.compact {
@@ -7701,15 +7958,11 @@ input[type='range'].music-volume:focus-visible {
     height: 34px;
   }
 
-  .mobile-craft-popover .craft-output-col {
-    gap: 3px;
-  }
-
   .mobile-craft-popover .primary-btn.sm,
   .mobile-craft-popover .mini-btn {
     min-height: 24px;
-    padding: 3px 7px;
-    font-size: 10.5px;
+    padding: 2px 4px;
+    font-size: 10px;
   }
 
   .mobile-touch-latch-dot {

@@ -1319,8 +1319,8 @@ public class ContainerBridgeService {
             }
             net.minecraft.world.entity.player.Inventory inv = player.getInventory();
             int foundSlot = -1;
-            for (int i = 0; i < 36; i++) {
-                ItemStack st = inv.getItem(i);
+            for (int i = 0; i < PlayerContextService.TOTAL_INVENTORY_SLOTS; i++) {
+                ItemStack st = playerService.getInventoryItem(player, i);
                 if (!st.isEmpty() && BuiltInRegistries.ITEM.getKey(st.getItem()).toString().equals(itemId)) {
                     foundSlot = i;
                     break;
@@ -1329,7 +1329,7 @@ public class ContainerBridgeService {
             if (foundSlot < 0) {
                 throw new IllegalStateException("背包中没有 " + itemId);
             }
-            ItemStack src = inv.getItem(foundSlot);
+            ItemStack src = playerService.getInventoryItem(player, foundSlot);
             ItemStack single = src.copyWithCount(1);
             FluidActionResult far = FluidUtil.tryEmptyContainer(single, fluidHandler, Integer.MAX_VALUE, player, true);
             if (!far.isSuccess()) {
@@ -1339,7 +1339,7 @@ public class ContainerBridgeService {
                 throw new IllegalStateException("容器与该流体槽无法交互（流体不匹配或已满/为空）");
             }
             src.shrink(1);
-            if (src.isEmpty()) inv.setItem(foundSlot, ItemStack.EMPTY);
+            if (src.isEmpty()) playerService.setInventoryItem(player, foundSlot, ItemStack.EMPTY);
             ItemStack resultStack = far.getResult();
             if (!resultStack.isEmpty()) {
                 playerService.insertNoDrop(inv, resultStack.copy(), true);
@@ -1497,15 +1497,15 @@ public class ContainerBridgeService {
 
             net.minecraft.world.entity.player.Inventory inv = player.getInventory();
             int foundSlot = -1;
-            if (prefPlayerSlot >= 0 && prefPlayerSlot < 36) {
-                ItemStack cand = inv.getItem(prefPlayerSlot);
+            if (prefPlayerSlot >= 0 && prefPlayerSlot < PlayerContextService.TOTAL_INVENTORY_SLOTS) {
+                ItemStack cand = playerService.getInventoryItem(player, prefPlayerSlot);
                 if (!cand.isEmpty() && BuiltInRegistries.ITEM.getKey(cand.getItem()).toString().equals(itemId)) {
                     foundSlot = prefPlayerSlot;
                 }
             }
             if (foundSlot < 0) {
-                for (int i = 0; i < 36; i++) {
-                    ItemStack cand = inv.getItem(i);
+                for (int i = 0; i < PlayerContextService.TOTAL_INVENTORY_SLOTS; i++) {
+                    ItemStack cand = playerService.getInventoryItem(player, i);
                     if (!cand.isEmpty() && BuiltInRegistries.ITEM.getKey(cand.getItem()).toString().equals(itemId)) {
                         foundSlot = i;
                         break;
@@ -1517,7 +1517,7 @@ public class ContainerBridgeService {
             }
 
             // Preserve FULL ItemStack DataComponents (critical for AE2 storage cells, tools, enchanted items!)
-            ItemStack srcStack = inv.getItem(foundSlot);
+            ItemStack srcStack = playerService.getInventoryItem(player, foundSlot);
             int toMove = Math.min(amount, srcStack.getCount());
 
             // Mekanism upgrade items install directly into the machine's upgrade component
@@ -1547,7 +1547,7 @@ public class ContainerBridgeService {
                     throw new IllegalStateException("该升级已达到安装上限");
                 }
                 srcStack.shrink(added);
-                if (srcStack.isEmpty()) inv.setItem(foundSlot, ItemStack.EMPTY);
+                if (srcStack.isEmpty()) playerService.setInventoryItem(player, foundSlot, ItemStack.EMPTY);
                 if (be != null) {
                     be.setChanged();
                     BlockState st = level.getBlockState(pos);
@@ -1563,7 +1563,7 @@ public class ContainerBridgeService {
             int inserted = toMove - remaining.getCount();
             if (inserted > 0) {
                 srcStack.shrink(inserted);
-                if (srcStack.isEmpty()) inv.setItem(foundSlot, ItemStack.EMPTY);
+                if (srcStack.isEmpty()) playerService.setInventoryItem(player, foundSlot, ItemStack.EMPTY);
             } else if (be != null && (be.getClass().getName().contains("DriveBlockEntity") || be.getClass().getName().endsWith(".MEChestBlockEntity"))) {
                 WebModpacksBridgeMod.LOGGER.warn("[WebModpacksBridge] Rejected cell insert into {} slot={} item={}x{}", be.getClass().getName(), targetSlot, toMove, itemId);
                 throw new IllegalStateException("该槽位仅支持放入 AE2 存储元件（硬盘），或槽位已满");

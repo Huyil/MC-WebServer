@@ -697,9 +697,20 @@ export function JeiRecipePopover() {
 }
 
 const MOBILE_JEI = isMobileBrowser();
-const CELL_SIZE = MOBILE_JEI ? 30 : 44;
-const CELL_GAP = MOBILE_JEI ? 3 : 5;
+const MOBILE_JEI_CELL = 30;
+const MOBILE_JEI_GAP = 3;
+// 2×1px border + 2×8px dock padding + 4px grid scrollbar gutter.
+const MOBILE_JEI_CHROME = 22;
+const CELL_SIZE = MOBILE_JEI ? MOBILE_JEI_CELL : 44;
+const CELL_GAP = MOBILE_JEI ? MOBILE_JEI_GAP : 5;
 const JEI_ICON_SIZE = MOBILE_JEI ? 22 : 32;
+
+/** Phone JEI width is floored to an exact whole number of item cells (never a clipped column). */
+export function mobileJeiRegionWidth(viewportWidth: number): number {
+  const target = Math.min(220, Math.max(0, viewportWidth) * 0.38);
+  const cols = Math.max(1, Math.floor((target - MOBILE_JEI_CHROME + MOBILE_JEI_GAP) / (MOBILE_JEI_CELL + MOBILE_JEI_GAP)));
+  return MOBILE_JEI_CHROME + cols * MOBILE_JEI_CELL + (cols - 1) * MOBILE_JEI_GAP;
+}
 
 export function JeiPanel() {
   const catalog = useGameStore((s) => s.catalog);
@@ -731,8 +742,10 @@ export function JeiPanel() {
       const w = el.clientWidth;
       const h = el.clientHeight;
       if (w <= 0 || h <= 0) return;
-      const innerW = Math.max(0, w - 8);
-      const cols = Math.max(4, Math.floor((innerW + CELL_GAP) / (CELL_SIZE + CELL_GAP)));
+      const innerW = Math.max(0, w - (MOBILE_JEI ? 4 : 8));
+      const cols = MOBILE_JEI
+        ? Math.max(1, Math.floor((innerW + CELL_GAP) / (CELL_SIZE + CELL_GAP)))
+        : Math.max(4, Math.floor((innerW + CELL_GAP) / (CELL_SIZE + CELL_GAP)));
       const rows = Math.max(3, Math.floor((h + CELL_GAP) / (CELL_SIZE + CELL_GAP)));
       setGridDims((prev) => (prev.cols === cols && prev.rows === rows && Math.abs(prev.height - h) < 2 ? prev : { cols, rows, height: h }));
     };

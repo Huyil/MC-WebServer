@@ -299,6 +299,11 @@ interface TouchGestureState {
   pinchIds: [number, number] | null;
   pinchStartDist: number;
   pinchStartRadius: number;
+  /** Last midpoint between the two fingers, used for simultaneous two-finger panning. */
+  pinchLastMidX: number;
+  pinchLastMidY: number;
+  /** Last angle of the two-finger line, used for simultaneous twist rotation around the view center. */
+  pinchLastAngle: number;
 }
 
 const particleBoxGeo = new THREE.BoxGeometry(0.11, 0.11, 0.11);
@@ -2152,6 +2157,9 @@ export function WorldCanvas() {
       pinchIds: null,
       pinchStartDist: 1,
       pinchStartRadius: goalSpherical.radius,
+      pinchLastMidX: 0,
+      pinchLastMidY: 0,
+      pinchLastAngle: 0,
     });
 
     const beginTouchPinch = () => {
@@ -2178,6 +2186,9 @@ export function WorldCanvas() {
         pinchIds: [a, b],
         pinchStartDist: Math.max(1, Math.hypot(pa.x - pb.x, pa.y - pb.y)),
         pinchStartRadius: goalSpherical.radius,
+        pinchLastMidX: (pa.x + pb.x) / 2,
+        pinchLastMidY: (pa.y + pb.y) / 2,
+        pinchLastAngle: Math.atan2(pb.y - pa.y, pb.x - pa.x),
       };
     };
 
@@ -2206,6 +2217,9 @@ export function WorldCanvas() {
         pinchIds: null,
         pinchStartDist: 1,
         pinchStartRadius: goalSpherical.radius,
+        pinchLastMidX: 0,
+        pinchLastMidY: 0,
+        pinchLastAngle: 0,
       };
       touchGesture = g;
       hideTouchHighlight();
@@ -2287,6 +2301,34 @@ export function WorldCanvas() {
         if (e.cancelable) e.preventDefault();
         const dist = Math.max(1, Math.hypot(pa.x - pb.x, pa.y - pb.y));
         goalSpherical.radius = Math.max(5, Math.min(130, g.pinchStartRadius * (g.pinchStartDist / dist)));
+        // Midpoint travel pans independently of the distance change, so pinch-zoom and two-finger
+        // drag can happen together in one gesture without the fingers fighting each other.
+        const midX = (pa.x + pb.x) / 2;
+        const midY = (pa.y + pb.y) / 2;
+        const dx = midX - g.pinchLastMidX;
+        const dy = midY - g.pinchLastMidY;
+        g.pinchLastMidX = midX;
+        g.pinchLastMidY = midY;
+        // Twist: the line between fingers changing angle orbits the camera around goalTarget,
+        // which is the view center (never around the finger midpoint or world origin).
+        const angle = Math.atan2(pb.y - pa.y, pb.x - pa.x);
+        let deltaAngle = angle - g.pinchLastAngle;
+        while (deltaAngle > Math.PI) deltaAngle -= Math.PI * 2;
+        while (deltaAngle < -Math.PI) deltaAngle += Math.PI * 2;
+        g.pinchLastAngle = angle;
+        if (deltaAngle !== 0) {
+          // Match the on-screen twist direction: clockwise fingers rotate the view clockwise.
+          goalSpherical.theta += deltaAngle;
+        }
+        if (dx !== 0 || dy !== 0) {
+          const panSpeed = goalSpherical.radius * 0.00145;
+          const forward = new THREE.Vector3(-Math.sin(goalSpherical.theta), 0, -Math.cos(goalSpherical.theta));
+          const right = new THREE.Vector3(Math.cos(goalSpherical.theta), 0, -Math.sin(goalSpherical.theta));
+          goalTarget.addScaledVector(right, -dx * panSpeed);
+          goalTarget.addScaledVector(forward, dy * panSpeed);
+          lastPanInputAt = performance.now();
+          panDirty = true;
+        }
         return;
       }
       if (g.pointerId !== e.pointerId) return;

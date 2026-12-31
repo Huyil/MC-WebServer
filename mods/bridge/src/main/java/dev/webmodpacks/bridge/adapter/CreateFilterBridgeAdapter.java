@@ -60,7 +60,7 @@ public class CreateFilterBridgeAdapter {
     };
 
     private static final int DEFAULT_MAX_AMOUNT = 64;
-    private static final int INVENTORY_SLOTS = 36;
+    private static final int INVENTORY_SLOTS = PlayerContextService.TOTAL_INVENTORY_SLOTS;
 
     private final MinecraftServer server;
     private final PlayerContextService playerService;
@@ -444,10 +444,9 @@ public class CreateFilterBridgeAdapter {
     }
 
     private int findSourceSlot(ServerPlayer player, JsonObject params, boolean hasItemId, int playerSlot) {
-        Inventory inv = player.getInventory();
         if (playerSlot >= 0) {
             if (playerSlot >= INVENTORY_SLOTS) throw new IllegalArgumentException("无效的背包槽位: " + playerSlot);
-            ItemStack st = inv.getItem(playerSlot);
+            ItemStack st = playerService.getInventoryItem(player, playerSlot);
             if (st.isEmpty()) throw new IllegalArgumentException("所选背包槽位为空");
             if (hasItemId) {
                 String want = params.get("itemId").getAsString();
@@ -458,11 +457,11 @@ public class CreateFilterBridgeAdapter {
         if (!hasItemId) throw new IllegalArgumentException("缺少要放入的物品");
         String want = params.get("itemId").getAsString();
         int sel = selectedHotbar();
-        ItemStack selected = inv.getItem(sel);
+        ItemStack selected = playerService.getInventoryItem(player, sel);
         if (!selected.isEmpty() && itemId(selected).equals(want)) return sel;
         for (int i = 0; i < INVENTORY_SLOTS; i++) {
             if (i == sel) continue;
-            ItemStack st = inv.getItem(i);
+            ItemStack st = playerService.getInventoryItem(player, i);
             if (!st.isEmpty() && itemId(st).equals(want)) return i;
         }
         throw new IllegalArgumentException("物品栏中没有该物品: " + want);
@@ -538,7 +537,7 @@ public class CreateFilterBridgeAdapter {
             int sourceSlot = -1;
             if (!clear) {
                 sourceSlot = findSourceSlot(player, params, hasItemId, playerSlot);
-                newFilter = inv.getItem(sourceSlot).copyWithCount(1);
+                newFilter = playerService.getInventoryItem(player, sourceSlot).copyWithCount(1);
             }
             boolean placingFilterItem = !newFilter.isEmpty() && isCreateFilterItem(newFilter);
             boolean ok;
@@ -555,14 +554,16 @@ public class CreateFilterBridgeAdapter {
                 throw new IllegalArgumentException(placingFilterItem ? "该过滤槽不接受此过滤物品" : "该过滤槽不接受此物品");
             }
             if (placingFilterItem && !creative) {
-                ItemStack source = inv.getItem(sourceSlot);
+                ItemStack source = playerService.getInventoryItem(player, sourceSlot);
                 source.shrink(1);
-                if (source.isEmpty()) inv.setItem(sourceSlot, ItemStack.EMPTY);
+                if (source.isEmpty()) playerService.setInventoryItem(player, sourceSlot, ItemStack.EMPTY);
                 inv.setChanged();
             }
             // Create returns an installed FilterItem to the player when it is replaced or removed.
             if (!oldFilter.isEmpty() && isCreateFilterItem(oldFilter)) {
-                inv.placeItemBackInInventory(oldFilter.copy());
+                ItemStack returned = oldFilter.copy();
+                playerService.insertNoDrop(inv, returned, true);
+                if (!returned.isEmpty()) player.drop(returned, false);
                 inv.setChanged();
             }
             if (clear) {
@@ -740,7 +741,7 @@ public class CreateFilterBridgeAdapter {
             ItemStack newStack = ItemStack.EMPTY;
             if (!clear) {
                 int sourceSlot = findSourceSlot(player, params, hasItemId, playerSlot);
-                newStack = player.getInventory().getItem(sourceSlot).copyWithCount(1);
+                newStack = playerService.getInventoryItem(player, sourceSlot).copyWithCount(1);
             }
             handler.setStackInSlot(slot, newStack);
             contentsChanged = true;

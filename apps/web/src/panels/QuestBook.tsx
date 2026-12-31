@@ -6,6 +6,7 @@ import { getLocalizedNameFromMap } from '../lib/i18n';
 import { ItemBadge } from '../components/ItemBadge';
 import { showItemTooltip, moveItemTooltip, hideItemTooltip } from '../components/ItemTooltip';
 import { QuestDetailFloat } from '../components/QuestDetailFloat';
+import { isMobileBrowser } from '../lib/mobile-input';
 
 function QuestIcon({
   icon,
@@ -108,13 +109,17 @@ export function QuestBook() {
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [zoom, setZoom] = useState(1);
   const dragRef = useRef<{ sx: number; sy: number; ox: number; oy: number } | null>(null);
+  const questPointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const pinchRef = useRef<{ dist: number; zoom: number } | null>(null);
   const [hoverQuest, setHoverQuest] = useState<{ q: QuestEntry; x: number; y: number } | null>(null);
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const isPhone = isMobileBrowser();
+  const [sidebarOpen, setSidebarOpen] = useState(() => !isPhone);
   const [detailOpen, setDetailOpen] = useState(true);
   const [detailPos, setDetailPos] = useState<{ x: number; y: number } | null>(null);
+  const didAutoFitRef = useRef(false);
   const [busyAction, setBusyAction] = useState<'collect' | 'emergency' | null>(null);
   const [bgFailed, setBgFailed] = useState(false);
-  const [viewport, setViewport] = useState({ w: 900, h: 560 });
+  const [viewport, setViewport] = useState(() => (isMobileBrowser() ? { w: 0, h: 0 } : { w: 900, h: 560 }));
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const layoutRef = useRef<HTMLDivElement | null>(null);
 
@@ -213,6 +218,17 @@ export function QuestBook() {
     return { minX: minX - 1.5, minY: minY - 1.5, maxX: maxX + 1.5, maxY: maxY + 1.5 };
   }, [visibleQuests, activeChapter]);
 
+  const SCALE = 78;
+  const vbW = Math.max(480, (bounds.maxX - bounds.minX) * SCALE);
+  const vbH = Math.max(360, (bounds.maxY - bounds.minY) * SCALE);
+  const mobileFitZoom = Math.max(0.45, Math.min(1, Math.max(1, viewport.w - 24) / vbW, Math.max(1, viewport.h - 24) / vbH));
+
+  useEffect(() => {
+    if (!isPhone || didAutoFitRef.current || viewport.w <= 0 || viewport.h <= 0) return;
+    didAutoFitRef.current = true;
+    setZoom(mobileFitZoom);
+  }, [isPhone, viewport.w, viewport.h, mobileFitZoom]);
+
   if (!quests) return null;
 
   const isLoggedIn = Boolean(authInfo?.loggedIn ?? quests.loggedIn);
@@ -220,9 +236,6 @@ export function QuestBook() {
   const boundUuid = authInfo?.uuid || quests.accountUuid;
 
   const questMap = new Map(visibleQuests.map((q) => [q.id, q]));
-  const SCALE = 78;
-  const vbW = Math.max(480, (bounds.maxX - bounds.minX) * SCALE);
-  const vbH = Math.max(360, (bounds.maxY - bounds.minY) * SCALE);
   const cxOf = (x: number) => (x - bounds.minX) * SCALE;
   const cyOf = (y: number) => (y - bounds.minY) * SCALE;
 
@@ -265,11 +278,17 @@ export function QuestBook() {
           <div>
             <div className="modal-title">FTB 任务书 · {quests.title}</div>
             <div className="modal-sub">
-              队伍：{quests.teamName} · 账号：
-              {isLoggedIn
-                ? `${boundName ? `${boundName} ` : ''}${boundUuid ? `(${boundUuid.slice(0, 8)}…)` : '已登录'}`
-                : '未登录（只读）'}
-              {' · '}滚轮缩放、拖拽画布平移 · 共 {quests.chapters.length} 章
+              {isPhone ? (
+                <>队伍：{quests.teamName} · {isLoggedIn ? (boundName || '已登录') : '未登录（只读）'} · 双指缩放/单指拖动 · {quests.chapters.length} 章</>
+              ) : (
+                <>
+                  队伍：{quests.teamName} · 账号：
+                  {isLoggedIn
+                    ? `${boundName ? `${boundName} ` : ''}${boundUuid ? `(${boundUuid.slice(0, 8)}…)` : '已登录'}`
+                    : '未登录（只读）'}
+                  {' · '}滚轮缩放、拖拽画布平移 · 共 {quests.chapters.length} 章
+                </>
+              )}
             </div>
           </div>
           <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
@@ -289,7 +308,7 @@ export function QuestBook() {
             >
               {busyAction === 'emergency' ? '发放中…' : '应急物品'}
             </button>
-            <button className="mini-btn" onClick={() => { setPan({ x: 0, y: 0 }); setZoom(1); }}>
+            <button className="mini-btn" onClick={() => { setPan({ x: 0, y: 0 }); setZoom(isPhone ? mobileFitZoom : 1); }}>
               重置视角
             </button>
             <button className="icon-btn" onClick={() => togglePanel('quests', false)}>
@@ -372,15 +391,55 @@ export function QuestBook() {
             ref={wrapRef}
             onPointerDown={(e) => {
               if ((e.target as HTMLElement).closest('button')) return;
+              if (e.pointerType === 'touch' || e.pointerType === 'pen') {
+                try {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                } catch {}
+                if (e.isPrimary) {
+                  questPointersRef.current.clear();
+                  pinchRef.current = null;
+                }
+                questPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+                if (questPointersRef.current.size === 1) {
+                  pinchRef.current = null;
+                  dragRef.current = { sx: e.clientX, sy: e.clientY, ox: pan.x, oy: pan.y };
+                } else if (questPointersRef.current.size === 2) {
+                  const [a, b] = Array.from(questPointersRef.current.values());
+                  pinchRef.current = { dist: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)), zoom };
+                  dragRef.current = null;
+                }
+                return;
+              }
               dragRef.current = { sx: e.clientX, sy: e.clientY, ox: pan.x, oy: pan.y };
             }}
             onPointerMove={(e) => {
+              if (e.pointerType === 'touch' || e.pointerType === 'pen') {
+                if (!questPointersRef.current.has(e.pointerId)) return;
+                questPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+                if (pinchRef.current && questPointersRef.current.size >= 2) {
+                  const [a, b] = Array.from(questPointersRef.current.values());
+                  const dist = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
+                  setZoom(Math.max(0.45, Math.min(2.6, pinchRef.current.zoom * (dist / pinchRef.current.dist))));
+                  return;
+                }
+              }
               const d = dragRef.current;
               if (!d) return;
               setPan({ x: d.ox + (e.clientX - d.sx), y: d.oy + (e.clientY - d.sy) });
             }}
-            onPointerUp={() => { dragRef.current = null; }}
-            onPointerLeave={() => { dragRef.current = null; setHoverQuest(null); }}
+            onPointerUp={(e) => {
+              if (e.pointerType === 'touch' || e.pointerType === 'pen') {
+                questPointersRef.current.delete(e.pointerId);
+                if (questPointersRef.current.size < 2) pinchRef.current = null;
+              }
+              dragRef.current = null;
+            }}
+            onPointerCancel={(e) => {
+              questPointersRef.current.delete(e.pointerId);
+              if (questPointersRef.current.size < 2) pinchRef.current = null;
+              dragRef.current = null;
+            }}
+            onPointerLeave={() => { dragRef.current = null; pinchRef.current = null; questPointersRef.current.clear(); setHoverQuest(null); }}
           >
             {activeChapter ? (
               <div

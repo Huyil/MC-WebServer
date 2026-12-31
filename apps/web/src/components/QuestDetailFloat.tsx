@@ -12,9 +12,11 @@ interface QuestDetailFloatProps {
 export function QuestDetailFloat({ boundsRef, pos, onPosChange, onClose, children }: QuestDetailFloatProps) {
   const panelRef = useRef<HTMLElement | null>(null);
   const dragRef = useRef<{ sx: number; sy: number; ox: number; oy: number; maxX: number; maxY: number } | null>(null);
+  // Portrait phones dock the detail as a bottom sheet inside the quest layout instead of a floating card.
+  const sheetMode = typeof window !== 'undefined' && window.matchMedia('(max-width: 760px) and (orientation: portrait)').matches;
 
   const onBarPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if ((e.target as HTMLElement).closest('button')) return;
+    if (sheetMode || (e.target as HTMLElement).closest('button')) return;
     const panel = panelRef.current;
     const bounds = boundsRef.current;
     if (!panel || !bounds) return;
@@ -53,8 +55,8 @@ export function QuestDetailFloat({ boundsRef, pos, onPosChange, onClose, childre
   return (
     <aside
       ref={panelRef}
-      className="quest-detail quest-detail-float"
-      style={pos ? { left: pos.x, top: pos.y } : { right: 12, top: 12 }}
+      className={`quest-detail quest-detail-float${sheetMode ? ' mobile-sheet' : ''}`}
+      style={sheetMode ? undefined : pos ? { left: pos.x, top: pos.y } : { right: 12, top: 12 }}
     >
       <div
         className="quest-float-bar"
