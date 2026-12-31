@@ -32,7 +32,7 @@
 | 公开源码仓库 | 本地 `/mnt/d/Code/MC-WebServer`（待推送 GitHub，仓库名 `MC-WebServer`）；由 `scripts/export-public-repo.sh` 从已提交 HEAD 生成，不含素材/密钥 |
 | 当前线上 bundle | JS `assets/index-DWNPAHU0.js`（1,651,046 B），CSS `assets/index-DABLRLq7.css`（93,848 B）。2026-12-31 品牌通用化只改了离线/预览回退 packId，因另一会话正在同一工作树开发移动端触控（未提交的 `WorldCanvas.tsx`/`styles.css`/`index.html` 等），本次**未重新部署 web**，避免把未完成改动带上线；下次部署 web 时自动包含通用回退值。 |
 | 静态资源包 | https://mc.huyil.cn/pack/1.21.1/ （manifest、atlas、icons、entities、gecko、gui、lang、block-models、sounds/、music/ 等） |
-| 桥接 Mod | `mods/bridge/build/libs/webmodpacks-bridge-neoforge-1.21.1-2.0.0.jar`，约 367,845 B（显示名 **MC-WebBridge**，`license="MITNC-1.0"`；线上服务器已部署的旧 jar 为 367,833 B，功能相同仅元数据略旧），协议 `2.0.0`；GitHub Release 附件提供构建好的 jar |
+| 桥接 Mod | `mods/bridge/build/libs/webmodpacks-bridge-neoforge-1.21.1-2.0.0.jar`，约 367,848 B（显示名 **MC-WebBridge**，`license="MITNC-1.0"`；线上服务器已部署的旧 jar 为 367,833 B，功能相同仅元数据略旧），协议 `2.0.0`；GitHub Release `v2.0.0` 附件 `MC-WebBridge-neoforge-1.21.1-2.0.0.jar`（SHA-256 `5249ee2237c3254465b7e5e4d36987be3efdb002de516fc7c31c3ad8bd948828`）由提交 `2b21179` 干净构建 |
 | 公网桥接 WS | `wss://mc.huyil.cn:7017/ws`（云端 frps:7017 → frpc → 局域网 MC 桥接端口） |
 | 测试实例 | MCSM 实例 `atm10s`（外部实例昵称），UUID `<instance-uuid>`，daemon `<daemon-id>` |
 | 默认 packId / packName | `webmodpacks` / `Web Modpacks`（桥接启动时自动把旧配置 `atm10sky`/`neoforge-1.21.1` 及旧 packName 迁移成该通用值） |
