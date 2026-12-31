@@ -77,7 +77,8 @@ public class BridgeDispatcher {
         "world.use",
         "menu.open",
         "menu.state",
-        "player.selectHotbar"
+        "player.selectHotbar",
+        "world.pickup"
     );
 
     private static final Set<String> READ_ONLY_METHODS = Set.of(

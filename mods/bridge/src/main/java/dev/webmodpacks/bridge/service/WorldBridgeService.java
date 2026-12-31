@@ -751,6 +751,15 @@ public class WorldBridgeService {
         double cz = hasCenter ? params.get("z").getAsDouble() : 0;
         double rSq = hasCenter ? Math.pow(Math.max(1, params.get("radius").getAsDouble()), 2) : 0;
         List<ItemEntity> list = level.getEntitiesOfClass(ItemEntity.class, box, e -> e.isAlive() && !e.getItem().isEmpty());
+        // Temporary guests may only collect drops inside the spawn plot (the same area they may edit);
+        // drops elsewhere on the island stay untouched for logged-in players.
+        boolean guest = !playerService.isLoggedIn();
+        int excludedOutsideZone = 0;
+        if (guest) {
+            int beforeCount = list.size();
+            list.removeIf(e -> !playerService.isInGuestBuildZone(level, BlockPos.containing(e.getX(), e.getY(), e.getZ())));
+            excludedOutsideZone = beforeCount - list.size();
+        }
         JsonArray picked = new JsonArray();
         boolean anyFull = false;
         boolean anyPartial = false;
@@ -812,6 +821,8 @@ public class WorldBridgeService {
             out.addProperty("message", anyPartial
                 ? "背包已满，部分掉落物未能拾取，请先腾出空间"
                 : "背包已满，无法拾取掉落物，请先腾出空间");
+        } else if (guest && picked.isEmpty() && excludedOutsideZone > 0) {
+            out.addProperty("message", "临时访客仅可拾取出生点领地内的掉落物，其他区域请先登录皮肤站账号");
         }
         return out;
     }

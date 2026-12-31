@@ -131,9 +131,13 @@ public class PlayerContextService {
         WebSessionContext ctx = s();
         Inventory inv = player.getInventory();
         List<String> palette = config.guestBuildPalette != null ? config.guestBuildPalette : List.of();
-        for (int i = 0; i < 9; i++) {
+        // Only (re)fill the palette hotbar slots. Backpack (9..35), remaining hotbar slots and the
+        // ender-chest part (36..62) are preserved so items a temporary guest picks up stay in their
+        // session backpack instead of being wiped on the next RPC.
+        int paletteSlots = Math.min(9, palette.size());
+        for (int i = 0; i < paletteSlots; i++) {
             ItemStack desired = ItemStack.EMPTY;
-            if (i < palette.size() && palette.get(i) != null) {
+            if (palette.get(i) != null) {
                 ResourceLocation rl = ResourceLocation.tryParse(palette.get(i));
                 if (rl != null) {
                     Item item = BuiltInRegistries.ITEM.get(rl);
@@ -142,7 +146,6 @@ public class PlayerContextService {
             }
             inv.setItem(i, desired);
         }
-        for (int i = 9; i < 36; i++) inv.setItem(i, ItemStack.EMPTY);
         inv.selected = Math.max(0, Math.min(8, ctx.selectedHotbar));
     }
 
