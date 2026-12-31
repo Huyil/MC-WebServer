@@ -29,6 +29,7 @@ import { ChatOverlay } from './panels/ChatOverlay';
 import { MinimapPanel } from './panels/MinimapPanel';
 import { TeamsPanel } from './panels/TeamsPanel';
 import { MusicPlayerPanel } from './components/MusicPlayerPanel';
+import { isMobileBrowser } from './lib/mobile-input';
 
 export function App() {
   const init = useGameStore((s) => s.init);
@@ -54,11 +55,13 @@ export function App() {
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const logErrorCount = clientLogs.reduce((n, l) => n + (l.level === 'error' ? 1 : 0), 0);
   const toasts = useGameStore((s) => s.toasts);
+  const mobileTouchUi = isMobileBrowser();
 
   const togglePanel = useGameStore((s) => s.togglePanel);
   const toggleUiRenderMode = useGameStore((s) => s.toggleUiRenderMode);
   const setShowGhostPreview = useGameStore((s) => s.setShowGhostPreview);
   const openChat = useGameStore((s) => s.openChat);
+  const chatOpen = useGameStore((s) => s.chatOpen);
   const closeWindowAtCursor = useGameStore((s) => s.closeWindowAtCursor);
   const selectHotbar = useGameStore((s) => s.selectHotbar);
   const setHotbarSlot = useGameStore((s) => s.setHotbarSlot);
@@ -186,6 +189,14 @@ export function App() {
           >
             任务书 <kbd>{keybindings.toggleQuests.toUpperCase()}</kbd>
           </button>
+          <button
+            className={`nav-btn chat-open-btn ${chatOpen ? 'active' : ''}`}
+            onClick={() => openChat('')}
+            title="打开聊天栏（可输入聊天内容或 /指令）"
+            aria-pressed={chatOpen}
+          >
+            聊天 <kbd>{keybindings.openChat.toUpperCase()}</kbd>
+          </button>
 
           <span className="nav-divider" aria-hidden="true" />
 
@@ -258,8 +269,10 @@ export function App() {
         className={`workspace map-layout-${mapLayout} ${mapVisible ? 'map-visible' : 'map-hidden'}`}
         style={
           {
-            '--clip-right': `${ui.jei ? Math.round(340 * uiScale) : 0}px`,
-            '--clip-bottom': `${ui.workbenchDock ? Math.round(238 * uiScale) : Math.round(46 * uiScale)}px`,
+            // On phones JEI floats above the world instead of docking, so it never shrinks the canvas.
+            '--clip-right': `${ui.jei && !mobileTouchUi ? Math.round(340 * uiScale) : 0}px`,
+            // Phones keep the 3D viewport fixed while the backpack drawer overlays it.
+            '--clip-bottom': `${mobileTouchUi ? 46 : Math.round((ui.workbenchDock ? 238 : 46) * uiScale)}px`,
           } as React.CSSProperties
         }
       >

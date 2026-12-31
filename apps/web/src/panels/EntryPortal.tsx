@@ -208,7 +208,7 @@ export function EntryPortal() {
                 <span className="entry-tag">v{APP_VERSION}</span>
               </div>
               <div className="entry-sub">
-                选择皮肤站账号与后端 MC 服务器进入空岛世界 · 未登录将以观察者只读模式进入（{guest.guestName}）
+                选择皮肤站账号与后端 MC 服务器进入空岛世界 · 未登录将以临时访客进入，可在出生点领地内建造（{guest.guestName}）
               </div>
             </div>
           </div>
@@ -251,7 +251,7 @@ export function EntryPortal() {
 
             {savedAccounts.length === 0 ? (
               <div className="entry-empty">
-                暂无已保存账号。点击右上角「+ 添加账号」登录皮肤站，或直接点击右下角以「👁 观察者只读模式」进入浏览。
+                暂无已保存账号。点击右上角「+ 添加账号」登录皮肤站，或直接点击右下角以「👁 临时访客」进入，可在出生点领地内使用临时建筑栏建造。
               </div>
             ) : (
               <div className="entry-list">
@@ -456,7 +456,7 @@ export function EntryPortal() {
               ? '本地离线预览（Mock）无需登录，直接进入'
               : activeAccount
                 ? `将以账号「${activeAccount.name}」进入 ${selectedServer}`
-                : `未选中账号，将以「👁 ${guest.guestName} 观察者只读模式」进入 ${selectedServer}`}
+                : `未选中账号，将以「👁 ${guest.guestName} 临时访客」进入 ${selectedServer}（出生点领地内可编辑）`}
           </div>
           <div className="entry-cta">
             <button className="entry-btn-ghost" onClick={() => void handleEnter('mock')}>

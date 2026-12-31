@@ -88,10 +88,14 @@ public class FtbChunksBridgeAdapter {
      * Returns null if allowed, or a localized denial message if blocked.
      */
     public String checkBlockModifyPermission(ServerLevel level, BlockPos pos, boolean isEdit) {
-        if (!config.enforceFtbChunksClaim || !isAvailable()) return null;
         if (!playerService.isLoggedIn()) {
-            return "观察者模式无法修改世界，请先登录皮肤站账号";
+            if (!config.guestSpawnEditEnabled) {
+                return "观察者模式无法修改世界，请先登录皮肤站账号";
+            }
+            if (playerService.isInGuestBuildZone(level, pos)) return null;
+            return "临时访客仅可编辑出生点领地内的方块，其他区域请先登录皮肤站账号";
         }
+        if (!config.enforceFtbChunksClaim || !isAvailable()) return null;
         if (playerService.isOp()) return null;
         UUID accountUuid = playerService.getActiveUuid();
         if (accountUuid == null) return "请先登录皮肤站账号";

@@ -18,9 +18,10 @@ Create kinetics/filters, FTB Quests and audio/render metadata to the web client.
 1. Build the jar (below) or download it from the GitHub Releases page.
 2. Put `webmodpacks-bridge-neoforge-1.21.1-2.0.0.jar` into the dedicated server's `mods/` folder.
 3. Start the server once. The mod creates `config/webmodpacks-bridge.json` next to the server
-   (older configs with legacy packId values (`atm10sky`, `neoforge-1.21.1`) are migrated automatically
-   to `packId=webmodpacks`, `packName=Web Modpacks`; the file also holds bind host/port, token,
-   allowed origins, world center, guest/OP settings).
+   (fresh configs default to `packId=webmodpacks`, `packName=Web Modpacks`; **existing configs keep
+   their own `packId`/`packName` untouched** — they describe the server/modpack identity and are used
+   e.g. for the FTB Quests book title; the file also holds bind host/port, token, allowed origins,
+   world center, guest/OP settings).
 4. Make sure the bridge port is reachable by the web client / gateway (the bridge shares the game
    port or uses the configured port; see `net/` and root `AGENTS.md`). Open the web client, add your
    server address `host:port`, log in with your Minecraft skin-site account (Yggdrasil) or browse as a

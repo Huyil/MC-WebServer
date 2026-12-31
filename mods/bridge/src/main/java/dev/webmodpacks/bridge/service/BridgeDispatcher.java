@@ -70,6 +70,16 @@ public class BridgeDispatcher {
         "create.filterItemSet"
     );
 
+    /** Write methods temporarily opened to guests; every target is still checked against the spawn plot. */
+    private static final Set<String> GUEST_BUILD_METHODS = Set.of(
+        "world.place",
+        "world.break",
+        "world.use",
+        "menu.open",
+        "menu.state",
+        "player.selectHotbar"
+    );
+
     private static final Set<String> READ_ONLY_METHODS = Set.of(
         "server.handshake",
         "world.snapshot",
@@ -261,8 +271,11 @@ public class BridgeDispatcher {
                         ok.addProperty("spectator", true);
                         return ok;
                     }
-                    if (!READ_ONLY_METHODS.contains(method)) {
-                        throw new SecurityException("观察者模式仅支持浏览，请先登录皮肤站账号");
+                    boolean guestBuildCall = config.guestSpawnEditEnabled && GUEST_BUILD_METHODS.contains(method);
+                    if (!READ_ONLY_METHODS.contains(method) && !guestBuildCall) {
+                        throw new SecurityException(config.guestSpawnEditEnabled
+                            ? "临时访客仅可在出生点领地内建造，其他操作请先登录皮肤站账号"
+                            : "观察者模式仅支持浏览，请先登录皮肤站账号");
                     }
                 }
                 JsonElement res = dispatchInternal(method, params, sid);
@@ -325,6 +338,7 @@ public class BridgeDispatcher {
         out.addProperty("requireOpForCreative", config.requireOpForCreative);
         out.addProperty("enforceFtbChunksClaim", config.enforceFtbChunksClaim);
         out.addProperty("allowGuestSpectator", config.allowGuestSpectator);
+        out.addProperty("guestBuildEnabled", config.guestSpawnEditEnabled);
         out.addProperty("maxWsConnections", config.maxWsConnections);
         out.addProperty("maxRpcPerSecond", config.maxRpcPerSecond);
         out.addProperty("auditTotal", auditLogService != null ? auditLogService.getTotalCount() : 0L);

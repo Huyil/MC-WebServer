@@ -56,10 +56,12 @@ export function LoginModal() {
               👁
             </div>
             <div className="login-current-meta">
-              <div style={{ fontWeight: 700, fontSize: 14 }}>临时观察者：{guest.guestName}</div>
+              <div style={{ fontWeight: 700, fontSize: 14 }}>临时访客：{guest.guestName}</div>
               <div className="panel-sub">浏览器指纹 ID: {guest.fingerprint} · 仅保存本地偏好与视角</div>
               <div className="panel-sub" style={{ color: '#93c5fd' }}>
-                未登录状态下仅支持只读浏览（无法放置/破坏方块、操作机器或执行写指令）
+                {authInfo?.guestBuildEnabled
+                  ? '未登录可在出生点领地内使用临时建筑栏放置、破坏方块并使用方块；离开领地、操作容器物品或执行写指令仍需登录皮肤站账号'
+                  : '未登录状态下仅支持只读浏览（无法放置/破坏方块、操作机器或执行写指令）'}
               </div>
             </div>
           </div>

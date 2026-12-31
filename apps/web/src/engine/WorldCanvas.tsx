@@ -4,6 +4,9 @@ import type { BlockFace, Vec3, WorldMobEntity } from '@wmp/protocol';
 import { matchesMouseBinding, useGameStore, type CreateScrollItem } from '../store/gameStore';
 import { CreateScrollHud } from '../components/CreateScrollHud';
 import { CreateValueBoard } from '../components/CreateValueBoard';
+import { MobileTouchControls } from '../components/MobileTouchControls';
+import { isMobileBrowser, type MobileTouchControlBridge, type MobileTouchMode } from '../lib/mobile-input';
+import { canEditWorldAt, worldEditDeniedMessage } from '../lib/guest-build';
 import { clientAssets } from '../lib/assets';
 import { heldItemIdOf } from '../lib/createFilter';
 import {
@@ -18,6 +21,7 @@ import {
 } from '../lib/miningPrediction';
 import { getLocalizedNameFromMap } from '../lib/i18n';
 import { readHtml5Drag, registerDropZone, type DragItemPayload } from '../lib/itemDrag';
+import { isLikelyInteractiveBlockId } from '../lib/worldPrediction';
 import { soundManager } from '../lib/sounds';
 import { gatewayClient } from '../lib/ws-client';
 import {
@@ -273,12 +277,38 @@ interface ActiveParticle {
   groundY: number;
 }
 
+interface TouchWorldPoint {
+  x: number;
+  y: number;
+}
+
+interface TouchGestureState {
+  kind: 'single' | 'pinch' | 'suppress';
+  pointerId: number;
+  mode: MobileTouchMode | null;
+  startX: number;
+  startY: number;
+  lastX: number;
+  lastY: number;
+  moved: boolean;
+  moving: boolean;
+  longPressTimer: number | null;
+  longPressTriggered: boolean;
+  actionKey: string | null;
+  facingActive: boolean;
+  pinchIds: [number, number] | null;
+  pinchStartDist: number;
+  pinchStartRadius: number;
+}
+
 const particleBoxGeo = new THREE.BoxGeometry(0.11, 0.11, 0.11);
 const ultimineEdgeGeo = new THREE.EdgesGeometry(new THREE.BoxGeometry(1.022, 1.022, 1.022));
 const ultimineEdgeMat = new THREE.LineBasicMaterial({ color: '#ffd059', transparent: true, opacity: 0.9 });
 
 export function WorldCanvas() {
   const containerRef = useRef<HTMLDivElement>(null);
+  const touchUiEnabledRef = useRef(isMobileBrowser());
+  const touchBridgeRef = useRef<MobileTouchControlBridge | null>(null);
   const world = useGameStore((s) => s.world);
   const worldVersion = useGameStore((s) => s.worldVersion);
   const droppedItems = useGameStore((s) => s.droppedItems);
@@ -296,6 +326,7 @@ export function WorldCanvas() {
   const jade = useGameStore((s) => s.jade);
 
   const [facingHud, setFacingHud] = useState<BlockFace | null>(null);
+  const [facingHudTouch, setFacingHudTouch] = useState(false);
   const [miningHud, setMiningHud] = useState<{ progress: number; secLeft: number; canHarvest: boolean } | null>(null);
   const [hoveredMobHud, setHoveredMobHud] = useState<{ mob: WorldMobEntity; x: number; y: number } | null>(null);
   const [createScrollHud, setCreateScrollHud] = useState<{
@@ -368,6 +399,7 @@ export function WorldCanvas() {
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
+    const touchUiEnabled = touchUiEnabledRef.current;
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color('#131c2e');
@@ -417,6 +449,31 @@ export function WorldCanvas() {
     );
     hoverBox.visible = false;
     scene.add(hoverBox);
+
+    // Touch target highlight: a translucent face fill plus crisp edges, tinted by the active
+    // mobile action so the finger-targeted block stays obvious without a mouse cursor.
+    const touchHighlightFill = new THREE.Mesh(
+      new THREE.BoxGeometry(1.008, 1.008, 1.008),
+      new THREE.MeshBasicMaterial({
+        color: '#64d9ff',
+        transparent: true,
+        opacity: 0.24,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
+      }),
+    );
+    const touchHighlightEdges = new THREE.LineSegments(
+      new THREE.EdgesGeometry(new THREE.BoxGeometry(1.022, 1.022, 1.022)),
+      new THREE.LineBasicMaterial({ color: '#64d9ff', transparent: true, opacity: 1 }),
+    );
+    touchHighlightFill.visible = false;
+    touchHighlightEdges.visible = false;
+    touchHighlightFill.renderOrder = 6;
+    touchHighlightEdges.renderOrder = 7;
+    scene.add(touchHighlightFill);
+    scene.add(touchHighlightEdges);
 
     const ghostBox = new THREE.Mesh(
       new THREE.BoxGeometry(1.005, 1.005, 1.005),
@@ -708,6 +765,10 @@ export function WorldCanvas() {
     } | null = null;
     let miningToken = 0;
     let continueTimer: number | null = null;
+    // Bedrock long-press look-drags pause retargeting until the finger rests.
+    let touchDragMoving = false;
+    // Incremented whenever a touch break target changes or ends, invalidating stale auto-continue work.
+    let touchBreakSeq = 0;
     // Latest Ultimine preview response, reused for crack overlays and optimistic removal.
     let lastUltiminePreview: { key: string; positions: Vec3[] } | null = null;
     // Last block the server reported unbreakable, so holding the button does not spam retries/toasts.
@@ -763,16 +824,60 @@ export function WorldCanvas() {
         });
     };
 
+    const breakInCreative = async (
+      hit: { x: number; y: number; z: number; face: BlockFace },
+      useUltimine: boolean,
+    ): Promise<Vec3[]> => {
+      const store = useGameStore.getState();
+      const targets: Vec3[] = [{ x: hit.x, y: hit.y, z: hit.z }];
+      if (useUltimine) {
+        const uKey = `${hit.x},${hit.y},${hit.z}:${hit.face}`;
+        if (lastUltiminePreview?.key === uKey && lastUltiminePreview.positions.length > 0) {
+          targets.splice(0, targets.length, ...lastUltiminePreview.positions.map((p) => ({ x: p.x, y: p.y, z: p.z })));
+        }
+        requestUltiminePreview(hit);
+      }
+      const particleColors = new Map<string, number>();
+      for (const t of targets) particleColors.set(miningKeyOf(t), getBlockParticleColor(t.x, t.y, t.z));
+      const pending = store.breakBlock(hit.x, hit.y, hit.z, {
+        face: hit.face,
+        ultimine: useUltimine,
+        optimisticPositions: useUltimine ? targets : undefined,
+      });
+      clearUltimineOutlines();
+      const broken = await pending;
+      for (const p of broken.slice(0, 16)) {
+        spawnBreakParticles(p.x, p.y, p.z, broken.length > 1 ? 7 : 16, particleColors.get(miningKeyOf(p)));
+      }
+      return broken;
+    };
+
     const scheduleAutoContinue = () => {
       if (continueTimer !== null) window.clearTimeout(continueTimer);
+      const scheduledSeq = touchBreakSeq;
       continueTimer = window.setTimeout(() => {
         continueTimer = null;
         if (activeBreakButton === null || mining) return;
+        if (activeBreakButton === 'touch' && scheduledSeq !== touchBreakSeq) return;
         const st = useGameStore.getState();
-        if (!st.player || st.player.creative || st.chatOpen) return;
+        if (!st.player || st.chatOpen || touchDragMoving) return;
         const hit = raycastVoxel(lastX, lastY);
-        if (!hit) return;
-        startSurvivalMining(hit, ultimineEnabledRef.current);
+        if (!hit) {
+          if (activeBreakButton === 'touch') hideTouchHighlight();
+          return;
+        }
+        const useUltimine = ultimineEnabledRef.current || (activeBreakButton === 'touch' && touchGesture?.mode === 'ultimine');
+        if (activeBreakButton === 'touch') showTouchHighlight(hit, useUltimine ? 'ultimine' : 'break');
+        if (st.player.creative) {
+          if (activeBreakButton !== 'touch') return;
+          void breakInCreative(hit, useUltimine).then((broken) => {
+            if (broken.length > 0 && activeBreakButton === 'touch' && scheduledSeq === touchBreakSeq && !touchDragMoving) {
+              scheduleAutoContinue();
+            }
+          });
+          return;
+        }
+        startSurvivalMining(hit, useUltimine);
       }, 30);
     };
 
@@ -958,6 +1063,7 @@ export function WorldCanvas() {
       windowFocused = false;
       pressedKeys.clear();
       useGameStore.getState().setUltimineHeld(false);
+      resetTouchInteraction?.();
       activeBreakButton = null;
       cancelMining();
       if (facingDrag) {
@@ -1275,7 +1381,7 @@ export function WorldCanvas() {
     };
 
     let activeMouseButton: number | null = null;
-    let activeBreakButton: number | null = null;
+    let activeBreakButton: number | 'touch' | null = null;
 
     interface RightHoldState {
       button: number;
@@ -1301,6 +1407,7 @@ export function WorldCanvas() {
     };
 
     const onPointerDown = (e: PointerEvent) => {
+      if (touchUiEnabled && e.pointerType === 'touch') return;
       lastX = e.clientX;
       lastY = e.clientY;
       const store = useGameStore.getState();
@@ -1425,28 +1532,7 @@ export function WorldCanvas() {
         const useUltimine = ultimineEnabledRef.current;
 
         if (store.player?.creative) {
-          const targets: Vec3[] = [{ x: hit.x, y: hit.y, z: hit.z }];
-          if (useUltimine) {
-            const uKey = `${hit.x},${hit.y},${hit.z}:${hit.face}`;
-            if (lastUltiminePreview?.key === uKey && lastUltiminePreview.positions.length > 0) {
-              targets.splice(0, targets.length, ...lastUltiminePreview.positions.map((p) => ({ x: p.x, y: p.y, z: p.z })));
-            }
-            requestUltiminePreview(hit);
-          }
-          const particleColors = new Map<string, number>();
-          for (const t of targets) particleColors.set(miningKeyOf(t), getBlockParticleColor(t.x, t.y, t.z));
-          void store
-            .breakBlock(hit.x, hit.y, hit.z, {
-              face: hit.face,
-              ultimine: useUltimine,
-              optimisticPositions: useUltimine ? targets : undefined,
-            })
-            .then((broken) => {
-              for (const p of broken.slice(0, 16)) {
-                spawnBreakParticles(p.x, p.y, p.z, broken.length > 1 ? 7 : 16, particleColors.get(miningKeyOf(p)));
-              }
-              clearUltimineOutlines();
-            });
+          void breakInCreative(hit, useUltimine);
           return;
         }
 
@@ -1459,6 +1545,7 @@ export function WorldCanvas() {
     };
 
     const onPointerMove = (e: PointerEvent) => {
+      if (touchUiEnabled && e.pointerType === 'touch') return;
       const dx = e.clientX - lastX;
       const dy = e.clientY - lastY;
       lastX = e.clientX;
@@ -1647,6 +1734,7 @@ export function WorldCanvas() {
     };
 
     const onPointerUp = (e: PointerEvent) => {
+      if (touchUiEnabled && e.pointerType === 'touch') return;
       const store = useGameStore.getState();
       const mb = store.mouseBindings;
 
@@ -1772,6 +1860,609 @@ export function WorldCanvas() {
     const onContext = (e: MouseEvent) => e.preventDefault();
 
     const dom = renderer.domElement;
+
+    // Mobile touch gestures. Left-hand mode buttons live in MobileTouchControls; the right hand
+    // drives the canvas. Every touch pointer is tracked separately so a held button never leaks
+    // into a world break/place action.
+    const TOUCH_DRAG_SLOP = 9;
+    const TOUCH_LONG_PRESS_MS = 380;
+    const TOUCH_PLACE_HOLD_MS = 320;
+    const TOUCH_REST_MS = 140;
+    const touchWorld = new Map<number, TouchWorldPoint>();
+    const touchIgnored = new Set<number>();
+    let touchGesture: TouchGestureState | null = null;
+    let touchHeldMode: MobileTouchMode | null = null;
+    let touchObserveLatched = false;
+    let touchRestTimer: number | null = null;
+    let touchFacingActive = false;
+    let resetTouchInteraction: (() => void) | null = null;
+
+    type TouchHighlightTone = 'default' | 'place' | 'break' | 'ultimine';
+    const TOUCH_HIGHLIGHT_COLORS: Record<TouchHighlightTone, string> = {
+      default: '#64d9ff',
+      place: '#6ee7a8',
+      break: '#ff7a6e',
+      ultimine: '#ffbe50',
+    };
+    const highlightToneForMode = (mode: MobileTouchMode | null): TouchHighlightTone =>
+      mode === 'place' ? 'place' : mode === 'break' ? 'break' : mode === 'ultimine' ? 'ultimine' : 'default';
+
+    const hideTouchHighlight = () => {
+      touchHighlightFill.visible = false;
+      touchHighlightEdges.visible = false;
+    };
+
+    const showTouchHighlight = (hit: { x: number; y: number; z: number } | null, tone: TouchHighlightTone) => {
+      if (!hit) {
+        hideTouchHighlight();
+        return;
+      }
+      const color = TOUCH_HIGHLIGHT_COLORS[tone];
+      const px = hit.x + 0.5;
+      const py = hit.y + 0.5;
+      const pz = hit.z + 0.5;
+      touchHighlightFill.position.set(px, py, pz);
+      touchHighlightEdges.position.set(px, py, pz);
+      const fillMat = touchHighlightFill.material as THREE.MeshBasicMaterial;
+      fillMat.color.set(color);
+      fillMat.opacity = tone === 'default' ? 0.2 : 0.26;
+      (touchHighlightEdges.material as THREE.LineBasicMaterial).color.set(color);
+      touchHighlightFill.visible = true;
+      touchHighlightEdges.visible = true;
+    };
+
+    const refreshTouchHighlightAt = (x: number, y: number, mode: MobileTouchMode | null) => {
+      if (mode === 'rotate' || mode === 'pan') {
+        hideTouchHighlight();
+        return;
+      }
+      const hit = raycastVoxel(x, y);
+      showTouchHighlight(hit, highlightToneForMode(mode));
+    };
+
+    const effectiveTouchMode = (): MobileTouchMode | null =>
+      touchHeldMode ?? (touchObserveLatched ? 'observe' : null);
+
+    const abortTouchGesture = (opts?: { ignorePointers?: boolean }) => {
+      const g = touchGesture;
+      if (g && g.longPressTimer !== null) {
+        window.clearTimeout(g.longPressTimer);
+        g.longPressTimer = null;
+      }
+      if (touchRestTimer !== null) {
+        window.clearTimeout(touchRestTimer);
+        touchRestTimer = null;
+      }
+      touchGesture = null;
+      touchDragMoving = false;
+      hideTouchHighlight();
+      touchBreakSeq++;
+      if (touchFacingActive) {
+        touchFacingActive = false;
+        setFacingHudTouch(false);
+        if (facingDrag) endFacingDrag();
+        if (!ghostEnabledRef.current) ghostBox.visible = false;
+      }
+      if (activeBreakButton === 'touch') {
+        activeBreakButton = null;
+        cancelMining();
+      }
+      if (opts?.ignorePointers) {
+        for (const id of touchWorld.keys()) touchIgnored.add(id);
+      }
+    };
+
+    const startTouchBreakAt = (x: number, y: number, forceUltimine = false): boolean => {
+      const st = useGameStore.getState();
+      if (!st.enteredWorld || !st.player || st.chatOpen) return false;
+      const hit = raycastVoxel(x, y);
+      if (!hit) {
+        hideTouchHighlight();
+        return false;
+      }
+      const useUltimine = forceUltimine || ultimineEnabledRef.current;
+      showTouchHighlight(hit, useUltimine ? 'ultimine' : 'break');
+      const breakSeq = ++touchBreakSeq;
+      if (touchGesture?.kind === 'single') touchGesture.actionKey = miningKeyOf(hit);
+      activeBreakButton = 'touch';
+      lastX = x;
+      lastY = y;
+      lastUnbreakableKey = '';
+      cancelMining();
+      if (st.player.creative) {
+        void breakInCreative(hit, useUltimine).then((broken) => {
+          if (broken.length > 0 && breakSeq === touchBreakSeq && activeBreakButton === 'touch' && !touchDragMoving) {
+            scheduleAutoContinue();
+          }
+        });
+        return true;
+      }
+      startSurvivalMining(hit, useUltimine);
+      return true;
+    };
+
+    const attackTouchMob = (mobHitId: number) => {
+      const st = useGameStore.getState();
+      const mobInst = state.mobInstances.get(mobHitId);
+      mobInst?.flashHurt();
+      const mp = mobInst?.mob;
+      soundManager.playEvent('minecraft:entity.player.attack.strong', {
+        volume: 0.65,
+        ...(mp ? { position: { x: mp.x, y: mp.y, z: mp.z } } : {}),
+      });
+      void st.attackEntity(mobHitId);
+    };
+
+    const performTouchUseOnly = (x: number, y: number) => {
+      const st = useGameStore.getState();
+      if (!st.enteredWorld || st.chatOpen) return;
+      const dropHit = raycastDrop(x, y);
+      if (dropHit) {
+        void st.pickupItem(dropHit.entityId);
+        return;
+      }
+      const mobHitId = raycastMob(x, y);
+      if (mobHitId !== null) {
+        void st.interactEntity(mobHitId);
+        return;
+      }
+      const hit = raycastVoxel(x, y);
+      if (!hit) return;
+      void st.useBlock(hit.x, hit.y, hit.z, hit.face);
+    };
+
+    const performBedrockTap = (x: number, y: number) => {
+      const st = useGameStore.getState();
+      if (!st.enteredWorld || st.chatOpen) return;
+      const dropHit = raycastDrop(x, y);
+      if (dropHit) {
+        void st.pickupItem(dropHit.entityId);
+        return;
+      }
+      const mobHitId = raycastMob(x, y);
+      if (mobHitId !== null) {
+        void st.interactEntity(mobHitId);
+        return;
+      }
+      const hit = raycastVoxel(x, y);
+      if (!hit) return;
+      const camBackward = new THREE.Vector3(Math.sin(goalSpherical.theta), 0, Math.cos(goalSpherical.theta));
+      const selectedItem = st.player?.hotbar?.[st.player.selectedHotbar ?? 0];
+      const facing = placementFacing(selectedItem, hit.face, camBackward);
+      const heldId = heldItemIdOf(st.player);
+      const heldIsBlock = Boolean(heldId && isBlockDropItem(heldId, st.itemMap.get(heldId)?.isBlock));
+      const blockId = st.world ? getBlockIdAt(st.world, hit.x, hit.y, hit.z) : null;
+      const hasBlockEntity = Boolean(st.world?.blockEntities?.[`${hit.x},${hit.y},${hit.z}`]);
+      const interactive =
+        isLikelyInteractiveBlockId(blockId) ||
+        hasBlockEntity ||
+        Boolean(blockId && /^(?:create|ae2|fluxnetworks):/.test(blockId));
+      // Bedrock touch: tapping plain terrain with a block in hand places it directly. Interactive
+      // blocks still take priority so chests / machines stay usable while holding building blocks.
+      if (heldIsBlock && !interactive) {
+        void st.placeBlock(hit.x + hit.nx, hit.y + hit.ny, hit.z + hit.nz, hit.face, facing);
+        return;
+      }
+      void st.smartRightClick(hit.x, hit.y, hit.z, hit.nx, hit.ny, hit.nz, hit.face, facing);
+    };
+
+    const performTouchPlaceOnce = (x: number, y: number) => {
+      const st = useGameStore.getState();
+      if (!st.enteredWorld || !st.player || st.chatOpen) return;
+      const heldId = heldItemIdOf(st.player);
+      if (!heldId || !isBlockDropItem(heldId, st.itemMap.get(heldId)?.isBlock)) {
+        st.pushToast('info', '请先在快捷栏选择要放置的方块');
+        return;
+      }
+      const hit = raycastVoxel(x, y);
+      if (!hit) return;
+      const tx = hit.x + hit.nx;
+      const ty = hit.y + hit.ny;
+      const tz = hit.z + hit.nz;
+      const auth = st.authInfo;
+      if (!canEditWorldAt(auth, tx, tz, st.world?.dimension)) {
+        st.pushToast('info', worldEditDeniedMessage(auth));
+        return;
+      }
+      const camBackward = new THREE.Vector3(Math.sin(goalSpherical.theta), 0, Math.cos(goalSpherical.theta));
+      const selectedItem = st.player.hotbar?.[st.player.selectedHotbar ?? 0];
+      const facing = placementFacing(selectedItem, hit.face, camBackward);
+      void st.placeBlock(tx, ty, tz, hit.face, facing);
+    };
+
+    const startTouchPlaceDirection = (g: TouchGestureState) => {
+      if (g.facingActive || touchGesture !== g) return;
+      const st = useGameStore.getState();
+      if (!st.enteredWorld || !st.player || st.chatOpen) return;
+      const heldId = heldItemIdOf(st.player);
+      if (!heldId || !isBlockDropItem(heldId, st.itemMap.get(heldId)?.isBlock)) return;
+      const hit = raycastVoxel(g.lastX, g.lastY);
+      if (!hit) return;
+      if (facingDrag) endFacingDrag();
+      const camBackward = new THREE.Vector3(Math.sin(goalSpherical.theta), 0, Math.cos(goalSpherical.theta));
+      const selectedItem = st.player.hotbar?.[st.player.selectedHotbar ?? 0];
+      const initFacing = placementFacing(selectedItem, hit.face, camBackward);
+      const tx = hit.x + hit.nx;
+      const ty = hit.y + hit.ny;
+      const tz = hit.z + hit.nz;
+      facingDrag = { tx, ty, tz, face: hit.face, startX: g.lastX, startY: g.lastY, facing: initFacing };
+      g.facingActive = true;
+      touchFacingActive = true;
+      setFacingHudTouch(true);
+      ghostBox.visible = true;
+      ghostBox.position.set(tx + 0.5, ty + 0.5, tz + 0.5);
+      facingArrow.position.set(tx + 0.5, ty + 0.55, tz + 0.5);
+      showFacingArrows();
+      applyFacing(initFacing);
+      dom.style.cursor = 'default';
+    };
+
+    const updateTouchPlaceFacing = (x: number, y: number) => {
+      if (!touchFacingActive || !facingDrag) return;
+      showFacingArrows();
+      const arrowFacing = raycastFacingArrow(x, y);
+      if (arrowFacing) {
+        if (arrowFacing !== facingDrag.facing) applyFacing(arrowFacing);
+        return;
+      }
+      const totalDx = x - facingDrag.startX;
+      const totalDy = y - facingDrag.startY;
+      if (Math.hypot(totalDx, totalDy) <= 10) return;
+      const forward = new THREE.Vector3(-Math.sin(goalSpherical.theta), 0, -Math.cos(goalSpherical.theta));
+      const right = new THREE.Vector3(Math.cos(goalSpherical.theta), 0, -Math.sin(goalSpherical.theta));
+      const dragWorld = new THREE.Vector3().addScaledVector(right, totalDx).addScaledVector(forward, -totalDy);
+      const nextFacing = vecToHorizontalFacing(dragWorld);
+      if (nextFacing !== facingDrag.facing) applyFacing(nextFacing);
+    };
+
+    const updateTouchBreakTarget = (g: TouchGestureState, x: number, y: number) => {
+      const hit = raycastVoxel(x, y);
+      if (!hit) {
+        hideTouchHighlight();
+        if (g.actionKey !== null) {
+          touchBreakSeq++;
+          g.actionKey = null;
+          lastX = x;
+          lastY = y;
+          cancelMining();
+        }
+        return;
+      }
+      lastX = x;
+      lastY = y;
+      showTouchHighlight(hit, highlightToneForMode(g.mode));
+      if (miningKeyOf(hit) === g.actionKey) return;
+      startTouchBreakAt(x, y, g.mode === 'ultimine');
+    };
+
+    const suppressTouchGesture = (): TouchGestureState => ({
+      kind: 'suppress',
+      pointerId: -1,
+      mode: null,
+      startX: 0,
+      startY: 0,
+      lastX: 0,
+      lastY: 0,
+      moved: false,
+      moving: false,
+      longPressTimer: null,
+      longPressTriggered: false,
+      actionKey: null,
+      facingActive: false,
+      pinchIds: null,
+      pinchStartDist: 1,
+      pinchStartRadius: goalSpherical.radius,
+    });
+
+    const beginTouchPinch = () => {
+      const ids = Array.from(touchWorld.keys()).filter((id) => !touchIgnored.has(id));
+      if (ids.length < 2) return;
+      const [a, b] = ids;
+      const pa = touchWorld.get(a)!;
+      const pb = touchWorld.get(b)!;
+      abortTouchGesture();
+      touchGesture = {
+        kind: 'pinch',
+        pointerId: -1,
+        mode: null,
+        startX: 0,
+        startY: 0,
+        lastX: 0,
+        lastY: 0,
+        moved: true,
+        moving: false,
+        longPressTimer: null,
+        longPressTriggered: false,
+        actionKey: null,
+        facingActive: false,
+        pinchIds: [a, b],
+        pinchStartDist: Math.max(1, Math.hypot(pa.x - pb.x, pa.y - pb.y)),
+        pinchStartRadius: goalSpherical.radius,
+      };
+    };
+
+    const beginSingleTouch = (id: number, x: number, y: number) => {
+      const st = useGameStore.getState();
+      if (!st.enteredWorld || !st.player || st.chatOpen) {
+        touchIgnored.add(id);
+        touchGesture = suppressTouchGesture();
+        return;
+      }
+      const mode = effectiveTouchMode();
+      const g: TouchGestureState = {
+        kind: 'single',
+        pointerId: id,
+        mode,
+        startX: x,
+        startY: y,
+        lastX: x,
+        lastY: y,
+        moved: false,
+        moving: false,
+        longPressTimer: null,
+        longPressTriggered: false,
+        actionKey: null,
+        facingActive: false,
+        pinchIds: null,
+        pinchStartDist: 1,
+        pinchStartRadius: goalSpherical.radius,
+      };
+      touchGesture = g;
+      hideTouchHighlight();
+
+      if (mode === 'break' || mode === 'ultimine') {
+        const dropHit = raycastDrop(x, y);
+        if (dropHit) {
+          void st.pickupItem(dropHit.entityId);
+          return;
+        }
+        const mobHitId = raycastMob(x, y);
+        if (mobHitId !== null) {
+          attackTouchMob(mobHitId);
+          return;
+        }
+        startTouchBreakAt(x, y, mode === 'ultimine');
+        return;
+      }
+      if (mode === 'place') {
+        refreshTouchHighlightAt(x, y, mode);
+        g.longPressTimer = window.setTimeout(() => {
+          g.longPressTimer = null;
+          if (touchGesture !== g || g.moved || g.kind !== 'single' || !touchWorld.has(g.pointerId)) return;
+          if (effectiveTouchMode() !== 'place') return;
+          startTouchPlaceDirection(g);
+        }, TOUCH_PLACE_HOLD_MS);
+        return;
+      }
+      if (mode === null) {
+        const dropHit = raycastDrop(x, y);
+        const mobHitId = raycastMob(x, y);
+        if (!dropHit && mobHitId === null && raycastVoxel(x, y)) {
+          refreshTouchHighlightAt(x, y, mode);
+          g.longPressTimer = window.setTimeout(() => {
+            g.longPressTimer = null;
+            if (touchGesture !== g || g.moved || g.kind !== 'single' || !touchWorld.has(g.pointerId)) return;
+            if (effectiveTouchMode() !== null) return;
+            const cur = useGameStore.getState();
+            if (!cur.enteredWorld || !cur.player || cur.chatOpen) return;
+            g.longPressTriggered = startTouchBreakAt(g.startX, g.startY);
+          }, TOUCH_LONG_PRESS_MS);
+        }
+        return;
+      }
+      if (mode === 'observe') refreshTouchHighlightAt(x, y, mode);
+    };
+
+    const onTouchPointerDown = (e: PointerEvent) => {
+      if (!touchUiEnabled || e.pointerType !== 'touch') return;
+      e.preventDefault();
+      const id = e.pointerId;
+      touchWorld.set(id, { x: e.clientX, y: e.clientY });
+      if (touchGesture && (touchGesture.kind === 'pinch' || touchGesture.kind === 'suppress')) {
+        touchIgnored.add(id);
+        return;
+      }
+      if (touchGesture) {
+        beginTouchPinch();
+        return;
+      }
+      beginSingleTouch(id, e.clientX, e.clientY);
+    };
+
+    const onTouchPointerMove = (e: PointerEvent) => {
+      if (!touchUiEnabled || e.pointerType !== 'touch') return;
+      const p = touchWorld.get(e.pointerId);
+      if (!p) return;
+      p.x = e.clientX;
+      p.y = e.clientY;
+      if (touchIgnored.has(e.pointerId)) return;
+      const g = touchGesture;
+      if (!g || g.kind === 'suppress') return;
+
+      if (g.kind === 'pinch') {
+        if (!g.pinchIds) return;
+        const pa = touchWorld.get(g.pinchIds[0]);
+        const pb = touchWorld.get(g.pinchIds[1]);
+        if (!pa || !pb) return;
+        if (e.cancelable) e.preventDefault();
+        const dist = Math.max(1, Math.hypot(pa.x - pb.x, pa.y - pb.y));
+        goalSpherical.radius = Math.max(5, Math.min(130, g.pinchStartRadius * (g.pinchStartDist / dist)));
+        return;
+      }
+      if (g.pointerId !== e.pointerId) return;
+      if (e.cancelable) e.preventDefault();
+
+      // Break / place buttons never move the camera. The finger itself is the cursor: break
+      // retargets whatever block lies under it, while place only edits the facing preview.
+      if (g.mode === 'break' || g.mode === 'ultimine') {
+        g.lastX = e.clientX;
+        g.lastY = e.clientY;
+        updateTouchBreakTarget(g, e.clientX, e.clientY);
+        return;
+      }
+      if (g.mode === 'place') {
+        g.lastX = e.clientX;
+        g.lastY = e.clientY;
+        if (g.facingActive) {
+          g.moved = true;
+          updateTouchPlaceFacing(e.clientX, e.clientY);
+          return;
+        }
+        refreshTouchHighlightAt(e.clientX, e.clientY, 'place');
+        if (!g.moved && Math.hypot(e.clientX - g.startX, e.clientY - g.startY) > TOUCH_DRAG_SLOP) {
+          g.moved = true;
+          if (g.longPressTimer !== null) {
+            window.clearTimeout(g.longPressTimer);
+            g.longPressTimer = null;
+          }
+        }
+        return;
+      }
+
+      if (!g.moved) {
+        if (Math.hypot(e.clientX - g.startX, e.clientY - g.startY) <= TOUCH_DRAG_SLOP) return;
+        g.moved = true;
+        hideTouchHighlight();
+        g.lastX = g.startX;
+        g.lastY = g.startY;
+        if (g.longPressTimer !== null) {
+          window.clearTimeout(g.longPressTimer);
+          g.longPressTimer = null;
+        }
+        if (g.longPressTriggered) {
+          touchDragMoving = true;
+          g.moving = true;
+        }
+      }
+      const dx = e.clientX - g.lastX;
+      const dy = e.clientY - g.lastY;
+      g.lastX = e.clientX;
+      g.lastY = e.clientY;
+
+      if (g.mode === 'pan') {
+        const panSpeed = goalSpherical.radius * 0.00145;
+        const forward = new THREE.Vector3(-Math.sin(goalSpherical.theta), 0, -Math.cos(goalSpherical.theta));
+        const right = new THREE.Vector3(Math.cos(goalSpherical.theta), 0, -Math.sin(goalSpherical.theta));
+        goalTarget.addScaledVector(right, -dx * panSpeed);
+        goalTarget.addScaledVector(forward, dy * panSpeed);
+        lastPanInputAt = performance.now();
+        panDirty = true;
+      } else {
+        goalSpherical.theta -= dx * 0.007;
+        goalSpherical.phi = Math.max(0.18, Math.min(Math.PI * 0.49, goalSpherical.phi - dy * 0.007));
+      }
+
+      if (g.longPressTriggered) {
+        touchDragMoving = true;
+        g.moving = true;
+        if (touchRestTimer !== null) window.clearTimeout(touchRestTimer);
+        touchRestTimer = window.setTimeout(() => {
+          touchRestTimer = null;
+          if (touchGesture !== g || !g.moved || !touchWorld.has(g.pointerId)) return;
+          g.moving = false;
+          touchDragMoving = false;
+          if (activeBreakButton === 'touch') {
+            lastX = g.lastX;
+            lastY = g.lastY;
+            if (!mining) startTouchBreakAt(g.lastX, g.lastY);
+          }
+        }, TOUCH_REST_MS);
+      }
+    };
+
+    const onTouchPointerUp = (e: PointerEvent, cancelled: boolean) => {
+      if (!touchUiEnabled || e.pointerType !== 'touch') return;
+      const id = e.pointerId;
+      if (!touchWorld.has(id)) {
+        touchIgnored.delete(id);
+        return;
+      }
+      touchWorld.delete(id);
+      touchIgnored.delete(id);
+      const g = touchGesture;
+      if (!g) return;
+
+      if (g.kind === 'suppress') {
+        if (touchWorld.size === 0) touchGesture = null;
+        return;
+      }
+      if (g.kind === 'pinch') {
+        const other = g.pinchIds?.find((pid) => pid !== id);
+        abortTouchGesture();
+        if (other !== undefined && touchWorld.has(other)) touchIgnored.add(other);
+        touchGesture = touchWorld.size > 0 ? suppressTouchGesture() : null;
+        return;
+      }
+      if (g.pointerId !== id) return;
+
+      const wasMoved = g.moved;
+      const wasLongPress = g.longPressTriggered;
+      const mode = g.mode;
+      const sx = g.startX;
+      const sy = g.startY;
+      let facingPlacement: { tx: number; ty: number; tz: number; face: BlockFace; facing: BlockFace } | null = null;
+      if (mode === 'place' && g.facingActive && facingDrag) {
+        facingPlacement = {
+          tx: facingDrag.tx,
+          ty: facingDrag.ty,
+          tz: facingDrag.tz,
+          face: facingDrag.face,
+          facing: facingDrag.facing,
+        };
+        touchFacingActive = false;
+        setFacingHudTouch(false);
+        endFacingDrag();
+        if (!ghostEnabledRef.current) ghostBox.visible = false;
+      }
+      abortTouchGesture();
+      if (cancelled) return;
+      if (mode === 'place') {
+        if (facingPlacement) {
+          void useGameStore
+            .getState()
+            .placeBlock(facingPlacement.tx, facingPlacement.ty, facingPlacement.tz, facingPlacement.face, facingPlacement.facing, true);
+          return;
+        }
+        if (!wasMoved && !wasLongPress) performTouchPlaceOnce(sx, sy);
+        return;
+      }
+      if (wasMoved || wasLongPress) return;
+      if (mode === 'observe') performTouchUseOnly(sx, sy);
+      else if (mode === null) performBedrockTap(sx, sy);
+    };
+
+    const onTouchPointerUpEvent = (e: PointerEvent) => onTouchPointerUp(e, false);
+    const onTouchPointerCancelEvent = (e: PointerEvent) => onTouchPointerUp(e, true);
+
+    const touchBridge: MobileTouchControlBridge = {
+      press: (mode) => {
+        abortTouchGesture({ ignorePointers: true });
+        touchHeldMode = mode;
+      },
+      release: (mode) => {
+        if (touchHeldMode !== mode) return;
+        abortTouchGesture({ ignorePointers: true });
+        touchHeldMode = null;
+      },
+      setObserveLatched: (latched) => {
+        abortTouchGesture({ ignorePointers: true });
+        touchObserveLatched = latched;
+      },
+    };
+    resetTouchInteraction = () => {
+      abortTouchGesture();
+      touchWorld.clear();
+      touchIgnored.clear();
+      touchHeldMode = null;
+    };
+    if (touchUiEnabled) {
+      touchBridgeRef.current = touchBridge;
+      dom.addEventListener('pointerdown', onTouchPointerDown);
+      window.addEventListener('pointermove', onTouchPointerMove, { passive: false });
+      window.addEventListener('pointerup', onTouchPointerUpEvent);
+      window.addEventListener('pointercancel', onTouchPointerCancelEvent);
+    }
+
     dom.addEventListener('pointerdown', onPointerDown);
     dom.addEventListener('pointerleave', clearHover);
     dom.addEventListener('auxclick', onAuxClick);
@@ -2081,6 +2772,16 @@ export function WorldCanvas() {
       document.removeEventListener('visibilitychange', onVisibilityChange);
       dom.removeEventListener('wheel', onWheel);
       dom.removeEventListener('contextmenu', onContext);
+      if (touchUiEnabled) {
+        dom.removeEventListener('pointerdown', onTouchPointerDown);
+        window.removeEventListener('pointermove', onTouchPointerMove);
+        window.removeEventListener('pointerup', onTouchPointerUpEvent);
+        window.removeEventListener('pointercancel', onTouchPointerCancelEvent);
+        abortTouchGesture();
+        touchWorld.clear();
+        touchIgnored.clear();
+        if (touchBridgeRef.current === touchBridge) touchBridgeRef.current = null;
+      }
       for (const ct of crackTextures) ct.dispose();
       crackMat.dispose();
       crackGeo.dispose();
@@ -2823,8 +3524,16 @@ export function WorldCanvas() {
         );
       })()}
       {facingHud && (
-        <div className="facing-hud">
-          放置朝向：<b>{FACING_LABEL[facingHud]}</b>（拖拽选水平 · 鼠标移到上下箭头选上下 · 松开右键放置）
+        <div className={`facing-hud${facingHudTouch ? ' touch' : ''}`}>
+          {facingHudTouch ? (
+            <>
+              放置方向：<b>{FACING_LABEL[facingHud]}</b>（拖动手指调整朝向 · 松开放置一次）
+            </>
+          ) : (
+            <>
+              放置朝向：<b>{FACING_LABEL[facingHud]}</b>（拖拽选水平 · 鼠标移到上下箭头选上下 · 松开右键放置）
+            </>
+          )}
         </div>
       )}
       {hoveredMobHud && showMobs && (() => {
@@ -2894,6 +3603,7 @@ export function WorldCanvas() {
           </div>
         </div>
       )}
+      {touchUiEnabledRef.current && <MobileTouchControls bridgeRef={touchBridgeRef} />}
     </>
   );
 }

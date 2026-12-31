@@ -44,7 +44,7 @@ npm run mcsm:probe
 npm run deploy:mod -- --instance=<实例昵称|UUID> --restart
 ```
 
-Mod 首次启动会在服务端生成 `config/webmodpacks-bridge.json`（默认 `packId=webmodpacks`、`packName=Web Modpacks`；旧版本的旧默认值会自动迁移为通用标识）。请确认 `.env` 中 `BRIDGE_WS_URL` / `BRIDGE_TOKEN` 与桥接实际监听地址一致。
+Mod 首次启动会在服务端生成 `config/webmodpacks-bridge.json`（新配置默认 `packId=webmodpacks`、`packName=Web Modpacks`；**已有配置里的 `packId`/`packName` 属于服务器/整合包自身身份，原样保留、不做品牌迁移**——它们也决定 FTB Quests 任务书标题）。请确认 `.env` 中 `BRIDGE_WS_URL` / `BRIDGE_TOKEN` 与桥接实际监听地址一致。
 
 ### 3. 提取 NeoForge 客户端渲染资产（可选增强）
 

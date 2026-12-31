@@ -23,6 +23,7 @@ const LAYOUT_BUTTONS: Array<{ id: MapLayoutMode; icon: string; label: string; ti
 const DEFAULT_MINI_ZOOM = 1.6;
 const MINI_ZOOM_MIN = 1;
 const MINI_ZOOM_MAX = 4;
+const MINIMAP_PEEK_HOLD_MS = 260;
 const DEFAULT_CANVAS_BOX = { w: 208, h: 200 };
 const MINI_DRAG_THRESHOLD = 4;
 // Compact minimap pan is a temporary view offset; keep at least half the map texture on screen.
@@ -106,6 +107,8 @@ export function MinimapPanel() {
   const offscreenRef = useRef<HTMLCanvasElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
+  const peekRef = useRef<{ pointerId: number; timer: number; active: boolean; finish: (e?: Event) => void } | null>(null);
+  const suppressRestoreClickRef = useRef(false);
   const panStateRef = useRef<{
     startX: number;
     startY: number;
@@ -150,8 +153,49 @@ export function MinimapPanel() {
     return () => {
       dragCleanupRef.current?.();
       dragCleanupRef.current = null;
+      const peek = peekRef.current;
+      if (peek) {
+        window.clearTimeout(peek.timer);
+        window.removeEventListener('pointerup', peek.finish);
+        window.removeEventListener('pointercancel', peek.finish);
+        window.removeEventListener('blur', peek.finish);
+        peekRef.current = null;
+        if (peek.active) setMapVisible(false);
+      }
     };
-  }, []);
+  }, [setMapVisible]);
+
+  const handleRestorePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (peekRef.current) return;
+    const pointerId = e.pointerId;
+    const peek = { pointerId, timer: 0, active: false, finish: (_ev?: Event) => {} };
+    const finish = (ev?: Event) => {
+      if (ev && 'pointerId' in ev && (ev as PointerEvent).pointerId !== pointerId) return;
+      window.clearTimeout(peek.timer);
+      window.removeEventListener('pointerup', finish);
+      window.removeEventListener('pointercancel', finish);
+      window.removeEventListener('blur', finish);
+      if (peekRef.current === peek) peekRef.current = null;
+      if (!peek.active) return;
+      suppressRestoreClickRef.current = true;
+      setMapVisible(false);
+      window.setTimeout(() => {
+        suppressRestoreClickRef.current = false;
+      }, 450);
+    };
+    peek.finish = finish;
+    peek.timer = window.setTimeout(() => {
+      if (peekRef.current !== peek) return;
+      peek.active = true;
+      suppressRestoreClickRef.current = true;
+      setMapVisible(true);
+    }, MINIMAP_PEEK_HOLD_MS);
+    peekRef.current = peek;
+    window.addEventListener('pointerup', finish);
+    window.addEventListener('pointercancel', finish);
+    window.addEventListener('blur', finish);
+  };
 
   // Docked / floating minimap fills the whole panel area (rectangular), so measure it live.
   useEffect(() => {
@@ -780,8 +824,15 @@ export function MinimapPanel() {
       <button
         type="button"
         className="minimap-restore-pill"
-        onClick={() => setMapVisible(true)}
-        title="显示 FTB 区块地图"
+        onPointerDown={handleRestorePointerDown}
+        onClick={() => {
+          if (suppressRestoreClickRef.current) {
+            suppressRestoreClickRef.current = false;
+            return;
+          }
+          setMapVisible(true);
+        }}
+        title="轻点固定显示；长按临时查看地图，松手最小化"
       >
         🗺 地图
       </button>

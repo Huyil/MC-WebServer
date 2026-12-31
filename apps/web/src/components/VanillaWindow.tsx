@@ -1,5 +1,9 @@
 import { useEffect, useRef } from 'react';
 import { useGameStore } from '../store/gameStore';
+import { isMobileBrowser } from '../lib/mobile-input';
+
+// Controls and inventory/drop targets keep their own gestures; everything else is a drag handle.
+const WINDOW_DRAG_EXCLUDE = 'button, input, textarea, select, a, [role="button"], [data-drop-zone], .vg-slot, .vg-bar.interactive, .vg-priority-panel, .vg-priority-open, .vg-upgrade-tab, .vanilla-window-slider-wrap';
 
 interface VanillaWindowProps {
   windowId: string;
@@ -36,35 +40,58 @@ export function VanillaWindow({
   const setHoveredWindowId = useGameStore((s) => s.setHoveredWindowId);
   const scale = useGameStore((s) => s.vanillaGuiScale);
   const setVanillaGuiScale = useGameStore((s) => s.setVanillaGuiScale);
-  const dragRef = useRef<{ sx: number; sy: number; ox: number; oy: number } | null>(null);
+  const dragRef = useRef<{ pointerId: number; sx: number; sy: number; ox: number; oy: number } | null>(null);
 
   useEffect(() => {
     const onMove = (e: PointerEvent) => {
       const d = dragRef.current;
-      if (!d) return;
-      const nx = Math.max(8, Math.min(window.innerWidth - 120, d.ox + (e.clientX - d.sx)));
-      const ny = Math.max(34, Math.min(window.innerHeight - 60, d.oy + (e.clientY - d.sy)));
+      if (!d || e.pointerId !== d.pointerId) return;
+      if (e.cancelable) e.preventDefault();
+      const mobile = isMobileBrowser();
+      const minTop = mobile ? 42 : 34;
+      const maxLeft = Math.max(8, window.innerWidth - (mobile ? 205 : 120));
+      const nx = Math.max(8, Math.min(maxLeft, d.ox + (e.clientX - d.sx)));
+      const ny = Math.max(minTop, Math.min(window.innerHeight - 60, d.oy + (e.clientY - d.sy)));
       moveWindow(windowId, nx, ny);
     };
-    const onUp = () => {
+    const onUp = (e: PointerEvent) => {
+      const d = dragRef.current;
+      if (!d || e.pointerId !== d.pointerId) return;
       dragRef.current = null;
     };
-    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointermove', onMove, { passive: false });
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
     return () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
       if (useGameStore.getState().hoveredWindowId === windowId) {
         setHoveredWindowId(null);
       }
     };
   }, [windowId, moveWindow, setHoveredWindowId]);
 
+  const beginWindowDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest(WINDOW_DRAG_EXCLUDE)) return;
+    e.preventDefault();
+    focusWindow(windowId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {}
+    dragRef.current = { pointerId: e.pointerId, sx: e.clientX, sy: e.clientY, ox: x, oy: y };
+  };
+
   return (
     <div
       className="vanilla-window"
       style={{ left: x, top: y, width, height, zIndex }}
-      onPointerDown={() => focusWindow(windowId)}
+      onPointerDown={(e) => {
+        focusWindow(windowId);
+        beginWindowDrag(e);
+      }}
       onMouseEnter={() => setHoveredWindowId(windowId)}
       onMouseLeave={() => {
         if (useGameStore.getState().hoveredWindowId === windowId) {
@@ -72,15 +99,7 @@ export function VanillaWindow({
         }
       }}
     >
-      <div
-        className="vanilla-window-toolbar"
-        onPointerDown={(e) => {
-          if ((e.target as HTMLElement).closest('button, input, .vanilla-window-slider-wrap')) return;
-          e.preventDefault();
-          focusWindow(windowId);
-          dragRef.current = { sx: e.clientX, sy: e.clientY, ox: x, oy: y };
-        }}
-      >
+      <div className="vanilla-window-toolbar">
         <span className="vanilla-window-grip" aria-hidden>
           ⠿
         </span>

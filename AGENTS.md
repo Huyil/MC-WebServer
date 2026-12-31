@@ -16,9 +16,8 @@
 ### 1.1 命名规范与历史标识（重要）
 
 - **项目/仓库/用户可见名称统一为 `MC-WebServer`**；桥接 Mod 的英文显示名为 **`MC-WebBridge`**（`mods/bridge`，`mod_name=MC-WebBridge`；技术 mod id 仍为 `webmodpacks_bridge`，jar 仍为 `webmodpacks-bridge-neoforge-1.21.1-2.0.0.jar`，避免已部署服务器重复 mod / 改注册标识）。**项目定位是通用、面向多版本兼容的 Web 在线游戏**：版本号/加载器（当前运行时为 MC 1.21.1 / NeoForge）不是项目身份，只出现在运行时配置、握手字段（`mcVersion`/`loaderVersion`）与具体适配说明里。README、AGENTS、包描述、预览 mock 的任务书/服务器名、MCSM 预设显示名、CLI 日志等**不要写死某个整合包名**；新代码不要新增整合包专属字符串。
-- **默认资源/语言包标识（packId）为 `webmodpacks`**（`PACK_ID`、桥接 `BridgeConfig.DEFAULT_PACK_ID`、网关 mock、web 离线回退一致）；默认 `packName` 为 `Web Modpacks`。二者是运行时资源/语言包技术标识（与仓库名 `MC-WebServer` 独立，已随桥接部署到线上握手），都不含版本号/加载器名，后续多版本兼容时保持不变；npm 包名/Java 包名/桥接 jar 名同样沿用 webmodpacks。
+- **新配置的默认 `packId` / `packName` 为 `webmodpacks` / `Web Modpacks`**（`BridgeConfig.DEFAULT_PACK_ID/DEFAULT_PACK_NAME`、网关 mock、web 离线回退）；但**已存在服务器配置里的 `packId` / `packName` 属于服务器/整合包自身身份，不做任何品牌迁移或覆盖**（仅 null/空值才回退默认）。线上测试服配置里的 `packName` 是 `All the Mods 10: To the Sky`，桥接握手与 **FTB Quests 任务书标题**（`FtbQuestsBridgeAdapter`: `config.packName + " Quests"`）都直接来自服务器配置；项目改名绝不能改任务/模组内容。
 - 以下**仅作为兼容/外部环境标识保留**，不属于项目命名：
-  - `BridgeConfig.loadOrCreate` 把旧配置里的 `atm10sky` / 旧 packName 自动迁移成通用默认值（迁移比较字符串无法避免）。
   - 资源提取器/gateway 仍接受旧环境变量别名 `ATM10SKY_DIR`、`ATM10SKY_MODS_DIR`、`ATM10SKY_ICON_DIR`、`ATM10SKY_ICONFLUX_DIR`；**首选新变量** `MC_INSTANCE_DIR` / `NEOFORGE_DIR`、`MC_MODS_DIR`、`MC_ICON_DIR`、`MC_ICONFLUX_DIR`。
   - 当前线上测试实例的 MCSM 昵称仍叫 `atm10s`，`.env` 的 `MC_INSTANCE_DIR` 指向本机测试整合包目录 `...\versions\ATM10SKY`；这是外部服务器/磁盘目录名，不要为了改名去动线上实例或用户目录。
 - 云端静态资源路径一直是通用的 `/pack/<mcVersion>/`（当前 `/pack/1.21.1/`），与 packId 无关。
@@ -32,10 +31,10 @@
 | 公开源码仓库 | 本地 `/mnt/d/Code/MC-WebServer`（待推送 GitHub，仓库名 `MC-WebServer`）；由 `scripts/export-public-repo.sh` 从已提交 HEAD 生成，不含素材/密钥 |
 | 当前线上 bundle | JS `assets/index-DWNPAHU0.js`（1,651,046 B），CSS `assets/index-DABLRLq7.css`（93,848 B）。2026-12-31 品牌通用化只改了离线/预览回退 packId，因另一会话正在同一工作树开发移动端触控（未提交的 `WorldCanvas.tsx`/`styles.css`/`index.html` 等），本次**未重新部署 web**，避免把未完成改动带上线；下次部署 web 时自动包含通用回退值。 |
 | 静态资源包 | https://mc.huyil.cn/pack/1.21.1/ （manifest、atlas、icons、entities、gecko、gui、lang、block-models、sounds/、music/ 等） |
-| 桥接 Mod | `mods/bridge/build/libs/webmodpacks-bridge-neoforge-1.21.1-2.0.0.jar`，约 367,848 B（显示名 **MC-WebBridge**，`license="MITNC-1.0"`；线上服务器已部署的旧 jar 为 367,833 B，功能相同仅元数据略旧），协议 `2.0.0`；GitHub Release `v2.0.0` 附件 `MC-WebBridge-neoforge-1.21.1-2.0.0.jar`（SHA-256 `5249ee2237c3254465b7e5e4d36987be3efdb002de516fc7c31c3ad8bd948828`）由提交 `2b21179` 干净构建 |
+| 桥接 Mod | `mods/bridge/build/libs/webmodpacks-bridge-neoforge-1.21.1-2.0.0.jar`，约 370,205 B（显示名 **MC-WebBridge**，`license="MITNC-1.0"`；含访客建造等已提交改动，**已移除 packId/packName 迁移**），协议 `2.0.0`；GitHub Release `v2.0.0` 附件 `MC-WebBridge-neoforge-1.21.1-2.0.0.jar` 需与本次修复后的 jar 同步替换 |
 | 公网桥接 WS | `wss://mc.huyil.cn:7017/ws`（云端 frps:7017 → frpc → 局域网 MC 桥接端口） |
 | 测试实例 | MCSM 实例 `atm10s`（外部实例昵称），UUID `<instance-uuid>`，daemon `<daemon-id>` |
-| 默认 packId / packName | `webmodpacks` / `Web Modpacks`（桥接启动时自动把旧配置 `atm10sky`/`neoforge-1.21.1` 及旧 packName 迁移成该通用值） |
+| 默认 packId / packName | 新配置默认 `webmodpacks` / `Web Modpacks`；已有服务器配置值原样保留（线上测试服为 `atm10sky` / `All the Mods 10: To the Sky`，FTB 任务书标题随之为 `All the Mods 10: To the Sky Quests`） |
 | 实测状态 | 实例在线、MC 1.21.1、TPS 20、`bridgeConnected=true`、`mode=live`；线上音频/音乐资源 200 |
 
 > 电脑重启后 `atm10s` **不会自动启动**（见 §7）。服务器离线时网页会连不上 `mc.huyil.cn:7017`。

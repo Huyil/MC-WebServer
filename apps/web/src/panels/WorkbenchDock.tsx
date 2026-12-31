@@ -11,6 +11,7 @@ import {
 import { ItemBadge, formatCount } from '../components/ItemBadge';
 import { showItemTooltip, moveItemTooltip, hideItemTooltip } from '../components/ItemTooltip';
 import { clearHotbarSlot } from '../lib/hotbarClear';
+import { isMobileBrowser } from '../lib/mobile-input';
 
 /**
  * Permanent docked bottom workspace combining:
@@ -50,6 +51,14 @@ export function WorkbenchDock() {
   const [invQuery, setInvQuery] = useState('');
   const [dragOverSlot, setDragOverSlot] = useState<number | null>(null);
   const [dragOverInv, setDragOverInv] = useState(false);
+  const mobileTouch = isMobileBrowser();
+  const [mobileCraftOpen, setMobileCraftOpen] = useState(false);
+  const [mobileBackpackHeight, setMobileBackpackHeight] = useState(238);
+  const dockRef = useRef<HTMLElement>(null);
+  const pullCleanupRef = useRef<(() => void) | null>(null);
+  const suppressHotbarClickRef = useRef(false);
+  const hotbarPressRef = useRef<{ pointerId: number; slot: number; startX: number; startY: number } | null>(null);
+  const ignoreNextHotbarClickRef = useRef(false);
 
   const hasOpenMachine = Boolean(activeMachine || openMachines.length > 0);
   const hasFilterPanel = useGameStore((s) => Boolean(s.createFilterModal) || Object.keys(s.createFilterEmbedded).length > 0);
@@ -115,6 +124,94 @@ export function WorkbenchDock() {
       for (const fn of unsubs) fn();
     };
   }, [open]);
+
+  useEffect(() => {
+    if (!open) setMobileCraftOpen(false);
+  }, [open]);
+
+  // Mobile backpack height is bounded by the top edge of the moved 连锁破坏 button.
+  useEffect(() => {
+    if (!mobileTouch || !open) return;
+    const measure = () => {
+      const btn = document.querySelector('.mobile-touch-btn[data-mode="ultimine"]');
+      const breakBtn = document.querySelector('.mobile-touch-btn[data-mode="break"]');
+      const dock = dockRef.current;
+      const host = dock?.parentElement;
+      if (!btn || !host) return;
+      const br = btn.getBoundingClientRect();
+      const hr = host.getBoundingClientRect();
+      const breakBottom = breakBtn?.getBoundingClientRect().bottom ?? br.top - 6;
+      // Reach slightly above 连锁破坏 while keeping the visible 破坏 button uncovered.
+      const top = Math.max(br.top - 6, breakBottom + 3);
+      const next = Math.max(150, Math.round(hr.bottom - top));
+      setMobileBackpackHeight((prev) => (Math.abs(prev - next) <= 1 ? prev : next));
+    };
+    measure();
+    const raf = window.requestAnimationFrame(measure);
+    const btn = document.querySelector('.mobile-touch-btn[data-mode="ultimine"]');
+    const ro = btn ? new ResizeObserver(measure) : null;
+    if (btn && ro) ro.observe(btn);
+    window.addEventListener('resize', measure);
+    window.addEventListener('orientationchange', measure);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      ro?.disconnect();
+      window.removeEventListener('resize', measure);
+      window.removeEventListener('orientationchange', measure);
+    };
+  }, [open, mobileTouch]);
+
+  useEffect(() => {
+    return () => {
+      pullCleanupRef.current?.();
+      pullCleanupRef.current = null;
+    };
+  }, []);
+
+  const beginHotbarPull = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!mobileTouch) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    ignoreNextHotbarClickRef.current = false;
+    pullCleanupRef.current?.();
+    const pointerId = e.pointerId;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let triggered = false;
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onEnd);
+      window.removeEventListener('pointercancel', onEnd);
+      if (pullCleanupRef.current === cleanup) pullCleanupRef.current = null;
+    };
+    const trigger = (openDrawer: boolean) => {
+      triggered = true;
+      suppressHotbarClickRef.current = true;
+      if (openDrawer) togglePanel('workbenchDock', true);
+      else {
+        setMobileCraftOpen(false);
+        togglePanel('workbenchDock', false);
+      }
+      window.setTimeout(() => {
+        suppressHotbarClickRef.current = false;
+      }, 380);
+      cleanup();
+    };
+    const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId || triggered) return;
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      if (Math.abs(dy) < 24 || Math.abs(dy) < Math.abs(dx) * 1.2) return;
+      if (!open && dy < 0) trigger(true);
+      else if (open && dy > 0) trigger(false);
+    };
+    const onEnd = (ev: PointerEvent) => {
+      if (ev.pointerId === pointerId) cleanup();
+    };
+    pullCleanupRef.current = cleanup;
+    window.addEventListener('pointermove', onMove, { passive: true });
+    window.addEventListener('pointerup', onEnd);
+    window.addEventListener('pointercancel', onEnd);
+  };
 
   const hasGhost = grid.some((s) => s?.ghost);
   const rawGrid = useMemo(() => grid.map((s) => (s ? s.itemId : null)), [grid]);
@@ -202,72 +299,18 @@ export function WorkbenchDock() {
 
   if (!player) return null;
 
-  return (
-    <section className={`workbench-dock ${open ? 'expanded' : 'collapsed'}`}>
-      <div className="dock-bar">
-        <div className="dock-hotbar">
-          {player.hotbar.map((id, i) => {
-            const count = id ? player.inventory[id] ?? 0 : 0;
-            const slotStack = player.slots?.[i] ?? null;
-            const hotPayload: DragItemPayload | null = id
-              ? { source: 'hotbar', itemId: id, playerSlot: i }
-              : null;
-            const isDragSource = hotbarDragSlot === i;
-            return (
-              <button
-                key={i}
-                className={`hot-slot sm ${player.selectedHotbar === i ? 'selected' : ''}`}
-                style={
-                  isDragSource
-                    ? { boxShadow: '0 0 0 2px rgba(255, 98, 108, 0.85)', borderColor: 'var(--danger)' }
-                    : undefined
-                }
-                onPointerDown={(e) => {
-                  if (hotPayload) beginItemPointerDrag(e, hotPayload);
-                }}
-                onClick={() => void selectHotbar(i)}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  if (!id) return;
-                  hideItemTooltip();
-                  void clearHotbarSlot(i);
-                }}
-                onMouseEnter={(e) => {
-                  if (id) showItemTooltip({ itemId: id, count, stack: slotStack, hint: `热栏 #${i + 1} · 按 ${i + 1} 切换 · 拖到背包清空 · 可拖至工作台/机器 · 右键清空`, x: e.clientX, y: e.clientY });
-                }}
-                onMouseMove={(e) => moveItemTooltip(e.clientX, e.clientY)}
-                onMouseLeave={hideItemTooltip}
-              >
-                <span className="hot-idx">{i + 1}</span>
-                {id ? <ItemBadge id={id} stack={slotStack} size={28} disableTooltip /> : null}
-                {count > 0 && !slotStack?.pattern ? <span className="slot-count">{formatCount(count)}</span> : null}
-              </button>
-            );
-          })}
-        </div>
-
-        <div className="dock-bar-actions">
-          <button
-            className={`mini-btn ${droppedItems.length > 0 ? 'accent' : ''}`}
-            onClick={() => void pickupAllDrops()}
-            title={`一键拾取空岛上的全部 3D 掉落物 (快捷键 ${keybindings.pickupDrop.toUpperCase()})`}
-          >
-            拾取掉落物 ({droppedItems.length}) <kbd>{keybindings.pickupDrop.toUpperCase()}</kbd>
-          </button>
-          <button className="mini-btn" onClick={() => togglePanel('workbenchDock')}>
-            {open ? '收起工作台与平铺背包 ▾' : '展开工作台与平铺背包 ▴'} <kbd>{keybindings.toggleWorkbench.toUpperCase()}</kbd>
-          </button>
-        </div>
-      </div>
-
-      {open && (
-        <div className="dock-body">
+  const workbenchPanel = (
           <div className="dock-workbench">
             <div className="dock-section-head">
               <span className="dock-section-title">内置 3×3 工作台（拖拽 / JEI 填充）</span>
               <button className="mini-btn" onClick={clearGrid}>
                 清空
               </button>
+              {mobileTouch && (
+                <button className="mini-btn mobile-craft-close" onClick={() => setMobileCraftOpen(false)}>
+                  收起
+                </button>
+              )}
             </div>
             <div className="dock-craft-row">
               <div className="craft-grid compact">
@@ -304,6 +347,7 @@ export function WorkbenchDock() {
                         setSlot(i, null);
                       }}
                       onMouseEnter={(e) => {
+                        if (mobileTouch) return;
                         if (id) {
                           showItemTooltip({
                             itemId: id,
@@ -314,8 +358,12 @@ export function WorkbenchDock() {
                           });
                         }
                       }}
-                      onMouseMove={(e) => moveItemTooltip(e.clientX, e.clientY)}
-                      onMouseLeave={hideItemTooltip}
+                      onMouseMove={(e) => {
+                        if (!mobileTouch) moveItemTooltip(e.clientX, e.clientY);
+                      }}
+                      onMouseLeave={() => {
+                        if (!mobileTouch) hideItemTooltip();
+                      }}
                     >
                       {id ? <ItemBadge id={id} size={30} disableTooltip /> : null}
                       {isGhost && <span className="ghost-tag">虚影</span>}
@@ -369,6 +417,112 @@ export function WorkbenchDock() {
               </div>
             </div>
           </div>
+  );
+
+  return (
+    <section
+      ref={dockRef}
+      className={`workbench-dock ${open ? 'expanded' : 'collapsed'}${mobileTouch ? ' mobile-touch-dock' : ''}`}
+      style={mobileTouch && open ? { height: `${mobileBackpackHeight}px` } : undefined}
+    >
+      <div className="dock-bar" onPointerDown={beginHotbarPull}>
+        <div className="dock-hotbar">
+          {player.hotbar.map((id, i) => {
+            const count = id ? player.inventory[id] ?? 0 : 0;
+            const slotStack = player.slots?.[i] ?? null;
+            const hotPayload: DragItemPayload | null = id
+              ? { source: 'hotbar', itemId: id, playerSlot: i }
+              : null;
+            const isDragSource = hotbarDragSlot === i;
+            return (
+              <button
+                key={i}
+                className={`hot-slot sm ${player.selectedHotbar === i ? 'selected' : ''}`}
+                style={
+                  isDragSource
+                    ? { boxShadow: '0 0 0 2px rgba(255, 98, 108, 0.85)', borderColor: 'var(--danger)' }
+                    : undefined
+                }
+                onPointerDown={(e) => {
+                  if (mobileTouch) {
+                    if (e.pointerType === 'touch' || e.pointerType === 'pen') {
+                      hotbarPressRef.current = { pointerId: e.pointerId, slot: i, startX: e.clientX, startY: e.clientY };
+                    }
+                    return;
+                  }
+                  if (hotPayload) beginItemPointerDrag(e, hotPayload);
+                }}
+                onPointerUp={(e) => {
+                  if (!mobileTouch) return;
+                  const press = hotbarPressRef.current;
+                  if (!press || press.pointerId !== e.pointerId || press.slot !== i) return;
+                  hotbarPressRef.current = null;
+                  if (suppressHotbarClickRef.current) return;
+                  if (Math.hypot(e.clientX - press.startX, e.clientY - press.startY) > 8) return;
+                  // Select directly on pointerup: some mobile browsers do not synthesize click
+                  // reliably inside a touch-action:none bar.
+                  ignoreNextHotbarClickRef.current = true;
+                  window.setTimeout(() => {
+                    ignoreNextHotbarClickRef.current = false;
+                  }, 650);
+                  void selectHotbar(i);
+                }}
+                onPointerCancel={() => {
+                  if (hotbarPressRef.current?.slot === i) hotbarPressRef.current = null;
+                }}
+                onClick={() => {
+                  if (ignoreNextHotbarClickRef.current) {
+                    ignoreNextHotbarClickRef.current = false;
+                    return;
+                  }
+                  if (suppressHotbarClickRef.current) {
+                    suppressHotbarClickRef.current = false;
+                    return;
+                  }
+                  void selectHotbar(i);
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  if (mobileTouch || !id) return;
+                  hideItemTooltip();
+                  void clearHotbarSlot(i);
+                }}
+                onMouseEnter={(e) => {
+                  if (mobileTouch) return;
+                  if (id) showItemTooltip({ itemId: id, count, stack: slotStack, hint: `热栏 #${i + 1} · 按 ${i + 1} 切换 · 拖到背包清空 · 可拖至工作台/机器 · 右键清空`, x: e.clientX, y: e.clientY });
+                }}
+                onMouseMove={(e) => {
+                  if (!mobileTouch) moveItemTooltip(e.clientX, e.clientY);
+                }}
+                onMouseLeave={() => {
+                  if (!mobileTouch) hideItemTooltip();
+                }}
+              >
+                <span className="hot-idx">{i + 1}</span>
+                {id ? <ItemBadge id={id} stack={slotStack} size={28} disableTooltip /> : null}
+                {count > 0 && !slotStack?.pattern ? <span className="slot-count">{formatCount(count)}</span> : null}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="dock-bar-actions">
+          <button
+            className={`mini-btn ${droppedItems.length > 0 ? 'accent' : ''}`}
+            onClick={() => void pickupAllDrops()}
+            title={`一键拾取空岛上的全部 3D 掉落物 (快捷键 ${keybindings.pickupDrop.toUpperCase()})`}
+          >
+            拾取掉落物 ({droppedItems.length}) <kbd>{keybindings.pickupDrop.toUpperCase()}</kbd>
+          </button>
+          <button className="mini-btn" onClick={() => togglePanel('workbenchDock')}>
+            {open ? '收起工作台与平铺背包 ▾' : '展开工作台与平铺背包 ▴'} <kbd>{keybindings.toggleWorkbench.toUpperCase()}</kbd>
+          </button>
+        </div>
+      </div>
+
+      {open && (
+        <div className="dock-body">
+          {!mobileTouch && workbenchPanel}
 
           <div
             data-drop-zone="inventory"
@@ -395,6 +549,17 @@ export function WorkbenchDock() {
                   </span>
                 ) : null}
               </span>
+              {mobileTouch && (
+                <button
+                  type="button"
+                  className={`mini-btn mobile-workbench-toggle ${mobileCraftOpen ? 'active' : ''}`}
+                  onClick={() => setMobileCraftOpen((v) => !v)}
+                  aria-expanded={mobileCraftOpen}
+                  title="展开/收起工作台浮窗"
+                >
+                  工作台
+                </button>
+              )}
               <input
                 className="text-input sm"
                 style={{ width: 190 }}
@@ -437,7 +602,29 @@ export function WorkbenchDock() {
                       key={key}
                       className={`flat-inv-card ${matchedStack?.pattern ? (matchedStack.pattern.isCrafting ? 'is-pat-craft' : 'is-pat-proc') : ''}`}
                       onPointerDown={(e) => {
+                        if (e.pointerType === 'touch' || e.pointerType === 'pen') {
+                          setHoveredInvItem(id);
+                          showItemTooltip({
+                            itemId: id,
+                            count,
+                            stack: matchedStack,
+                            hint: hasOpenMachine ? '按住拖动到机器槽位 · 轻点装备到快捷栏' : '按住拖动整理物品 · 轻点装备到快捷栏',
+                            x: 0,
+                            y: 0,
+                            anchor: 'top',
+                          });
+                        }
                         beginItemPointerDrag(e, invPayload);
+                      }}
+                      onPointerUp={() => {
+                        if (!mobileTouch) return;
+                        if (useGameStore.getState().hoveredInvItem === id) setHoveredInvItem(null);
+                        hideItemTooltip();
+                      }}
+                      onPointerCancel={() => {
+                        if (!mobileTouch) return;
+                        if (useGameStore.getState().hoveredInvItem === id) setHoveredInvItem(null);
+                        hideItemTooltip();
                       }}
                       onClick={(e) => {
                         if (e.shiftKey) {
@@ -459,14 +646,20 @@ export function WorkbenchDock() {
                       }}
                       onContextMenu={(e) => {
                         e.preventDefault();
+                        // Touch long-press is reserved for dragging items to machines, never recipe lookup.
+                        if (mobileTouch) return;
                         openJeiRecipe(matchedStack?.pattern?.primaryOutput || id, 'recipes');
                       }}
                       onMouseEnter={(e) => {
+                        if (mobileTouch) return;
                         setHoveredInvItem(id);
                         showItemTooltip({ itemId: id, count, stack: matchedStack, hint: `${hint} · 悬停按 1–9 移至热栏 · 拖至世界丢弃`, x: e.clientX, y: e.clientY });
                       }}
-                      onMouseMove={(e) => moveItemTooltip(e.clientX, e.clientY)}
+                      onMouseMove={(e) => {
+                        if (!mobileTouch) moveItemTooltip(e.clientX, e.clientY);
+                      }}
                       onMouseLeave={() => {
+                        if (mobileTouch) return;
                         if (useGameStore.getState().hoveredInvItem === id) setHoveredInvItem(null);
                         hideItemTooltip();
                       }}
@@ -513,6 +706,9 @@ export function WorkbenchDock() {
             ) : null}
           </div>
         </div>
+      )}
+      {mobileTouch && open && mobileCraftOpen && (
+        <div className="mobile-craft-popover">{workbenchPanel}</div>
       )}
     </section>
   );

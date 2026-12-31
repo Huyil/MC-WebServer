@@ -208,6 +208,16 @@ public class AuthBridgeService {
         out.addProperty("serverBound", detectedYggdrasilUrl != null);
         out.addProperty("onlineMode", server.usesAuthentication());
         out.addProperty("allowGuestSpectator", config.allowGuestSpectator);
+        out.addProperty("guestBuildEnabled", config.guestSpawnEditEnabled);
+        out.addProperty("guestBuildRadiusChunks", playerService.getGuestBuildRadiusChunks());
+        out.addProperty("guestBuildDimension", config.dimension);
+        if (config.guestSpawnEditEnabled) {
+            int[] bounds = playerService.getGuestBuildBounds();
+            out.addProperty("guestBuildMinX", bounds[0]);
+            out.addProperty("guestBuildMaxX", bounds[1]);
+            out.addProperty("guestBuildMinZ", bounds[2]);
+            out.addProperty("guestBuildMaxZ", bounds[3]);
+        }
         out.addProperty("loggedIn", playerService.isLoggedIn());
         out.addProperty("spectator", !playerService.isLoggedIn());
         out.addProperty("isOp", playerService.isOp());

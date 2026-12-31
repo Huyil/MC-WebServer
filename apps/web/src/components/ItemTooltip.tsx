@@ -11,6 +11,8 @@ export interface HoveredItemTooltip {
   hint?: string;
   x: number;
   y: number;
+  /** Mobile touch: pin as a floating card centered at the top instead of following the pointer. */
+  anchor?: 'top';
 }
 
 type Listener = (state: HoveredItemTooltip | null) => void;
@@ -155,11 +157,12 @@ export function ItemTooltipOverlay() {
 
   const tags = def?.tags ?? [];
   const maxTags = 10;
+  const topFloat = tip.anchor === 'top';
 
   return (
     <div
-      className="mc-tooltip"
-      style={{ left, top }}
+      className={`mc-tooltip${topFloat ? ' mc-tooltip-top' : ''}`}
+      style={topFloat ? { left: '50%', top: 10, transform: 'translateX(-50%)' } : { left, top }}
       role="tooltip"
     >
       <div className={`mc-tooltip-title ${rarityClass(tt?.rarity)} ${isRenamed ? 'is-italic' : ''}`}>

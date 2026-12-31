@@ -73,6 +73,13 @@ export interface AuthInfoResult {
   serverBound: boolean;
   onlineMode?: boolean;
   allowGuestSpectator?: boolean;
+  guestBuildEnabled?: boolean;
+  guestBuildRadiusChunks?: number;
+  guestBuildDimension?: string;
+  guestBuildMinX?: number;
+  guestBuildMaxX?: number;
+  guestBuildMinZ?: number;
+  guestBuildMaxZ?: number;
   loggedIn: boolean;
   spectator?: boolean;
   isOp?: boolean;

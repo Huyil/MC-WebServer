@@ -7,6 +7,7 @@ import { CREATE_RECIPE_TYPES, getMachineRecipes, humanizeRegistryId, inferMechan
 import { beginItemPointerDrag } from '../lib/itemDrag';
 import { ItemBadge } from '../components/ItemBadge';
 import { showItemTooltip, moveItemTooltip, hideItemTooltip, getHoveredItemId } from '../components/ItemTooltip';
+import { isMobileBrowser } from '../lib/mobile-input';
 
 const CATEGORY_LABEL: Record<string, string> = {
   crafting: '工作台',
@@ -695,8 +696,10 @@ export function JeiRecipePopover() {
   );
 }
 
-const CELL_SIZE = 44;
-const CELL_GAP = 5;
+const MOBILE_JEI = isMobileBrowser();
+const CELL_SIZE = MOBILE_JEI ? 30 : 44;
+const CELL_GAP = MOBILE_JEI ? 3 : 5;
+const JEI_ICON_SIZE = MOBILE_JEI ? 22 : 32;
 
 export function JeiPanel() {
   const catalog = useGameStore((s) => s.catalog);
@@ -709,12 +712,16 @@ export function JeiPanel() {
   const openJeiRecipe = useGameStore((s) => s.openJeiRecipe);
   const toggleBookmark = useGameStore((s) => s.toggleBookmark);
   const creativeGive = useGameStore((s) => s.creativeGive);
+  const togglePanel = useGameStore((s) => s.togglePanel);
 
   const [query, setQuery] = useState('');
   const [scrollTop, setScrollTop] = useState(0);
   const [gridDims, setGridDims] = useState({ cols: 6, rows: 10, height: 480 });
   const gridRef = useRef<HTMLDivElement>(null);
   const hoveredItemRef = useRef<string | null>(null);
+  const touchRef = useRef<{ pointerId: number; startX: number; startY: number; moved: boolean } | null>(null);
+  const suppressTouchClickRef = useRef(false);
+  const lastTouchAtRef = useRef(0);
 
   // Measure available JEI grid area for screen-height auto-split virtual pagination
   useEffect(() => {
@@ -839,9 +846,59 @@ export function JeiPanel() {
     jumpToPage(e.deltaY > 0 ? currentPage + 1 : currentPage - 1);
   };
 
+  const isTouchPointer = (e: React.PointerEvent) => e.pointerType === 'touch' || e.pointerType === 'pen';
+
+  // Touch: a stationary tap opens only the recipe; sliding across cells shows item tooltips.
+  const handleGridPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isTouchPointer(e)) return;
+    const cell = (e.target as HTMLElement | null)?.closest?.('.jei-cell') as HTMLElement | null;
+    if (!cell) return;
+    lastTouchAtRef.current = Date.now();
+    suppressTouchClickRef.current = false;
+    touchRef.current = { pointerId: e.pointerId, startX: e.clientX, startY: e.clientY, moved: false };
+    hoveredItemRef.current = null;
+    hideItemTooltip();
+  };
+
+  const handleGridPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const t = touchRef.current;
+    if (!t || t.pointerId !== e.pointerId || !isTouchPointer(e)) return;
+    lastTouchAtRef.current = Date.now();
+    if (!t.moved) {
+      if (Math.hypot(e.clientX - t.startX, e.clientY - t.startY) < 6) return;
+      t.moved = true;
+      suppressTouchClickRef.current = true;
+    }
+    const under = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null;
+    const cell = under?.closest?.('.jei-cell') as HTMLElement | null;
+    const id = cell?.dataset.itemId;
+    if (!id) {
+      hoveredItemRef.current = null;
+      hideItemTooltip();
+      return;
+    }
+    hoveredItemRef.current = id;
+    showItemTooltip({ itemId: id, hint: '滑动查看物品信息 · 单击查看配方', x: e.clientX, y: e.clientY });
+  };
+
+  const handleGridPointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    const t = touchRef.current;
+    if (!t || t.pointerId !== e.pointerId) return;
+    lastTouchAtRef.current = Date.now();
+    touchRef.current = null;
+    hoveredItemRef.current = null;
+    hideItemTooltip();
+    if (t.moved) {
+      suppressTouchClickRef.current = true;
+      window.setTimeout(() => {
+        suppressTouchClickRef.current = false;
+      }, 420);
+    }
+  };
+
   return (
     <aside className="jei-dock">
-      <div className="panel-header">
+      <div className="panel-header jei-panel-head">
         <div>
           <div className="panel-title">JEI 物品与配方</div>
           <div className="panel-sub">
@@ -850,6 +907,15 @@ export function JeiPanel() {
             {player?.creative ? ' · 创造：左键拿取' : ''}
           </div>
         </div>
+        <button
+          type="button"
+          className="icon-btn jei-mobile-close"
+          onClick={() => togglePanel('jei', false)}
+          aria-label="关闭 JEI 浮窗"
+          title="关闭 JEI"
+        >
+          ×
+        </button>
       </div>
 
       {bookmarks.length > 0 && (
@@ -881,6 +947,10 @@ export function JeiPanel() {
         className="jei-grid jei-virtual-scroll"
         onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
         onWheel={handleWheel}
+        onPointerDown={handleGridPointerDown}
+        onPointerMove={handleGridPointerMove}
+        onPointerUp={handleGridPointerEnd}
+        onPointerCancel={handleGridPointerEnd}
         title="无限滚轮浏览全部物品 · Shift+滚轮按屏幕高度翻页"
       >
         <div style={{ position: 'relative', width: '100%', height: totalHeight }}>
@@ -899,12 +969,15 @@ export function JeiPanel() {
             {slice.map((item) => (
               <button
                 key={item.id}
+                data-item-id={item.id}
                 className={`jei-cell ${selectedItem === item.id ? 'selected' : ''}`}
                 style={{ height: CELL_SIZE }}
                 onPointerDown={(e) => {
+                  if (isTouchPointer(e) || Date.now() - lastTouchAtRef.current < 800) return;
                   beginItemPointerDrag(e, { source: 'jei', itemId: item.id });
                 }}
                 onMouseEnter={(e) => {
+                  if (Date.now() - lastTouchAtRef.current < 800) return;
                   hoveredItemRef.current = item.id;
                   showItemTooltip({
                     itemId: item.id,
@@ -915,12 +988,24 @@ export function JeiPanel() {
                     y: e.clientY,
                   });
                 }}
-                onMouseMove={(e) => moveItemTooltip(e.clientX, e.clientY)}
+                onMouseMove={(e) => {
+                  if (Date.now() - lastTouchAtRef.current < 800) return;
+                  moveItemTooltip(e.clientX, e.clientY);
+                }}
                 onMouseLeave={() => {
+                  if (Date.now() - lastTouchAtRef.current < 800) return;
                   if (hoveredItemRef.current === item.id) hoveredItemRef.current = null;
                   hideItemTooltip();
                 }}
                 onClick={(e) => {
+                  if (Date.now() - lastTouchAtRef.current < 800) {
+                    const wasSliding = suppressTouchClickRef.current;
+                    suppressTouchClickRef.current = false;
+                    hideItemTooltip();
+                    if (wasSliding) return;
+                    openJeiRecipe(item.id, 'recipes');
+                    return;
+                  }
                   if (player?.creative) {
                     void creativeGive(item.id, { count: 64, dropOnGround: e.shiftKey });
                   } else {
@@ -932,7 +1017,7 @@ export function JeiPanel() {
                   openJeiRecipe(item.id, player?.creative ? 'recipes' : 'uses');
                 }}
               >
-                <ItemBadge id={item.id} size={32} disableTooltip />
+                <ItemBadge id={item.id} size={JEI_ICON_SIZE} disableTooltip />
               </button>
             ))}
           </div>

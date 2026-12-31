@@ -63,6 +63,8 @@ import {
 } from '../lib/createFilter';
 import { soundManager } from '../lib/sounds';
 import { getBlockIdAt, recordMiningInfo } from '../lib/miningPrediction';
+import { isMobileBrowser } from '../lib/mobile-input';
+import { canEditWorld, canEditWorldAt, worldEditDeniedMessage } from '../lib/guest-build';
 import {
   applyOptimisticEdits,
   predictOptimisticPlacement,
@@ -667,15 +669,17 @@ function loadVanillaGuiScale(): number {
       return Math.round(raw);
     }
   } catch {}
-  return VANILLA_GUI_SCALE_DEFAULT;
+  // Phones start with the smallest machine GUI so it fits the fixed 3D view above the backpack.
+  return isMobileBrowser() ? VANILLA_GUI_SCALE_MIN : VANILLA_GUI_SCALE_DEFAULT;
 }
 
 function loadGhostPreview(): boolean {
   try {
     const raw = localStorage.getItem('wmp_ghost_v2');
     if (raw === '0' || raw === 'false') return false;
+    if (raw === '1' || raw === 'true') return true;
   } catch {}
-  return true;
+  return !isMobileBrowser();
 }
 
 function loadWasdPan(): boolean {
@@ -708,8 +712,9 @@ function loadMapVisible(): boolean {
   try {
     const raw = localStorage.getItem('wmp_map_visible_v2');
     if (raw === '0' || raw === 'false') return false;
+    if (raw === '1' || raw === 'true') return true;
   } catch {}
-  return true;
+  return !isMobileBrowser();
 }
 
 function loadMapFreePos(): { x: number; y: number } {
@@ -912,6 +917,7 @@ function reconcilePredictedPlacement(
   check();
 }
 
+const mobileAtBoot = isMobileBrowser();
 const initialMapLayout = loadMapLayout();
 const initialPrevLayout: Exclude<MapLayoutMode, 'fullscreen'> =
   initialMapLayout === 'fullscreen' ? 'top-right' : initialMapLayout;
@@ -971,7 +977,16 @@ export const useGameStore = create<GameStore>((set, get) => ({
   hoveredWindowId: null,
   hoveredInvItem: null,
   topZIndex: 40,
-  ui: { jei: true, workbenchDock: true, ae2: false, quests: false, keybindings: false, login: false, serverList: false, adminOps: false },
+  ui: {
+    jei: !mobileAtBoot,
+    workbenchDock: !mobileAtBoot,
+    ae2: false,
+    quests: false,
+    keybindings: false,
+    login: false,
+    serverList: false,
+    adminOps: false,
+  },
   jeiSelectedItem: null,
   jeiTab: 'recipes',
   bookmarks: loadBookmarks(),
@@ -1715,6 +1730,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
           gatewayClient.call<PlayerState>('player.state'),
           gatewayClient.call<AuthInfoResult>('auth.info').catch(() => null),
         ]);
+        // A server switch happened while this batch was in flight: drop the stale result.
         if (stale()) return;
         set((s) => ({
           loading: false,
@@ -1855,6 +1871,8 @@ export const useGameStore = create<GameStore>((set, get) => ({
           }
         }
       } catch (err) {
+        // Pending RPCs from the previous server are rejected with "Switching server" by reconnect();
+        // never surface that as an error state or let it clobber the new server's loading state.
         if (stale()) return;
         set({ loading: false, error: err instanceof Error ? err.message : String(err) });
       } finally {
@@ -2251,6 +2269,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
 
   switchServer: async (address) => {
     const next = address.trim();
+    // Invalidate any refresh still running for the previous server before reconnecting.
     refreshEpoch++;
     refreshInflight = null;
     gatewayClient.setServer(next || null);
@@ -2459,7 +2478,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
   setCreative: async (creative) => {
     const auth = get().authInfo;
     if (!auth?.loggedIn) {
-      get().pushToast('info', '观察者模式仅支持浏览，请点击右上角登录皮肤站账号');
+      get().pushToast('info', '临时访客无法切换创造模式，请先登录皮肤站账号');
       return;
     }
     if (!auth.isOp && !get().player?.isOp) {
@@ -2542,8 +2561,12 @@ export const useGameStore = create<GameStore>((set, get) => ({
   },
 
   selectHotbar: async (slot) => {
-    const player = await gatewayClient.call<PlayerState>('player.selectHotbar', { slot });
-    set({ player });
+    try {
+      const player = await gatewayClient.call<PlayerState>('player.selectHotbar', { slot });
+      set({ player });
+    } catch (err) {
+      get().pushToast('error', err instanceof Error ? err.message : String(err));
+    }
   },
 
   setHotbarSlot: async (slot, itemId) => {
@@ -2569,8 +2592,9 @@ export const useGameStore = create<GameStore>((set, get) => ({
   },
 
   placeBlock: async (x, y, z, face, facing, explicitFacing, optimistic) => {
-    if (!get().authInfo?.loggedIn) {
-      get().pushToast('info', '观察者模式仅支持浏览，请点击右上角登录皮肤站账号');
+    const auth = get().authInfo;
+    if (!canEditWorldAt(auth, x, z, get().world?.dimension)) {
+      get().pushToast('info', worldEditDeniedMessage(auth));
       return;
     }
     const targetKey = `${x},${y},${z}`;
@@ -2626,8 +2650,9 @@ export const useGameStore = create<GameStore>((set, get) => ({
   },
 
   breakBlock: async (x, y, z, opts) => {
-    if (!get().authInfo?.loggedIn) {
-      get().pushToast('info', '观察者模式仅支持浏览，请点击右上角登录皮肤站账号');
+    const auth = get().authInfo;
+    if (!canEditWorldAt(auth, x, z, get().world?.dimension)) {
+      get().pushToast('info', worldEditDeniedMessage(auth));
       return [];
     }
     // Optimistic local removal: the target (and every previewed Ultimine target) turns to air
@@ -2681,8 +2706,9 @@ export const useGameStore = create<GameStore>((set, get) => ({
   },
 
   useBlock: async (x, y, z, face, shift) => {
-    if (!get().authInfo?.loggedIn) {
-      get().pushToast('info', '观察者模式仅支持浏览，请点击右上角登录皮肤站账号');
+    const auth = get().authInfo;
+    if (!canEditWorldAt(auth, x, z, get().world?.dimension)) {
+      get().pushToast('info', worldEditDeniedMessage(auth));
       return false;
     }
     try {
@@ -3100,7 +3126,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
     // click (GUI / interaction), the predicted block is rolled back right away.
     let preApplied: AppliedOptimisticEdit[] | null = null;
     const before = get();
-    if (before.authInfo?.loggedIn && before.world) {
+    if (canEditWorld(before.authInfo) && before.world) {
       const itemId = heldItemIdOf(before.player);
       if (itemId) {
         const predicted = predictOptimisticPlacement({
@@ -3242,8 +3268,9 @@ export const useGameStore = create<GameStore>((set, get) => ({
   },
 
   openMachine: async (x, y, z) => {
-    if (!get().authInfo?.loggedIn) {
-      get().pushToast('info', '观察者模式仅支持浏览，请点击右上角登录皮肤站账号');
+    const auth = get().authInfo;
+    if (!canEditWorldAt(auth, x, z, get().world?.dimension)) {
+      get().pushToast('info', worldEditDeniedMessage(auth));
       return;
     }
     const menu = await gatewayClient.call<MachineMenuState>('menu.open', { x, y, z });

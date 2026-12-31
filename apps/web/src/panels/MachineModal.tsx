@@ -17,6 +17,7 @@ import { CreateFilterPanel } from './CreateFilterModal';
 import { showItemTooltip, moveItemTooltip, hideItemTooltip } from '../components/ItemTooltip';
 import { VanillaGui, type VanillaGuiBar, type VanillaGuiLabel, type VanillaGuiSlot } from '../components/VanillaGui';
 import { VanillaWindow } from '../components/VanillaWindow';
+import { isMobileBrowser } from '../lib/mobile-input';
 import {
   buildMachineVanillaLayout,
   MEK_SLOT_TEXTURE,
@@ -336,6 +337,7 @@ function MachineFloatingItem({ win }: { win: OpenMachineWindow }) {
   const [dragOverFluid, setDragOverFluid] = useState<number | null>(null);
   const [dragOverList, setDragOverList] = useState(false);
   const [filterQuery, setFilterQuery] = useState('');
+  const mobileTouch = isMobileBrowser();
   const machine = win.menu;
 
   useEffect(() => {
@@ -666,6 +668,7 @@ function MachineFloatingItem({ win }: { win: OpenMachineWindow }) {
           }
         },
         onMouseEnter: (e) => {
+          if (mobileTouch) return;
           if (slot.item) {
             showItemTooltip({
               itemId: slot.item.id,
@@ -683,8 +686,12 @@ function MachineFloatingItem({ win }: { win: OpenMachineWindow }) {
             });
           }
         },
-        onMouseMove: (e) => moveItemTooltip(e.clientX, e.clientY),
-        onMouseLeave: hideItemTooltip,
+        onMouseMove: (e) => {
+          if (!mobileTouch) moveItemTooltip(e.clientX, e.clientY);
+        },
+        onMouseLeave: () => {
+          if (!mobileTouch) hideItemTooltip();
+        },
       };
     };
 
@@ -951,11 +958,31 @@ function MachineFloatingItem({ win }: { win: OpenMachineWindow }) {
                   <button
                     key={slot.index}
                     className="flat-inv-card"
-                    onPointerDown={(e) => beginItemPointerDrag(e, cardPayload)}
+                    onPointerDown={(e) => {
+                      if (e.pointerType === 'touch' || e.pointerType === 'pen') {
+                        showItemTooltip({
+                          itemId: it.id,
+                          count: it.count,
+                          hint: '按住拖到背包或机器槽位 · 轻点取出',
+                          x: 0,
+                          y: 0,
+                          anchor: 'top',
+                        });
+                      }
+                      beginItemPointerDrag(e, cardPayload);
+                    }}
+                    onPointerUp={() => {
+                      if (mobileTouch) hideItemTooltip();
+                    }}
+                    onPointerCancel={() => {
+                      if (mobileTouch) hideItemTooltip();
+                    }}
+                    onContextMenu={(e) => e.preventDefault()}
                     onClick={() => {
                       void transferMachine({ machineId: win.id, direction: 'to_player', slotIndex: slot.index, amount: 64 });
                     }}
                     onMouseEnter={(e) => {
+                      if (mobileTouch) return;
                       showItemTooltip({
                         itemId: it.id,
                         count: it.count,
@@ -964,8 +991,12 @@ function MachineFloatingItem({ win }: { win: OpenMachineWindow }) {
                         y: e.clientY,
                       });
                     }}
-                    onMouseMove={(e) => moveItemTooltip(e.clientX, e.clientY)}
-                    onMouseLeave={hideItemTooltip}
+                    onMouseMove={(e) => {
+                      if (!mobileTouch) moveItemTooltip(e.clientX, e.clientY);
+                    }}
+                    onMouseLeave={() => {
+                      if (!mobileTouch) hideItemTooltip();
+                    }}
                   >
                     <ItemBadge id={it.id} stack={it} size={26} disableTooltip />
                     <div className="flat-inv-meta">

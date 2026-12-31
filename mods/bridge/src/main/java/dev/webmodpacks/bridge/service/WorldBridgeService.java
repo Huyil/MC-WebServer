@@ -961,7 +961,7 @@ public class WorldBridgeService {
 
             ItemStack toUse = null;
             int foundSlot = -1;
-            if (!playerService.isCreative()) {
+            if (!playerService.isUnlimitedBuilding()) {
                 var inv = player.getInventory();
                 for (int i = 0; i < 36; i++) {
                     ItemStack st = inv.getItem(i);
@@ -998,7 +998,7 @@ public class WorldBridgeService {
                         + (diag != null && !diag.isEmpty() ? "; " + diag : "") + ")");
                 }
                 LAST_AE2_PLACE_DIAG.remove();
-                if (!playerService.isCreative() && foundSlot >= 0) {
+                if (!playerService.isUnlimitedBuilding() && foundSlot >= 0) {
                     if (toUse.getCount() == beforeCount) {
                         toUse.shrink(1);
                     }
@@ -1008,7 +1008,7 @@ public class WorldBridgeService {
                 addHotZone(pos, 6);
                 addHotZone(clickedPos, 6);
             } finally {
-                if (playerService.isCreative() || foundSlot < 0) {
+                if (playerService.isUnlimitedBuilding() || foundSlot < 0) {
                     player.setItemInHand(InteractionHand.MAIN_HAND, prevMain);
                 }
                 playerService.restoreIdleSpectator(player);
@@ -1040,7 +1040,7 @@ public class WorldBridgeService {
 
         ItemStack placeStack;
         int foundSlot = -1;
-        if (playerService.isCreative()) {
+        if (playerService.isUnlimitedBuilding()) {
             placeStack = new ItemStack(blockItem, 1);
         } else {
             var inv = player.getInventory();
@@ -1092,7 +1092,7 @@ public class WorldBridgeService {
             BlockPos placementPos = context.getClickedPos();
             InteractionResult placedResult = blockItem.place(context);
             if (placedResult.consumesAction()) {
-                if (!playerService.isCreative() && countBefore > 0 && placeStack.getCount() == countBefore) {
+                if (!playerService.isUnlimitedBuilding() && countBefore > 0 && placeStack.getCount() == countBefore) {
                     placeStack.shrink(1);
                 }
                 resultPos = placementPos;
@@ -1151,12 +1151,12 @@ public class WorldBridgeService {
                 }
                 level.setBlockAndUpdate(pos, placed);
                 placed.getBlock().setPlacedBy(level, pos, placed, player, new ItemStack(blockItem));
-                if (!playerService.isCreative() && countBefore > 0 && placeStack.getCount() == countBefore) {
+                if (!playerService.isUnlimitedBuilding() && countBefore > 0 && placeStack.getCount() == countBefore) {
                     placeStack.shrink(1);
                 }
                 resultPos = pos;
             }
-            if (!playerService.isCreative() && foundSlot >= 0) {
+            if (!playerService.isUnlimitedBuilding() && foundSlot >= 0) {
                 player.getInventory().setItem(foundSlot, placeStack.isEmpty() ? ItemStack.EMPTY : placeStack);
             }
             emitNeighborhoodDelta(level, before);
@@ -1449,7 +1449,7 @@ public class WorldBridgeService {
 
         // Ultimine (survival): collect each target's drops right after it is destroyed. A snapshot of the
         // ids already lying in the area lets us tell freshly spawned drops apart from pre-existing ones.
-        boolean collectDrops = ultimine && !playerService.isCreative();
+        boolean collectDrops = ultimine && !playerService.isUnlimitedBuilding();
         AABB collectBox = null;
         Set<Integer> existingDropIds = null;
         DropCollectStats collectStats = null;
@@ -1487,7 +1487,7 @@ public class WorldBridgeService {
             for (int i = 0; i < targets.size(); i++) {
                 BlockPos targetPos = targets.get(i);
                 if (level.getBlockState(targetPos).isAir()) continue;
-                if (i > 0 && !playerService.isCreative() && hadTool && player.getMainHandItem().isEmpty()) {
+                if (i > 0 && !playerService.isUnlimitedBuilding() && hadTool && player.getMainHandItem().isEmpty()) {
                     break;
                 }
                 if (player.gameMode.destroyBlock(targetPos)) {
@@ -1498,7 +1498,7 @@ public class WorldBridgeService {
                 } else {
                     BlockState curState = level.getBlockState(targetPos);
                     if (!curState.isAir() && curState.getDestroySpeed(level, targetPos) >= 0) {
-                        if (level.destroyBlock(targetPos, !playerService.isCreative(), player)) {
+                        if (level.destroyBlock(targetPos, !playerService.isUnlimitedBuilding(), player)) {
                             broken.add(targetPos);
                         }
                     }
@@ -1763,7 +1763,7 @@ public class WorldBridgeService {
                     }
                     if (emptied) {
                         bucket.checkExtraContent(player, level, held, fluidPos);
-                        if (!playerService.isCreative()) {
+                        if (!playerService.isUnlimitedBuilding()) {
                             player.setItemInHand(InteractionHand.MAIN_HAND, BucketItem.getEmptySuccessItem(held, player));
                         }
                         emitNeighborhoodDelta(level, fluidBefore);
@@ -1779,7 +1779,7 @@ public class WorldBridgeService {
                             Map<BlockPos, String> fluidBefore = captureNeighborhood(level, List.of(cand), 1);
                             ItemStack filled = pickup.pickupBlock(player, level, cand, cState);
                             if (!filled.isEmpty()) {
-                                if (!playerService.isCreative()) {
+                                if (!playerService.isUnlimitedBuilding()) {
                                     player.setItemInHand(
                                         InteractionHand.MAIN_HAND,
                                         ItemUtils.createFilledResult(held, player, filled)
@@ -1881,7 +1881,7 @@ public class WorldBridgeService {
             if (bypass.consumesAction()) {
                 WebModpacksBridgeMod.LOGGER.info("[WebModpacksBridge] Placed AE2 part {} via null-player placement retry at {} (normal={})",
                     BuiltInRegistries.ITEM.getKey(stack.getItem()), hit.getBlockPos().toShortString(), normal.name());
-                if (!playerService.isCreative() && before > 0 && stack.getCount() == before) {
+                if (!playerService.isUnlimitedBuilding() && before > 0 && stack.getCount() == before) {
                     stack.shrink(1);
                 }
                 return bypass;
@@ -1897,7 +1897,7 @@ public class WorldBridgeService {
         try {
             diag.append("mayInteractClicked=").append(level.mayInteract(player, hit.getBlockPos()))
                 .append(" mayInteractTarget=").append(level.mayInteract(player, hit.getBlockPos().relative(hit.getDirection())))
-                .append(" creative=").append(playerService.isCreative())
+                .append(" creative=").append(playerService.isUnlimitedBuilding())
                 .append(" hit=").append(hit.getBlockPos().toShortString()).append('/').append(hit.getDirection().getName())
                 .append(" loc=").append(hit.getLocation()).append(' ');
         } catch (Throwable ignored) {}
@@ -2053,7 +2053,7 @@ public class WorldBridgeService {
                 level.playSound(null, target, sound.getPlaceSound(), net.minecraft.sounds.SoundSource.BLOCKS,
                     (sound.getVolume() + 1.0f) / 2.0f, sound.getPitch() * 0.8f);
             } catch (Throwable ignored) {}
-            if (!playerService.isCreative()) stack.shrink(1);
+            if (!playerService.isUnlimitedBuilding()) stack.shrink(1);
             WebModpacksBridgeMod.LOGGER.info("[WebModpacksBridge] Placed AE2 part {} via direct host fallback at [{}, {}, {}] side={}",
                 BuiltInRegistries.ITEM.getKey(item), target.getX(), target.getY(), target.getZ(), side.getName());
             return null;

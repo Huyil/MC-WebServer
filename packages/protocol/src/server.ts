@@ -99,6 +99,7 @@ export interface AdminStatusResult {
   requireOpForCreative: boolean;
   enforceFtbChunksClaim: boolean;
   allowGuestSpectator: boolean;
+  guestBuildEnabled?: boolean;
   maxWsConnections: number;
   maxRpcPerSecond: number;
   auditTotal: number;

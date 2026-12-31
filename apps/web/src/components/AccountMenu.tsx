@@ -283,7 +283,7 @@ export function AccountMenu({ open, onOpenChange }: AccountMenuProps) {
                 </div>
                 <div className={`account-card-state ${loggedIn ? 'logged-in' : 'guest'}`}>
                   <span className="account-state-dot" />
-                  <span>{loggedIn ? '已登录' : '未登录观察者'}</span>
+                  <span>{loggedIn ? '已登录' : authInfo?.guestBuildEnabled ? '未登录临时访客' : '未登录观察者'}</span>
                   <span className="account-state-sep">·</span>
                   <span className="account-state-conn">{connLabel}</span>
                 </div>
@@ -314,7 +314,7 @@ export function AccountMenu({ open, onOpenChange }: AccountMenuProps) {
                   className="menu-action danger"
                   onClick={() => void handleLogout()}
                   disabled={loggingOut}
-                  title="退出当前皮肤站账号并回到未登录观察者模式"
+                  title="退出当前皮肤站账号并回到未登录临时访客模式"
                 >
                   {loggingOut && <span className="menu-spinner danger" aria-hidden="true" />}
                   {loggingOut ? '退出中…' : '退出登录'}

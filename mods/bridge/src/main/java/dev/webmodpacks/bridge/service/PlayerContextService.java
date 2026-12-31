@@ -65,6 +65,78 @@ public class PlayerContextService {
         return s().creative;
     }
 
+    public boolean isGuestBuilder() {
+        return config.guestSpawnEditEnabled && !s().loggedIn;
+    }
+
+    /** Creative-style unlimited placement for logged-in creative users and spawn-plot guests. */
+    public boolean isUnlimitedBuilding() {
+        return isCreative() || isGuestBuilder();
+    }
+
+    public boolean isGuestSpawnEditEnabled() {
+        return config.guestSpawnEditEnabled;
+    }
+
+    public int getGuestBuildRadiusChunks() {
+        return Math.max(0, Math.min(8, config.guestBuildRadiusChunks));
+    }
+
+    private ServerLevel guestBuildLevel() {
+        String dim = config.dimension;
+        if (dim != null && !dim.isBlank()) {
+            ResourceLocation rl = ResourceLocation.tryParse(dim);
+            if (rl != null) {
+                ServerLevel lvl = server.getLevel(ResourceKey.create(Registries.DIMENSION, rl));
+                if (lvl != null) return lvl;
+            }
+        }
+        return server.overworld();
+    }
+
+    /** Inclusive block bounds [minX, maxX, minZ, maxZ] of the chunk-square visitor plot around spawn. */
+    public int[] getGuestBuildBounds() {
+        ServerLevel level = guestBuildLevel();
+        BlockPos spawn = level.getSharedSpawnPos();
+        int radius = getGuestBuildRadiusChunks();
+        int cx = spawn.getX() >> 4;
+        int cz = spawn.getZ() >> 4;
+        return new int[] {
+            (cx - radius) << 4,
+            ((cx + radius) << 4) + 15,
+            (cz - radius) << 4,
+            ((cz + radius) << 4) + 15
+        };
+    }
+
+    public boolean isInGuestBuildZone(ServerLevel level, BlockPos pos) {
+        if (!config.guestSpawnEditEnabled || level == null || pos == null) return false;
+        ServerLevel zoneLevel = guestBuildLevel();
+        if (level.dimension() != zoneLevel.dimension()) return false;
+        int[] bounds = getGuestBuildBounds();
+        if (pos.getX() < bounds[0] || pos.getX() > bounds[1] || pos.getZ() < bounds[2] || pos.getZ() > bounds[3]) return false;
+        return pos.getY() >= level.getMinBuildHeight() && pos.getY() < level.getMaxBuildHeight();
+    }
+
+    private void ensureGuestPalette(ServerPlayer player) {
+        WebSessionContext ctx = s();
+        Inventory inv = player.getInventory();
+        List<String> palette = config.guestBuildPalette != null ? config.guestBuildPalette : List.of();
+        for (int i = 0; i < 9; i++) {
+            ItemStack desired = ItemStack.EMPTY;
+            if (i < palette.size() && palette.get(i) != null) {
+                ResourceLocation rl = ResourceLocation.tryParse(palette.get(i));
+                if (rl != null) {
+                    Item item = BuiltInRegistries.ITEM.get(rl);
+                    if (item != Items.AIR) desired = new ItemStack(item, 64);
+                }
+            }
+            inv.setItem(i, desired);
+        }
+        for (int i = 9; i < 36; i++) inv.setItem(i, ItemStack.EMPTY);
+        inv.selected = Math.max(0, Math.min(8, ctx.selectedHotbar));
+    }
+
     public int getSelectedHotbar() {
         return s().selectedHotbar;
     }
@@ -335,6 +407,8 @@ public class PlayerContextService {
         if (ctx.loggedIn && ctx.activeUuid != null) {
             inventoryStore.loadOnce(ctx.activeUuid, fp);
             activeExecutors.put(ctx.activeUuid, fp);
+        } else if (config.guestSpawnEditEnabled) {
+            ensureGuestPalette(fp);
         }
         return fp;
     }
@@ -366,10 +440,31 @@ public class PlayerContextService {
         if (!ctx.loggedIn) {
             ServerLevel level = resolveStandingLevel();
             BlockPos sp = level.getSharedSpawnPos();
-            JsonArray emptyHotbar = new JsonArray();
-            for (int i = 0; i < 9; i++) emptyHotbar.add(JsonNull.INSTANCE);
-            JsonArray emptySlots = new JsonArray();
-            for (int i = 0; i < 36; i++) emptySlots.add(JsonNull.INSTANCE);
+            ServerPlayer guestPlayer = resolvePlayer(level);
+            Inventory guestInv = guestPlayer.getInventory();
+            JsonArray hotbar = new JsonArray();
+            for (int i = 0; i < 9; i++) {
+                ItemStack st = guestInv.getItem(i);
+                if (st.isEmpty()) hotbar.add(JsonNull.INSTANCE);
+                else hotbar.add(BuiltInRegistries.ITEM.getKey(st.getItem()).toString());
+            }
+            Map<String, Integer> counts = new LinkedHashMap<>();
+            JsonArray slots = new JsonArray();
+            for (int i = 0; i < 36; i++) {
+                ItemStack st = guestInv.getItem(i);
+                if (st.isEmpty()) {
+                    slots.add(JsonNull.INSTANCE);
+                } else {
+                    String id = BuiltInRegistries.ITEM.getKey(st.getItem()).toString();
+                    counts.merge(id, st.getCount(), Integer::sum);
+                    JsonObject slotObj = new JsonObject();
+                    slotObj.addProperty("id", id);
+                    slotObj.addProperty("count", st.getCount());
+                    slots.add(slotObj);
+                }
+            }
+            JsonObject invObj = new JsonObject();
+            counts.forEach(invObj::addProperty);
             JsonObject posObj = new JsonObject();
             posObj.addProperty("x", sp.getX() + 0.5);
             posObj.addProperty("y", sp.getY() + 1.0);
@@ -387,10 +482,10 @@ public class PlayerContextService {
             out.addProperty("isOp", false);
             out.addProperty("opLevel", 0);
             out.addProperty("mode", "use");
-            out.addProperty("selectedHotbar", 0);
-            out.add("hotbar", emptyHotbar);
-            out.add("inventory", new JsonObject());
-            out.add("slots", emptySlots);
+            out.addProperty("selectedHotbar", Math.max(0, Math.min(8, ctx.selectedHotbar)));
+            out.add("hotbar", hotbar);
+            out.add("inventory", invObj);
+            out.add("slots", slots);
             out.addProperty("dimension", level.dimension().location().toString());
             out.add("position", posObj);
             out.addProperty("xpLevel", 0);

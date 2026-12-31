@@ -52,12 +52,15 @@ export function StatusHud() {
     });
   }
   if (!authInfo?.loggedIn) {
+    const guestBuild = Boolean(authInfo?.guestBuildEnabled);
     chips.push({
       key: 'observer',
       tone: 'info',
       icon: '👁',
-      text: '观察者 · 未登录',
-      title: '当前为未登录观察者只读模式。点击右上角账号按钮 →「刷新登录」或「登录 / 注册」。',
+      text: guestBuild ? '临时访客 · 出生点可编辑' : '观察者 · 未登录',
+      title: guestBuild
+        ? '临时访客可在出生点领地内放置、破坏方块并使用方块；出生点范围外仍需登录皮肤站账号。'
+        : '当前为未登录观察者只读模式。点击右上角账号按钮 →「刷新登录」或「登录 / 注册」。',
     });
   }
   if (!showMobs) {
