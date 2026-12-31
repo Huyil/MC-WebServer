@@ -1,6 +1,7 @@
 import type { BridgeEventType, BridgeMethod, RpcFrame, ServerProbeResult } from '@wmp/protocol';
 import { getOrCreateGuestIdentity } from './guest';
 import { appPath } from './base-url';
+import { localMockClient } from './local-mock';
 
 type EventHandler = (event: BridgeEventType, payload: any) => void;
 type StatusHandler = (connected: boolean) => void;
@@ -197,6 +198,19 @@ export class GatewayWsClient {
     if (!this.activeServer && typeof window !== 'undefined' && !isLoopbackHost()) {
       this.activeServer = DEFAULT_DIRECT_SERVER;
     }
+    // Offline preview runs entirely in the browser; forward its simulated events to subscribers.
+    localMockClient.onEvent((event, payload) => {
+      for (const h of this.eventHandlers) {
+        try {
+          h(event, payload);
+        } catch {}
+      }
+    });
+  }
+
+  /** True when the selected server is the built-in offline preview (no gateway/WS needed). */
+  isLocalMockMode(): boolean {
+    return (this.activeServer ?? '').trim().toLowerCase() === 'mock';
   }
 
   private trafficBucket(): TrafficBucket {
@@ -411,11 +425,22 @@ export class GatewayWsClient {
     this.connected = false;
     this.directFailCount = 0;
     this.lastDirectHint = null;
+    // Drop any previous offline preview world/interval; if the new target is mock it is recreated lazily.
+    localMockClient.reset();
     for (const h of this.statusHandlers) h(false);
     this.connect();
   }
 
   connect(): void {
+    if (this.isLocalMockMode()) {
+      // Offline preview is handled in-process: never open a WebSocket to the static host (it would
+      // receive index.html / fail and loop "Switching server").
+      this.connected = true;
+      this.directFailCount = 0;
+      this.lastDirectHint = null;
+      for (const h of this.statusHandlers) h(true);
+      return;
+    }
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) return;
     const { guestId } = getOrCreateGuestIdentity();
     const direct = parseDirectServerTarget(this.activeServer);
@@ -613,6 +638,9 @@ export class GatewayWsClient {
   }
 
   private async callInternal<T = any>(method: BridgeMethod, params: Record<string, unknown> = {}): Promise<T> {
+    if (this.isLocalMockMode()) {
+      return (await localMockClient.call(method, params)) as T;
+    }
     const { guestId } = getOrCreateGuestIdentity();
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       const id = `c-${++this.seq}`;

@@ -549,6 +549,7 @@ let storeInitialized = false;
 let authRestoreAttempted = false;
 let authExplicitlyLoggedOut = false;
 let refreshInflight: Promise<void> | null = null;
+let refreshEpoch = 0;
 
 function clientErrorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -1686,6 +1687,8 @@ export const useGameStore = create<GameStore>((set, get) => ({
 
   refreshAll: async () => {
     if (refreshInflight) return refreshInflight;
+    const epoch = refreshEpoch;
+    const stale = () => epoch !== refreshEpoch;
     refreshInflight = (async () => {
       try {
         set({ loading: !get().world, error: null });
@@ -1705,6 +1708,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
           gatewayClient.call<PlayerState>('player.state'),
           gatewayClient.call<AuthInfoResult>('auth.info').catch(() => null),
         ]);
+        if (stale()) return;
         set((s) => ({
           loading: false,
           handshake,
@@ -1844,9 +1848,10 @@ export const useGameStore = create<GameStore>((set, get) => ({
           }
         }
       } catch (err) {
+        if (stale()) return;
         set({ loading: false, error: err instanceof Error ? err.message : String(err) });
       } finally {
-        refreshInflight = null;
+        if (!stale()) refreshInflight = null;
       }
     })();
     return refreshInflight;
@@ -2239,6 +2244,8 @@ export const useGameStore = create<GameStore>((set, get) => ({
 
   switchServer: async (address) => {
     const next = address.trim();
+    refreshEpoch++;
+    refreshInflight = null;
     gatewayClient.setServer(next || null);
     authRestoreAttempted = false;
     set({

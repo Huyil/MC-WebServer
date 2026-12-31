@@ -1340,6 +1340,9 @@ export class PreviewMockBridge {
       case 'world.entities':
         return this.world.droppedItems;
 
+      case 'world.mobs':
+        return [];
+
       case 'world.ultiminePreview': {
         const px = Math.floor(Number(params.x ?? 0));
         const py = Math.floor(Number(params.y ?? 65));
