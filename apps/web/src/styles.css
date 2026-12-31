@@ -6760,3 +6760,34 @@ input[type='range'].music-volume:focus-visible {
     animation: none !important;
   }
 }
+
+/* Manual FPS inputs in the account control panel (animation FPS / background FPS) */
+.account-menu .icon-scale-row .fps-input {
+  width: 62px;
+  min-width: 62px;
+  text-align: center;
+  font-weight: 600;
+  color: var(--text);
+  background: transparent;
+  border: none;
+  border-left: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+  border-radius: 0;
+  outline: none;
+  padding: 4px 4px;
+  font-size: 11.5px;
+  font-family: inherit;
+  line-height: 1.25;
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+.account-menu .icon-scale-row .fps-input::-webkit-outer-spin-button,
+.account-menu .icon-scale-row .fps-input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.account-menu .icon-scale-row .fps-input:focus {
+  background: rgba(78, 200, 255, 0.14);
+  box-shadow: inset 0 0 0 1px rgba(78, 200, 255, 0.55);
+  border-radius: 5px;
+}

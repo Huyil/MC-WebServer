@@ -208,6 +208,7 @@ cd /mnt/d/Code/web-modpacks/apps/gateway && npx tsx src/cli-deploy-mod.ts --inst
 - 相机：默认视距 64、可选 16..256；`recenterWorld` 相机移动同步渲染中心；`backgroundFps`（默认 0 不限）与 `kineticFps`（默认 60）可调；音量默认最大。
 - 小地图：紧凑模式禁止圈地/强制加载，左键拖动临时平移；全屏模式保留原功能。
 - 顶栏/账号：左上 StatusHud（连锁模式+中文形状、放置虚影、创造、观察者、生物隐藏、静音等状态）；右上账号胶囊展开 AccountMenu（账号信息、刷新登录、控制面板：视距/虚影/连锁/音效/音乐/图标/UI 缩放/动画帧率/后台帧数/生物显示/区块地图/FTB 队伍/键位设置/相机提示）；原左侧模式栏已移除。键位：ESC 监听时清空绑定，视角平移默认 WASD，AE 终端默认 Tab。日志面板有 WS 流量统计（`window.__wmpTraffic`）。
+- 帧率设置（2026-12-31 更新）：**动画帧率**（`kineticFps`，默认 60）预设 `0/5/10/15/20/30/60/120/144/165`，支持在账号菜单直接手输 `0–1000` 的整数；**0 = 关闭动画（冻结模型动画，不是不限）**，由 `KineticAnimationClock.consumeStep()` 在 `fpsLimit<=0` 时返回 0 实现（不影响相机/UI）。**后台帧数**（`backgroundFps`，默认 0）预设 `0/5/10/15/20/30/60`，可手输 `0–1000`；**0 = 不限制**（`WorldCanvas` 仅在 `bgFps>0` 时限帧）。手输值通过 `gameStore.setKineticFps/setBackgroundFps` 四舍五入并钳制到 0–1000，`localStorage` 键 `wmp_kinetic_fps_v1` / `wmp_background_fps_v1`；旧值若不在预设中也按整数接受。
 
 ### Create
 - 内表面修复（溜槽/智能溜槽/工作盆/搅拌器内部）、命名空间回退（`spruce_log_top` 等）。

@@ -4,7 +4,9 @@ import {
   UI_SCALE_STEPS,
   ICON_SCALE_STEPS,
   KINETIC_FPS_STEPS,
+  KINETIC_FPS_MAX,
   BACKGROUND_FPS_STEPS,
+  BACKGROUND_FPS_MAX,
   WORLD_RADIUS_STEPS,
   WORLD_RADIUS_DEFAULT,
   formatUltimineShape,
@@ -68,6 +70,15 @@ export function AccountMenu({ open, onOpenChange }: AccountMenuProps) {
 
   const [refreshing, setRefreshing] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
+  // Text drafts for the manual FPS inputs (committed on blur / Enter).
+  const [kineticFpsInput, setKineticFpsInput] = useState(String(kineticFps));
+  const [backgroundFpsInput, setBackgroundFpsInput] = useState(String(backgroundFps));
+  useEffect(() => {
+    if (open) {
+      setKineticFpsInput(String(kineticFps));
+      setBackgroundFpsInput(String(backgroundFps));
+    }
+  }, [open, kineticFps, backgroundFps]);
   const rootRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
 
@@ -132,17 +143,55 @@ export function AccountMenu({ open, onOpenChange }: AccountMenuProps) {
     setIconScale(ICON_SCALE_STEPS[nextIdx]);
   };
   const kineticIdx = KINETIC_FPS_STEPS.indexOf(kineticFps as (typeof KINETIC_FPS_STEPS)[number]);
-  const stepKineticFps = (delta: number) => {
-    const curIdx = kineticIdx >= 0 ? kineticIdx : KINETIC_FPS_STEPS.length - 1;
-    const nextIdx = Math.max(0, Math.min(KINETIC_FPS_STEPS.length - 1, curIdx + delta));
-    setKineticFps(KINETIC_FPS_STEPS[nextIdx]);
-  };
   const backgroundIdx = BACKGROUND_FPS_STEPS.indexOf(backgroundFps as (typeof BACKGROUND_FPS_STEPS)[number]);
-  const stepBackgroundFps = (delta: number) => {
-    const curIdx = backgroundIdx >= 0 ? backgroundIdx : 0;
-    const nextIdx = Math.max(0, Math.min(BACKGROUND_FPS_STEPS.length - 1, curIdx + delta));
-    setBackgroundFps(BACKGROUND_FPS_STEPS[nextIdx]);
+  const stepPreset = (current: number, steps: readonly number[], delta: number): number => {
+    const idx = steps.indexOf(current);
+    if (idx >= 0) return steps[Math.max(0, Math.min(steps.length - 1, idx + delta))];
+    // Manually entered value between/outside presets: jump to the next preset in that direction.
+    if (delta > 0) return steps.find((v) => v > current) ?? steps[steps.length - 1];
+    const lower = [...steps].reverse().find((v) => v < current);
+    return lower ?? steps[0];
   };
+  const stepKineticFps = (delta: number) => {
+    const next = stepPreset(kineticFps, KINETIC_FPS_STEPS, delta);
+    setKineticFpsInput(String(next));
+    setKineticFps(next);
+  };
+  const stepBackgroundFps = (delta: number) => {
+    const next = stepPreset(backgroundFps, BACKGROUND_FPS_STEPS, delta);
+    setBackgroundFpsInput(String(next));
+    setBackgroundFps(next);
+  };
+  const commitKineticFpsInput = () => {
+    const trimmed = kineticFpsInput.trim();
+    if (!trimmed) {
+      setKineticFpsInput(String(kineticFps));
+      return;
+    }
+    const n = Number(trimmed);
+    if (!Number.isFinite(n)) {
+      setKineticFpsInput(String(kineticFps));
+      return;
+    }
+    setKineticFps(Math.round(n));
+  };
+  const commitBackgroundFpsInput = () => {
+    const trimmed = backgroundFpsInput.trim();
+    if (!trimmed) {
+      setBackgroundFpsInput(String(backgroundFps));
+      return;
+    }
+    const n = Number(trimmed);
+    if (!Number.isFinite(n)) {
+      setBackgroundFpsInput(String(backgroundFps));
+      return;
+    }
+    setBackgroundFps(Math.round(n));
+  };
+  const kineticAtMin = kineticFps <= 0;
+  const kineticAtMax = kineticIdx >= 0 ? kineticIdx >= KINETIC_FPS_STEPS.length - 1 : kineticFps >= KINETIC_FPS_MAX;
+  const backgroundAtMin = backgroundFps <= 0;
+  const backgroundAtMax = backgroundIdx >= 0 ? backgroundIdx >= BACKGROUND_FPS_STEPS.length - 1 : backgroundFps >= BACKGROUND_FPS_MAX;
 
   const handleRefresh = async () => {
     if (refreshing) return;
@@ -469,31 +518,42 @@ export function AccountMenu({ open, onOpenChange }: AccountMenuProps) {
 
             <div
               className="icon-scale-row stepper-row"
-              title="仅限制游戏内运动模型的动画帧率（Create/附属动能旋转、Oritech/Ars Nouveau 等机器工作动画），不影响视角与界面流畅度"
+              title="仅限制游戏内运动模型的动画帧率（Create/附属动能旋转、Oritech/Ars Nouveau 等机器工作动画），不影响视角与界面流畅度。0 = 关闭动画（冻结模型动画，不是不限）；可直接输入 0–1000，预设含 120/144/165 FPS"
             >
               <span className="radius-label">动画帧率</span>
               <button
                 type="button"
                 className="scale-btn"
-                disabled={kineticIdx <= 0}
+                disabled={kineticAtMin}
                 onClick={() => stepKineticFps(-1)}
                 aria-label="降低动画帧率"
               >
                 −
               </button>
-              <button
-                type="button"
-                className="scale-val"
-                style={{ minWidth: 50 }}
-                onClick={() => setKineticFps(60)}
-                title="点击恢复默认 60 FPS"
-              >
-                {kineticFps === 0 ? '关' : `${kineticFps} FPS`}
-              </button>
+              <input
+                type="number"
+                className="scale-val fps-input"
+                min={0}
+                max={KINETIC_FPS_MAX}
+                step={1}
+                inputMode="numeric"
+                value={kineticFpsInput}
+                onChange={(e) => setKineticFpsInput(e.target.value)}
+                onBlur={commitKineticFpsInput}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') e.currentTarget.blur();
+                }}
+                onDoubleClick={() => {
+                  setKineticFpsInput('60');
+                  setKineticFps(60);
+                }}
+                title={`输入动画帧率 0–${KINETIC_FPS_MAX}（0 = 关闭动画；双击恢复 60 FPS）`}
+                aria-label="动画帧率（0 = 关闭动画）"
+              />
               <button
                 type="button"
                 className="scale-btn"
-                disabled={kineticIdx >= KINETIC_FPS_STEPS.length - 1}
+                disabled={kineticAtMax}
                 onClick={() => stepKineticFps(1)}
                 aria-label="提高动画帧率"
               >
@@ -503,38 +563,51 @@ export function AccountMenu({ open, onOpenChange }: AccountMenuProps) {
 
             <div
               className="icon-scale-row stepper-row"
-              title="浏览器后台/窗口失焦时的渲染帧率上限，0 = 不限制（默认 0）"
+              title={`浏览器后台/窗口失焦时的渲染帧率上限；0 = 不限制（默认 0）；可直接输入 0–${BACKGROUND_FPS_MAX}`}
             >
               <span className="radius-label">后台帧数</span>
               <button
                 type="button"
                 className="scale-btn"
-                disabled={backgroundIdx <= 0}
+                disabled={backgroundAtMin}
                 onClick={() => stepBackgroundFps(-1)}
                 aria-label="降低后台帧率上限"
               >
                 −
               </button>
-              <button
-                type="button"
-                className="scale-val"
-                style={{ minWidth: 50 }}
-                onClick={() => setBackgroundFps(0)}
-                title="点击恢复默认（不限）"
-              >
-                {backgroundFps === 0 ? '不限' : `${backgroundFps} FPS`}
-              </button>
+              <input
+                type="number"
+                className="scale-val fps-input"
+                min={0}
+                max={BACKGROUND_FPS_MAX}
+                step={1}
+                inputMode="numeric"
+                value={backgroundFpsInput}
+                onChange={(e) => setBackgroundFpsInput(e.target.value)}
+                onBlur={commitBackgroundFpsInput}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') e.currentTarget.blur();
+                }}
+                onDoubleClick={() => {
+                  setBackgroundFpsInput('0');
+                  setBackgroundFps(0);
+                }}
+                title={`输入后台帧率 0–${BACKGROUND_FPS_MAX}（0 = 不限制；双击恢复 0）`}
+                aria-label="后台帧数（0 = 不限制）"
+              />
               <button
                 type="button"
                 className="scale-btn"
-                disabled={backgroundIdx >= BACKGROUND_FPS_STEPS.length - 1}
+                disabled={backgroundAtMax}
                 onClick={() => stepBackgroundFps(1)}
                 aria-label="提高后台帧率上限"
               >
                 +
               </button>
             </div>
-            <div className="account-menu-hint menu-subhint">浏览器后台/窗口失焦时的渲染帧率上限，0 = 不限制</div>
+            <div className="account-menu-hint menu-subhint">
+              动画帧率：0 = 关闭动画（冻结模型动画，不是不限），可手输 0–{KINETIC_FPS_MAX}，预设含 120/144/165；后台帧数：0 = 不限制（默认），可手输 0–{BACKGROUND_FPS_MAX}
+            </div>
 
             <button
               type="button"

@@ -602,31 +602,36 @@ function loadBookmarks(): string[] {
 
 export const UI_SCALE_STEPS = [0.75, 0.85, 1, 1.15, 1.25] as const;
 export const ICON_SCALE_STEPS = [0.85, 1, 1.15, 1.3, 1.5] as const;
-export const KINETIC_FPS_STEPS = [0, 5, 10, 15, 20, 30, 60] as const;
+// 0 for kinetic/model animations means "animations off" (frozen), NOT unlimited.
+// 0 for background FPS means "no cap" (default).
+export const KINETIC_FPS_STEPS = [0, 5, 10, 15, 20, 30, 60, 120, 144, 165] as const;
 export const MODEL_ANIM_FPS_STEPS = KINETIC_FPS_STEPS;
 export const BACKGROUND_FPS_STEPS = [0, 5, 10, 15, 20, 30, 60] as const;
+export const KINETIC_FPS_MAX = 1000;
+export const BACKGROUND_FPS_MAX = 1000;
+
+function parseManualFps(raw: string | null, max: number): number | null {
+  if (raw === null || raw === '') return null;
+  const v = Number(raw);
+  if (!Number.isFinite(v)) return null;
+  return Math.max(0, Math.min(max, Math.round(v)));
+}
 export const WORLD_RADIUS_STEPS = [16, 24, 32, 48, 64, 96, 128, 192, 256] as const;
 export const WORLD_RADIUS_DEFAULT = 64;
 export const WORLD_RADIUS_MAX = 256;
 
 function loadKineticFps(): number {
   try {
-    const raw = localStorage.getItem('wmp_kinetic_fps_v1');
-    if (raw !== null && raw !== '') {
-      const v = Number(raw);
-      if ((KINETIC_FPS_STEPS as readonly number[]).includes(v)) return v;
-    }
+    const v = parseManualFps(localStorage.getItem('wmp_kinetic_fps_v1'), KINETIC_FPS_MAX);
+    if (v !== null) return v;
   } catch {}
   return 60;
 }
 
 function loadBackgroundFps(): number {
   try {
-    const raw = localStorage.getItem('wmp_background_fps_v1');
-    if (raw !== null && raw !== '') {
-      const v = Number(raw);
-      if ((BACKGROUND_FPS_STEPS as readonly number[]).includes(v)) return v;
-    }
+    const v = parseManualFps(localStorage.getItem('wmp_background_fps_v1'), BACKGROUND_FPS_MAX);
+    if (v !== null) return v;
   } catch {}
   return 0;
 }
@@ -1057,13 +1062,15 @@ export const useGameStore = create<GameStore>((set, get) => ({
   },
 
   setKineticFps: (fps) => {
-    const clean = (KINETIC_FPS_STEPS as readonly number[]).includes(fps) ? fps : 60;
+    // Accept any manually entered integer 0..KINETIC_FPS_MAX (0 freezes model animations).
+    const clean = Number.isFinite(fps) ? Math.max(0, Math.min(KINETIC_FPS_MAX, Math.round(fps))) : 60;
     try { localStorage.setItem('wmp_kinetic_fps_v1', String(clean)); } catch {}
     set({ kineticFps: clean });
   },
 
   setBackgroundFps: (fps) => {
-    const clean = (BACKGROUND_FPS_STEPS as readonly number[]).includes(fps) ? fps : 0;
+    // Accept any manually entered integer 0..BACKGROUND_FPS_MAX (0 = unlimited background FPS).
+    const clean = Number.isFinite(fps) ? Math.max(0, Math.min(BACKGROUND_FPS_MAX, Math.round(fps))) : 0;
     try { localStorage.setItem('wmp_background_fps_v1', String(clean)); } catch {}
     set({ backgroundFps: clean });
   },
