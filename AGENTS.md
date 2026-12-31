@@ -6,7 +6,7 @@
 ## 1. 这是什么
 
 **MC-WebServer**：通用的 **Minecraft 1.21.1 / NeoForge Web 在线游戏客户端**（项目/仓库名 `MC-WebServer`；npm 包名 `web-modpacks`、`@wmp/*` scope、桥接标识 `webmodpacks-bridge` 与默认资源包标识 `webmodpacks` 沿用为内部技术标识）。
-不是模拟器：后端是 MCSManager 托管**真实 MC 服务端**，上面跑自研 NeoForge 桥接 Mod（`mods/bridge`），把世界方块、方块实体、掉落物/生物、玩家背包、运行时配方（含 KubeJS）、AE2 ME 网络、FTB Quests 等通过 HTTP+WebSocket RPC/事件同步给 React 19 + Three.js 网页客户端。网页里能真正挖矿、放置、合成、连锁、开关机器、操作 AE2/容器。
+不是模拟器：后端是 MCSManager 托管**真实 MC 服务端**，上面跑自研 NeoForge 桥接 Mod **MC-WebBridge**（`mods/bridge`，技术 mod id `webmodpacks_bridge`，构建产物 `webmodpacks-bridge-neoforge-1.21.1-2.0.0.jar`），把世界方块、方块实体、掉落物/生物、玩家背包、运行时配方（含 KubeJS）、AE2 ME 网络、FTB Quests 等通过 HTTP+WebSocket RPC/事件同步给 React 19 + Three.js 网页客户端。网页里能真正挖矿、放置、合成、连锁、开关机器、操作 AE2/容器。
 项目**不绑定任何整合包**：任何 1.21.1 NeoForge 服务端加载桥接 Mod 即可接入；当前线上测试服/资源提取自某个模组整合包，仅作为运行实例与测试数据来源，不构成项目身份。
 
 - 旧版 v0.1 在 Git 分支 `legacy/v0.1`；`save-editor/` 是独立子项目，不要动。
@@ -15,7 +15,7 @@
 
 ### 1.1 命名规范与历史标识（重要）
 
-- **项目/仓库/用户可见名称统一为 `MC-WebServer`**。**项目定位是通用、面向多版本兼容的 Web 在线游戏**：版本号/加载器（当前运行时为 MC 1.21.1 / NeoForge）不是项目身份，只出现在运行时配置、握手字段（`mcVersion`/`loaderVersion`）与具体适配说明里。README、AGENTS、包描述、预览 mock 的任务书/服务器名、MCSM 预设显示名、CLI 日志等**不要写死某个整合包名**；新代码不要新增整合包专属字符串。
+- **项目/仓库/用户可见名称统一为 `MC-WebServer`**；桥接 Mod 的英文显示名为 **`MC-WebBridge`**（`mods/bridge`，`mod_name=MC-WebBridge`；技术 mod id 仍为 `webmodpacks_bridge`，jar 仍为 `webmodpacks-bridge-neoforge-1.21.1-2.0.0.jar`，避免已部署服务器重复 mod / 改注册标识）。**项目定位是通用、面向多版本兼容的 Web 在线游戏**：版本号/加载器（当前运行时为 MC 1.21.1 / NeoForge）不是项目身份，只出现在运行时配置、握手字段（`mcVersion`/`loaderVersion`）与具体适配说明里。README、AGENTS、包描述、预览 mock 的任务书/服务器名、MCSM 预设显示名、CLI 日志等**不要写死某个整合包名**；新代码不要新增整合包专属字符串。
 - **默认资源/语言包标识（packId）为 `webmodpacks`**（`PACK_ID`、桥接 `BridgeConfig.DEFAULT_PACK_ID`、网关 mock、web 离线回退一致）；默认 `packName` 为 `Web Modpacks`。二者是运行时资源/语言包技术标识（与仓库名 `MC-WebServer` 独立，已随桥接部署到线上握手），都不含版本号/加载器名，后续多版本兼容时保持不变；npm 包名/Java 包名/桥接 jar 名同样沿用 webmodpacks。
 - 以下**仅作为兼容/外部环境标识保留**，不属于项目命名：
   - `BridgeConfig.loadOrCreate` 把旧配置里的 `atm10sky` / 旧 packName 自动迁移成通用默认值（迁移比较字符串无法避免）。
@@ -32,7 +32,7 @@
 | 公开源码仓库 | 本地 `/mnt/d/Code/MC-WebServer`（待推送 GitHub，仓库名 `MC-WebServer`）；由 `scripts/export-public-repo.sh` 从已提交 HEAD 生成，不含素材/密钥 |
 | 当前线上 bundle | JS `assets/index-DWNPAHU0.js`（1,651,046 B），CSS `assets/index-DABLRLq7.css`（93,848 B）。2026-12-31 品牌通用化只改了离线/预览回退 packId，因另一会话正在同一工作树开发移动端触控（未提交的 `WorldCanvas.tsx`/`styles.css`/`index.html` 等），本次**未重新部署 web**，避免把未完成改动带上线；下次部署 web 时自动包含通用回退值。 |
 | 静态资源包 | https://mc.huyil.cn/pack/1.21.1/ （manifest、atlas、icons、entities、gecko、gui、lang、block-models、sounds/、music/ 等） |
-| 桥接 Mod | `mods/bridge/build/libs/webmodpacks-bridge-neoforge-1.21.1-2.0.0.jar`，约 367,833 B（已部署，含 `webmodpacks`/`Web Modpacks` 默认值与旧配置迁移），协议 `2.0.0` |
+| 桥接 Mod | `mods/bridge/build/libs/webmodpacks-bridge-neoforge-1.21.1-2.0.0.jar`，约 367,845 B（显示名 **MC-WebBridge**，`license="MITNC-1.0"`；线上服务器已部署的旧 jar 为 367,833 B，功能相同仅元数据略旧），协议 `2.0.0`；GitHub Release 附件提供构建好的 jar |
 | 公网桥接 WS | `wss://mc.huyil.cn:7017/ws`（云端 frps:7017 → frpc → 局域网 MC 桥接端口） |
 | 测试实例 | MCSM 实例 `atm10s`（外部实例昵称），UUID `<instance-uuid>`，daemon `<daemon-id>` |
 | 默认 packId / packName | `webmodpacks` / `Web Modpacks`（桥接启动时自动把旧配置 `atm10sky`/`neoforge-1.21.1` 及旧 packName 迁移成该通用值） |

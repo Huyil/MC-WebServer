@@ -1,6 +1,6 @@
 # MC-WebServer · Web 在线游戏客户端
 
-**MC-WebServer** 是通用的 **Minecraft** 浏览器在线游戏架构（当前支持 MC 1.21.1 / NeoForge，架构面向多版本/多加载器兼容）。npm 包名、`@wmp/*` scope、桥接 Mod 标识 `webmodpacks-bridge` 与资源包标识 `webmodpacks` 作为内部技术标识沿用。它以 **MCSManager 托管的真实 MC 服务端** 为权威后端，通过自研轻量 NeoForge 桥接 Mod（基于 MC 内置 Netty + Gson，零重型外部依赖）实时同步世界、背包、运行时配方（含 KubeJS）、AE2 ME 网络与 FTB 任务书。不绑定特定整合包：任何 1.21.1 NeoForge 服务端加载桥接 Mod 即可接入，网页按服务端运行时数据动态渲染。
+**MC-WebServer** 是通用的 **Minecraft** 浏览器在线游戏架构（当前支持 MC 1.21.1 / NeoForge，架构面向多版本/多加载器兼容）。npm 包名、`@wmp/*` scope、桥接 Mod 标识 `webmodpacks-bridge` 与资源包标识 `webmodpacks` 作为内部技术标识沿用。它以 **MCSManager 托管的真实 MC 服务端** 为权威后端，通过自研轻量 NeoForge 桥接 Mod **MC-WebBridge**（`mods/bridge`，基于 MC 内置 Netty + Gson，零重型外部依赖）实时同步世界、背包、运行时配方（含 KubeJS）、AE2 ME 网络与 FTB 任务书。不绑定特定整合包：任何 1.21.1 NeoForge 服务端加载桥接 Mod 即可接入，网页按服务端运行时数据动态渲染。
 
 > 旧版 v0.1 代码已完整归档在 Git 分支 `legacy/v0.1`；独立子项目 `save-editor/` 保持原样不变。
 >
@@ -10,7 +10,7 @@
 
 ```text
 web-modpacks/
-├── mods/bridge/          # NeoForge 1.21.1 桥接 Mod（Netty HTTP+WS、世界/玩家/配方/容器/AE2/FTB Quests）
+├── mods/bridge/          # MC-WebBridge 桥接 Mod（NeoForge 1.21.1；Netty HTTP+WS、世界/玩家/配方/容器/AE2/FTB Quests）
 ├── apps/gateway/         # Node 24 + TS 网关（MCSManager v10 API、实时桥接转发、本地预览模拟回退）
 ├── apps/web/             # React 19 + Three.js Web 客户端（3D 世界、JEI、工作台、机器 GUI、AE2、任务书、音乐播放器）
 ├── packages/protocol/    # Mod / Gateway / Web 共享 RPC 与事件协议
@@ -31,7 +31,9 @@ npm run dev
 
 默认 `BRIDGE_MODE=auto`：当真实 NeoForge 服务端尚未连接时自动运行内置的 1.21.1 预览后端（mock）；真服启动并加载 `webmodpacks-bridge` 后无缝切入实时真服。
 
-### 2. 构建并部署 NeoForge 桥接 Mod 到 MCSManager
+### 2. 构建并部署 MC-WebBridge 桥接 Mod 到 MCSManager
+
+桥接 Mod 的英文名是 **MC-WebBridge**（技术 mod id `webmodpacks_bridge`，jar `webmodpacks-bridge-neoforge-1.21.1-2.0.0.jar`）；源码与说明在 [`mods/bridge/README.md`](./mods/bridge/README.md)，已构建的 jar 见 [GitHub Releases](https://github.com/Huyil/MC-WebServer/releases)。
 
 ```bash
 # 编译 NeoForge 1.21.1 桥接 Mod（Java 21 + Gradle，Linux 见 AGENTS.md；Windows 可用 mods/bridge/build-mod.ps1）

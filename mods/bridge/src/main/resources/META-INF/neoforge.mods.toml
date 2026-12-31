@@ -7,7 +7,7 @@ modId="${mod_id}"
 version="${mod_version}"
 displayName="${mod_name}"
 description='''
-Lightweight server-side WebSocket/HTTP bridge for Web Modpacks v2.0.
+MC-WebBridge — lightweight server-side WebSocket/HTTP bridge for MC-WebServer.
 Exposes real-time World, Player, Runtime Recipes (including KubeJS), AE2 ME Network, and FTB Quests APIs over Netty.
 '''
 
