@@ -1,6 +1,6 @@
 modLoader="javafml"
 loaderVersion="${loader_version_range}"
-license="MIT"
+license="MIT-0"
 
 [[mods]]
 modId="${mod_id}"

@@ -11,8 +11,13 @@ if [ -z "$OUT" ]; then
   exit 1
 fi
 if [ -e "$OUT/.git" ]; then
-  echo "Refusing to overwrite existing git repository: $OUT" >&2
-  exit 1
+  # Refresh an existing public clone/working tree (keeps its .git history and remote).
+  TMP="$(mktemp -d)"
+  trap 'rm -rf "$TMP"' EXIT
+  "$0" "$TMP/export" >/dev/null
+  rsync -a --delete --exclude='.git/' "$TMP/export/" "$OUT/"
+  echo "Updated source-only working tree in existing repo: $OUT (commit & push to publish)"
+  exit 0
 fi
 mkdir -p "$OUT"
 

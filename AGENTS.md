@@ -11,6 +11,7 @@
 
 - 旧版 v0.1 在 Git 分支 `legacy/v0.1`；`save-editor/` 是独立子项目，不要动。
 - 主要语言：TypeScript（web/gateway/protocol/assets）+ Java 21（bridge）。包管理 npm workspaces（根 `package.json`）。
+- 开源协议：**MIT No Attribution（MIT-0，SPDX：`MIT-0`）**，见根目录 `LICENSE`——允许任意使用/修改/再分发/商用，**不要求署名或保留版权声明**；`package.json` 的 `license` 与 `neoforge.mods.toml` 的 `license` 字段同步为 `MIT-0`。新增文件不要引入要求署名的第三方代码；游戏素材（Minecraft/模组）不随仓库分发，版权归各自作者。
 
 ### 1.1 命名规范与历史标识（重要）
 

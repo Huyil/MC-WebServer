@@ -63,6 +63,10 @@ npm run extract:assets -- --source "<NeoForge 实例目录>" --pack webmodpacks
 scripts/export-public-repo.sh /path/to/MC-WebServer
 ```
 
+## 开源协议
+
+本项目采用 **MIT No Attribution（MIT-0）** 协议，见 [LICENSE](./LICENSE)：可自由使用、修改、分发、商用，**无需保留版权声明或署名**，也不附带任何担保。提取自 Minecraft / 各模组的素材不随仓库分发，其版权归 Mojang 与对应模组作者所有。
+
 ## 校验命令
 
 ```bash
