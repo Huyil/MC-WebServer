@@ -11,7 +11,7 @@
 
 - 旧版 v0.1 在 Git 分支 `legacy/v0.1`；`save-editor/` 是独立子项目，不要动。
 - 主要语言：TypeScript（web/gateway/protocol/assets）+ Java 21（bridge）。包管理 npm workspaces（根 `package.json`）。
-- 开源协议：**MIT No Attribution（MIT-0，SPDX：`MIT-0`）**，见根目录 `LICENSE`——允许任意使用/修改/再分发/商用，**不要求署名或保留版权声明**；`package.json` 的 `license` 与 `neoforge.mods.toml` 的 `license` 字段同步为 `MIT-0`。新增文件不要引入要求署名的第三方代码；游戏素材（Minecraft/模组）不随仓库分发，版权归各自作者。
+- 开源协议：**MIT + No Capture License（MITNC-1.1，SPDX：`LicenseRef-MITNC-1.1`）**，见根目录 `LICENSE`（原文来自 https://github.com/the-shop/mitnc ，版权行改为 `Copyright (c) 2026 MC-WebServer contributors`）。要点：**NC = No Capture，不是 NonCommercial**——个人/普通商业用户可自由使用、修改、再分发、商用；仅对实施「非对称研究限制」或「非对称 VIP 门控」的 AI 实验室等 Excluded Party 保留全部权利（停止行为并公开可验证 30 天后恢复）。这是 **source-available，不是 OSI 开源协议**，GitHub 识别为 `Other`；与 GPL/AGPL 不兼容。元数据：`package.json` 用 npm 自定义协议写法 `"license": "SEE LICENSE IN LICENSE"`，`neoforge.mods.toml` 用 `license="MITNC-1.1"`。修改 `LICENSE` 时保留版权声明、SPDX 标识与完整条款（含 §1/§2）；不要把别人拥有版权的 MIT/Apache/GPL 代码改成此协议；游戏素材（Minecraft/模组）不随仓库分发，版权归各自作者。
 
 ### 1.1 命名规范与历史标识（重要）
 

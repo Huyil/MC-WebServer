@@ -65,7 +65,13 @@ scripts/export-public-repo.sh /path/to/MC-WebServer
 
 ## 开源协议
 
-本项目采用 **MIT No Attribution（MIT-0）** 协议，见 [LICENSE](./LICENSE)：可自由使用、修改、分发、商用，**无需保留版权声明或署名**，也不附带任何担保。提取自 Minecraft / 各模组的素材不随仓库分发，其版权归 Mojang 与对应模组作者所有。
+本项目采用 **MIT + No Capture License（MITNC-1.1）**，见 [LICENSE](./LICENSE)（协议原文来自 [the-shop/mitnc](https://github.com/the-shop/mitnc)，版权行已替换为本项目）。要点：
+
+- **NC = No Capture，不是 NonCommercial**：对个人、初创公司、研究者和普通商业用户完全免费，允许使用、复制、修改、合并、发布、分发、再许可与销售，商用/分叉/转售都自由。
+- 仅对满足特定行为的 **Excluded Party（被排除方）** 保留权利：其受控集团用公开第三方作品训练/后训练通用或基础 AI 模型，并且对该模型或同系/后续模型实施「非对称研究限制」（对公众封锁或降级合法的科研/软件/安全/AI 研究，而内部模型不受限）或「非对称 VIP 门控」（把前沿模型/能力层级只开放给邀请制/审查制/独家伙伴，而公众无法以公平公开条款获得对等能力）。停止该行为并公开可验证持续 30 天后，权利自动恢复。
+- 个人把代码粘贴到任意 AI 服务做自己的事不受影响；该服务不得保留/训练/评估/蒸馏。
+- 这是 **source-available（源码可用）** 协议，不是 OSI 认证的开源协议，GitHub 会显示为 `Other`；与 GPL/AGPL 等 copyleft 不兼容，也不适合 OSI-only 发行渠道。第三方代码/素材仍归各自作者，不随仓库分发的 Minecraft/模组素材版权归 Mojang 与对应模组作者所有。
+- 这不是法律意见；商用/再分发前请阅读 [LICENSE](./LICENSE) 全文，必要时咨询律师。
 
 ## 校验命令
 

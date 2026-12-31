@@ -1,7 +1,7 @@
 {
   "name": "web-modpacks",
   "version": "0.1.0",
-  "license": "MIT-0",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "MC-WebServer — Generic multi-version-ready, server-backed web game client for modded Minecraft (current runtime: MC 1.21.1 / NeoForge) (MCSManager + Bridge Mod + Gateway + React/Three.js)",
