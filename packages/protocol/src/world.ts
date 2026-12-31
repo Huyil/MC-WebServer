@@ -1,0 +1,354 @@
+export interface Vec3 {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export type BlockFace = 'up' | 'down' | 'north' | 'south' | 'east' | 'west';
+
+export type BlockShape =
+  | 'cube'
+  | 'cross'
+  | 'slab_bottom'
+  | 'slab_top'
+  | 'stairs'
+  | 'torch'
+  | 'cable'
+  | 'fluid'
+  | 'pane'
+  | 'custom';
+
+export interface BlockStateInfo {
+  /** Registry block id, e.g. minecraft:grass_block */
+  id: string;
+  /** Canonical blockstate properties, e.g. { facing: "north", waterlogged: "true" } */
+  props?: Record<string, string>;
+  waterlogged?: boolean;
+  shape?: BlockShape;
+  lightLevel?: number;
+}
+
+export interface BlockEntitySummary {
+  type: string;
+  customName?: string;
+  energy?: { stored: number; capacity: number; unit?: string };
+  fluid?: { id: string; amount: number; capacity: number };
+  items?: Array<{ id: string; count: number; slot?: number }>;
+  progress?: { current: number; max: number };
+  /** Item displayed on pedestal / display-stand style blocks */
+  heldItem?: string;
+  heldCount?: number;
+  /** Create FilteringBehaviour filter item */
+  filterItem?: string;
+  filterCount?: number;
+  extra?: Record<string, unknown>;
+}
+
+export interface WorldBounds {
+  minX: number;
+  minY: number;
+  minZ: number;
+  maxX: number;
+  maxY: number;
+  maxZ: number;
+}
+
+export interface DroppedItem {
+  entityId: number;
+  itemId: string;
+  count: number;
+  x: number;
+  y: number;
+  z: number;
+  age: number;
+}
+
+export interface WorldPickupParams {
+  entityId?: number;
+  all?: boolean;
+  x?: number;
+  y?: number;
+  z?: number;
+  radius?: number;
+}
+
+export interface WorldPickupResult {
+  picked: Array<{ itemId: string; count: number }>;
+  remaining: DroppedItem[];
+  /** Set when the inventory had no (or only partial) room for the picked-up drops. */
+  inventoryFull?: boolean;
+  message?: string;
+}
+
+export interface MachineSlot {
+  index: number;
+  x: number;
+  y: number;
+  item: { id: string; count: number; pattern?: import('./player.ts').EncodedPatternInfo } | null;
+  role?: 'input' | 'output' | 'fuel' | 'upgrade' | 'storage' | 'energy' | 'extra' | 'cell';
+}
+
+export interface MachineUpgradeInfo {
+  /** Upgrade item id, e.g. "mekanism:upgrade_speed" */
+  id: string;
+  /** Installed count */
+  count: number;
+  /** Maximum installable count for this upgrade type */
+  max: number;
+  /** Whether the machine supports this upgrade type */
+  supported: boolean;
+}
+
+export interface MachineMenuState {
+  pos: Vec3;
+  blockId: string;
+  title: string;
+  face?: BlockFace;
+  uiStyle?: 'generic' | 'mekanism';
+  energy?: { stored: number; capacity: number; unit?: string };
+  fluids?: Array<{ id: string; amount: number; capacity: number }>;
+  chemicals?: Array<{ id: string; name: string; amount: number; capacity: number; color?: string }>;
+  progress?: { current: number; max: number };
+  burn?: { current: number; max: number };
+  slots: MachineSlot[];
+  /** Mekanism machine upgrade counts per upgrade type (installed via menu.transfer with upgrade item ids) */
+  upgrades?: MachineUpgradeInfo[];
+}
+
+export interface WorldSnapshot {
+  dimension: string;
+  origin: Vec3;
+  size: [number, number, number];
+  spawn: Vec3;
+  bounds: WorldBounds;
+  /** Palette index 0 is always minecraft:air */
+  palette: BlockStateInfo[];
+  /** Flat array of palette indices: index = x + sizeX * (z + sizeZ * y) */
+  blocks: number[];
+  /** Sparse map keyed by "x,y,z" (world coordinates) */
+  blockEntities: Record<string, BlockEntitySummary>;
+  /** Real dropped ItemEntities currently inside island bounds */
+  droppedItems: DroppedItem[];
+  revision: number;
+}
+
+export interface BlockChange {
+  x: number;
+  y: number;
+  z: number;
+  state: BlockStateInfo;
+  blockEntity?: BlockEntitySummary | null;
+}
+
+export interface WorldDelta {
+  dimension: string;
+  revision: number;
+  changes: BlockChange[];
+}
+
+export interface WorldPlaceParams {
+  x: number;
+  y: number;
+  z: number;
+  face?: BlockFace;
+  facing?: BlockFace;
+  itemId?: string;
+  hotbarSlot?: number;
+}
+
+export interface WorldBreakParams {
+  x: number;
+  y: number;
+  z: number;
+  face?: BlockFace;
+  ultimine?: boolean;
+}
+
+export interface WorldUseParams {
+  x: number;
+  y: number;
+  z: number;
+  face?: BlockFace;
+  shift?: boolean;
+}
+
+export interface WorldUseResult {
+  action: 'none' | 'open_crafting' | 'open_ae2' | 'open_ae2_pattern_access' | 'open_menu' | 'open_container' | 'open_flux' | 'interacted';
+  message?: string;
+  hasCraftingGrid?: boolean;
+  initialMode?: 'craft' | 'crafting_pattern' | 'processing_pattern';
+  blockEntity?: BlockEntitySummary;
+  menu?: MachineMenuState;
+  flux?: import('./flux.ts').FluxDeviceState;
+}
+
+export interface UltiminePreviewResult {
+  available: boolean;
+  shape: string;
+  positions: Vec3[];
+}
+
+export interface FtbChunkCell {
+  cx: number;
+  cz: number;
+  loaded: boolean;
+  onDisk?: boolean;
+  /** Base64-encoded 16x16 RGB pixels (768 bytes) with height relief shading */
+  terrainB64?: string;
+  colors?: string[];
+  avgColor?: string;
+  claimed?: boolean;
+  forceLoaded?: boolean;
+  ownerName?: string;
+  ownerColor?: number;
+  isOwnTeam?: boolean;
+}
+
+export interface FtbChunksMapResult {
+  available: boolean;
+  loggedIn: boolean;
+  dimension: string;
+  centerChunkX: number;
+  centerChunkZ: number;
+  radiusChunks: number;
+  playerX: number;
+  playerZ: number;
+  teamId?: string;
+  teamName?: string;
+  teamColor?: string;
+  teamType?: 'player' | 'party' | 'server';
+  claimedCount: number;
+  maxClaimChunks: number;
+  forceLoadedCount: number;
+  maxForceLoadChunks: number;
+  chunks: FtbChunkCell[];
+}
+
+export interface FtbTeamMember {
+  uuid: string;
+  name: string;
+  rank: 'owner' | 'officer' | 'member' | 'ally' | 'invited';
+  online: boolean;
+}
+
+export interface FtbTeamChunkSettings {
+  allowAllFakePlayers: boolean;
+  allowExplosions: boolean;
+  allowMobGriefing: boolean;
+  allowPvp: boolean;
+}
+
+export interface FtbTeamDetail {
+  id: string;
+  shortName: string;
+  type: 'player' | 'party' | 'server';
+  displayName: string;
+  description: string;
+  color: string;
+  freeToJoin: boolean;
+  ownerUuid: string | null;
+  ownerName: string;
+  myRank: string;
+  isOwner: boolean;
+  isOfficer: boolean;
+  members: FtbTeamMember[];
+  allies: Array<{ uuid: string; name: string }>;
+  invited: Array<{ uuid: string; name: string }>;
+  chunkSettings: FtbTeamChunkSettings;
+  claimedCount: number;
+  maxClaimChunks: number;
+  forceLoadedCount: number;
+  maxForceLoadChunks: number;
+}
+
+export interface FtbTeamSummary {
+  id: string;
+  shortName: string;
+  displayName: string;
+  color: string;
+  type: 'player' | 'party' | 'server';
+  memberCount: number;
+  freeToJoin: boolean;
+  invitedSelf: boolean;
+}
+
+export interface FtbTeamsStateResult {
+  available: boolean;
+  loggedIn: boolean;
+  playerUuid?: string;
+  playerName?: string;
+  team: FtbTeamDetail | null;
+  allTeams: FtbTeamSummary[];
+  knownPlayers: Array<{ uuid: string; name: string; online: boolean }>;
+}
+
+export interface WorldMobEntity {
+  entityId: number;
+  type: string;
+  name: string;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  headYaw: number;
+  pitch: number;
+  width: number;
+  height: number;
+  hp: number;
+  maxHp: number;
+  baby?: boolean;
+  hostile?: boolean;
+  hurtTime?: number;
+  color?: number;
+}
+
+export interface OnlinePlayerAvatar {
+  uuid: string;
+  name: string;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  bodyYaw?: number;
+  headYaw?: number;
+  pitch: number;
+  dimension: string;
+  skinUrl?: string | null;
+  slim?: boolean;
+  heldItem?: string | null;
+  offhandItem?: string | null;
+  armor?: {
+    head?: string | null;
+    chest?: string | null;
+    legs?: string | null;
+    feet?: string | null;
+  };
+  sneaking?: boolean;
+  sprinting?: boolean;
+  elytraFlying?: boolean;
+  swinging?: boolean;
+}
+
+export interface CameraSyncParams {
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  pitch: number;
+  dimension?: string;
+}
+
+export interface JadeInspectResult {
+  pos: Vec3;
+  state: BlockStateInfo;
+  name: string;
+  nameZh?: string;
+  modId: string;
+  modName: string;
+  harvestTool?: string;
+  hardness?: number;
+  destroyProgressPerTick?: number;
+  destroyTicks?: number;
+  canHarvest?: boolean;
+  blockEntity?: BlockEntitySummary;
+}

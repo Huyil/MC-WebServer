@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>MC 工具箱</title>
+    <meta name="description" content="Minecraft 存档编辑器与在线 AE 终端" />
+    <style>
+      :root {
+        --bg: #0d1015;
+        --panel: #161c26;
+        --panel-2: #1b2331;
+        --line: #2a3546;
+        --text: #dbe3ef;
+        --text-dim: #8b98ab;
+        --text-faint: #62708a;
+        --accent: #6fa8ff;
+        --green: #5fd39a;
+        --mono: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
+        color-scheme: dark;
+      }
+      * { box-sizing: border-box; }
+      html, body { height: 100%; margin: 0; }
+      body {
+        background: radial-gradient(1200px 600px at 20% -10%, #18233a 0%, var(--bg) 55%) fixed;
+        color: var(--text);
+        font: 14px/1.6 'Segoe UI', system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+        -webkit-font-smoothing: antialiased;
+        display: flex;
+        flex-direction: column;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 18px 28px;
+        border-bottom: 1px solid var(--line);
+        background: rgba(18, 23, 34, 0.7);
+      }
+      header .dot {
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        background: var(--green);
+        box-shadow: 0 0 10px rgba(95, 211, 154, 0.7);
+      }
+      header h1 { font-size: 14px; font-weight: 600; margin: 0; letter-spacing: 0.3px; }
+      header .sub { color: var(--text-faint); font-size: 12px; }
+      header .side { margin-left: auto; color: var(--text-faint); font-size: 12px; }
+
+      main {
+        flex: 1;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 40px 24px 60px;
+      }
+      .cards {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+        gap: 20px;
+        width: min(860px, 100%);
+      }
+      a.card {
+        position: relative;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        padding: 26px 24px 24px;
+        border: 1px solid var(--line);
+        border-radius: 14px;
+        background: linear-gradient(160deg, var(--panel-2), var(--panel));
+        color: inherit;
+        text-decoration: none;
+        transition: border-color 140ms ease, transform 140ms ease, box-shadow 140ms ease;
+        overflow: hidden;
+      }
+      a.card::before {
+        content: '';
+        position: absolute;
+        inset: 0 0 auto;
+        height: 2px;
+        background: var(--accent);
+        opacity: 0;
+        transition: opacity 140ms ease;
+      }
+      a.card:hover {
+        border-color: #3d5680;
+        transform: translateY(-3px);
+        box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45);
+      }
+      a.card:hover::before { opacity: 1; }
+      a.card.ae::before { background: var(--green); }
+      a.card.ae:hover { border-color: #3f7a63; }
+      .icon {
+        width: 44px;
+        height: 44px;
+        border-radius: 11px;
+        display: grid;
+        place-items: center;
+        font-size: 21px;
+        background: rgba(111, 168, 255, 0.12);
+        border: 1px solid rgba(111, 168, 255, 0.25);
+      }
+      a.card.ae .icon {
+        background: rgba(95, 211, 154, 0.12);
+        border-color: rgba(95, 211, 154, 0.25);
+      }
+      .title { font-size: 17px; font-weight: 600; }
+      .desc { color: var(--text-dim); font-size: 12.5px; line-height: 1.65; }
+      .go {
+        margin-top: 6px;
+        font-family: var(--mono);
+        font-size: 11.5px;
+        color: var(--accent);
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      a.card.ae .go { color: var(--green); }
+      .tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 2px; }
+      .tag {
+        font-size: 10.5px;
+        color: var(--text-faint);
+        border: 1px solid var(--line);
+        border-radius: 5px;
+        padding: 1px 6px;
+        background: rgba(255, 255, 255, 0.03);
+      }
+      footer {
+        padding: 0 28px 26px;
+        color: var(--text-faint);
+        font-size: 11.5px;
+        text-align: center;
+      }
+      footer code { font-family: var(--mono); color: var(--text-dim); }
+    </style>
+  </head>
+  <body>
+    <header>
+      <span class="dot"></span>
+      <h1>MC 工具箱</h1>
+      <span class="sub">mc.huyil.cn</span>
+      <span class="side">选择要进入的功能</span>
+    </header>
+
+    <main>
+      <div class="cards">
+        <a class="card" href="/editor/">
+          <span class="icon">🧰</span>
+          <span class="title">存档编辑</span>
+          <span class="desc">
+            打开本地或 MCSM 上的世界：连续地图、3D 区块预览、容器与物品编辑、NBT 树、掉落物扫描、写回校验。
+          </span>
+          <span class="tags">
+            <span class="tag">地图</span>
+            <span class="tag">3D</span>
+            <span class="tag">NBT</span>
+            <span class="tag">离线改 .mca</span>
+          </span>
+          <span class="go">进入 /editor/ →</span>
+        </a>
+
+        <a class="card ae" href="/ae2/">
+          <span class="icon">📦</span>
+          <span class="title">在线 AE</span>
+          <span class="desc">
+            AE2 网络终端：浏览存储、查看合成与样板、远程下单。走游戏端口的 Web 入口，本站只做 HTTPS 反代。
+          </span>
+          <span class="tags">
+            <span class="tag">ME 存储</span>
+            <span class="tag">自动合成</span>
+            <span class="tag">HTTPS 反代</span>
+          </span>
+          <span class="go">进入 /ae2/ →</span>
+        </a>
+      </div>
+    </main>
+
+    <footer>
+      素材（图标 / 方块图集）按 Minecraft 版本分别存放：<code>/pack/&lt;版本&gt;/</code>
+      ，缺哪个版本会自动回退到最高版本。 · 存档编辑器 <code>v3.0.1</code>（更新后建议 <code>Ctrl+Shift+R</code> 强制刷新）
+    </footer>
+  </body>
+</html>

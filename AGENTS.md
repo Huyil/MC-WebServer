@@ -1,0 +1,278 @@
+# AGENTS.md — 项目现状与智能体上手指南
+
+> 面向接手本仓库的智能体/贡献者。先读这一页，再动手。
+> 最后更新：2026-12-31（品牌通用化之后）。带“快照”字样的部署哈希、jar 大小会随部署漂移，以 `git log -1` 和线上实测为准。
+
+## 1. 这是什么
+
+**MC-WebServer**：通用的 **Minecraft 1.21.1 / NeoForge Web 在线游戏客户端**（项目/仓库名 `MC-WebServer`；npm 包名 `web-modpacks`、`@wmp/*` scope、桥接标识 `webmodpacks-bridge` 与默认资源包标识 `webmodpacks` 沿用为内部技术标识）。
+不是模拟器：后端是 MCSManager 托管**真实 MC 服务端**，上面跑自研 NeoForge 桥接 Mod（`mods/bridge`），把世界方块、方块实体、掉落物/生物、玩家背包、运行时配方（含 KubeJS）、AE2 ME 网络、FTB Quests 等通过 HTTP+WebSocket RPC/事件同步给 React 19 + Three.js 网页客户端。网页里能真正挖矿、放置、合成、连锁、开关机器、操作 AE2/容器。
+项目**不绑定任何整合包**：任何 1.21.1 NeoForge 服务端加载桥接 Mod 即可接入；当前线上测试服/资源提取自某个模组整合包，仅作为运行实例与测试数据来源，不构成项目身份。
+
+- 旧版 v0.1 在 Git 分支 `legacy/v0.1`；`save-editor/` 是独立子项目，不要动。
+- 主要语言：TypeScript（web/gateway/protocol/assets）+ Java 21（bridge）。包管理 npm workspaces（根 `package.json`）。
+
+### 1.1 命名规范与历史标识（重要）
+
+- **项目/仓库/用户可见名称统一为 `MC-WebServer`**。**项目定位是通用、面向多版本兼容的 Web 在线游戏**：版本号/加载器（当前运行时为 MC 1.21.1 / NeoForge）不是项目身份，只出现在运行时配置、握手字段（`mcVersion`/`loaderVersion`）与具体适配说明里。README、AGENTS、包描述、预览 mock 的任务书/服务器名、MCSM 预设显示名、CLI 日志等**不要写死某个整合包名**；新代码不要新增整合包专属字符串。
+- **默认资源/语言包标识（packId）为 `webmodpacks`**（`PACK_ID`、桥接 `BridgeConfig.DEFAULT_PACK_ID`、网关 mock、web 离线回退一致）；默认 `packName` 为 `Web Modpacks`。二者是运行时资源/语言包技术标识（与仓库名 `MC-WebServer` 独立，已随桥接部署到线上握手），都不含版本号/加载器名，后续多版本兼容时保持不变；npm 包名/Java 包名/桥接 jar 名同样沿用 webmodpacks。
+- 以下**仅作为兼容/外部环境标识保留**，不属于项目命名：
+  - `BridgeConfig.loadOrCreate` 把旧配置里的 `atm10sky` / 旧 packName 自动迁移成通用默认值（迁移比较字符串无法避免）。
+  - 资源提取器/gateway 仍接受旧环境变量别名 `ATM10SKY_DIR`、`ATM10SKY_MODS_DIR`、`ATM10SKY_ICON_DIR`、`ATM10SKY_ICONFLUX_DIR`；**首选新变量** `MC_INSTANCE_DIR` / `NEOFORGE_DIR`、`MC_MODS_DIR`、`MC_ICON_DIR`、`MC_ICONFLUX_DIR`。
+  - 当前线上测试实例的 MCSM 昵称仍叫 `atm10s`，`.env` 的 `MC_INSTANCE_DIR` 指向本机测试整合包目录 `...\versions\ATM10SKY`；这是外部服务器/磁盘目录名，不要为了改名去动线上实例或用户目录。
+- 云端静态资源路径一直是通用的 `/pack/<mcVersion>/`（当前 `/pack/1.21.1/`），与 packId 无关。
+
+## 2. 当前状态快照（2026-12-31）
+
+| 项 | 值 |
+|---|---|
+| 最新提交 | 见 `git log -1`（2026-12-31 品牌通用化 + 音频立体声） |
+| 线上网页 | https://mc.huyil.cn/world/ （静态站） |
+| 公开源码仓库 | 本地 `/mnt/d/Code/MC-WebServer`（待推送 GitHub，仓库名 `MC-WebServer`）；由 `scripts/export-public-repo.sh` 从已提交 HEAD 生成，不含素材/密钥 |
+| 当前线上 bundle | JS `assets/index-DWNPAHU0.js`（1,651,046 B），CSS `assets/index-DABLRLq7.css`（93,848 B）。2026-12-31 品牌通用化只改了离线/预览回退 packId，因另一会话正在同一工作树开发移动端触控（未提交的 `WorldCanvas.tsx`/`styles.css`/`index.html` 等），本次**未重新部署 web**，避免把未完成改动带上线；下次部署 web 时自动包含通用回退值。 |
+| 静态资源包 | https://mc.huyil.cn/pack/1.21.1/ （manifest、atlas、icons、entities、gecko、gui、lang、block-models、sounds/、music/ 等） |
+| 桥接 Mod | `mods/bridge/build/libs/webmodpacks-bridge-neoforge-1.21.1-2.0.0.jar`，约 367,833 B（已部署，含 `webmodpacks`/`Web Modpacks` 默认值与旧配置迁移），协议 `2.0.0` |
+| 公网桥接 WS | `wss://mc.huyil.cn:7017/ws`（云端 frps:7017 → frpc → 局域网 MC 桥接端口） |
+| 测试实例 | MCSM 实例 `atm10s`（外部实例昵称），UUID `<instance-uuid>`，daemon `<daemon-id>` |
+| 默认 packId / packName | `webmodpacks` / `Web Modpacks`（桥接启动时自动把旧配置 `atm10sky`/`neoforge-1.21.1` 及旧 packName 迁移成该通用值） |
+| 实测状态 | 实例在线、MC 1.21.1、TPS 20、`bridgeConnected=true`、`mode=live`；线上音频/音乐资源 200 |
+
+> 电脑重启后 `atm10s` **不会自动启动**（见 §7）。服务器离线时网页会连不上 `mc.huyil.cn:7017`。
+
+## 3. 运行时拓扑
+
+```
+浏览器 (https://mc.huyil.cn/world/)
+  ├─ 静态网页 /world/assets/*            ← 云端 openresty 静态目录
+  ├─ 静态资源 /pack/1.21.1/*             ← 云端 openresty 静态目录（纹理/图标/语言/音效/BGM）
+  └─ WebSocket wss://mc.huyil.cn:7017/ws ← 云端 frps → frpc → 局域网 桥接端口
+                                               └─ NeoForge 服务端 + webmodpacks-bridge
+                                                    └─ 真实 MC 世界/玩家/AE2/FTB/配方…
+开发模式（可选）：npm run dev → gateway :3081（HTTP→桥接转发 / mock 回退）+ Vite web :5173
+```
+
+- 生产网页以**直连桥接 WS**为主（`apps/web/src/lib/ws-client.ts` 的 direct 模式，默认服务器 `mc.huyil.cn:7017`；`direct-auth.ts` 存账号令牌）。
+- `apps/gateway` 是 Node 网关：MCSManager v10 API、桥接 WS 转发、内置预览 mock 回退（`PreviewMockBridge`，默认 packId `webmodpacks`）、`/api/sounds` 等。**云端生产站是纯静态**：`/world/api/*` 不存在（404），任何新功能不要假设网关 API 在线；静态资源走 `/pack/<mcVersion>/...`，网关接口仅作开发回退。
+- 云端部署信息（openresty 站点根）：`/opt/1panel/apps/openresty/openresty/www/sites/mc.huyil.cn/` 下的 `index/world/`（网页）与 `pack/1.21.1/`（资源）；实际路径以 `ssh -p 2233 root@<your-server>` 登录后 `ls` 为准（见 §6 命令里的完整路径）。
+
+## 4. 仓库地图
+
+```text
+mods/bridge/                     NeoForge 1.21.1 桥接 Mod（Java 21，Gradle + ModDevGradle）
+  src/main/java/dev/webmodpacks/bridge/
+    WebModpacksBridgeMod.java    入口：注册命令/事件、onServerTick 驱动
+    net/                         Netty HTTP+WS（共享 MC 端口）、WsClientRegistry 连接/会话跟踪
+    service/
+      BridgeDispatcher.java      RPC 总路由、权限/只读/审计、单账号会话强制
+      WorldBridgeService.java    世界快照/增量、place/break/use/attack、掉落物/生物轮询、Create 扩展数据
+      PlayerContextService.java  FakePlayer、背包/快捷栏、存读档、canFitAll、giveItem/overflow
+      RecipeBridgeService.java   配方目录、工作台/配方合成、Create 处理配方 extras
+      ContainerBridgeService.java 容器/机器 GUI 菜单读写与传输
+      CreateFilterBridgeAdapter.java Create 过滤槽 RPC（furnace funnel/chute/basin/手持列表过滤等）
+      AuthBridgeService.java     皮肤站/Yggdrasil 登录、恢复会话
+      SessionManager.java / WebSessionContext.java  会话与登录上下文
+      WebAvatarService.java      相机同步、Armature 替身
+      AuditLogService / ErrorLogService / ChatBridgeService / MainThreadExecutor / PlayerInventoryStore
+    adapter/ config/             Create/其它模组适配器、配置
+  build.gradle / gradle.properties / build-mod.ps1
+apps/gateway/src/                Node 网关：index.ts(HTTP)、bridge-manager/live-bridge/mock-bridge、mcsm.ts、server-pool.ts、cli-deploy-mod.ts、cli-verify-live.ts 等
+apps/web/src/
+  App.tsx                       顶栏/布局/面板挂载
+  store/gameStore.ts            全局状态（zustand）与几乎所有客户端动作（place/break/craft/pickup/filter/settings…）
+  engine/
+    WorldCanvas.tsx             渲染主循环、相机/输入、乐观挖掘放置、音频 listener、动画 tick
+    VoxelMesher.ts              Java 版方块模型/UV/旋转烘焙、区块网格
+    WorldChunkMeshSync.ts       增量区块重网格（脏块局部重建）
+    CreateKinetic3D.ts          Create 动态旋转/动画覆盖层（轴、齿轮、传送带、冲压机/搅拌器工作动画…）
+    CreateOverlays3D.ts         过滤标记/文字标签等覆盖物
+    createPartials.generated.ts 从 Create jar 抽出的局部模型
+    MobEntity3D.ts / GeckoModel3D.ts / PlayerAvatar3D.ts / Ae2CableBus3D.ts / Ae2Inscriber3D.ts / BlockDropMeshes.ts / ProceduralTextures.ts
+  lib/
+    ws-client.ts                直连/网关 WS、流量计数（window.__wmpTraffic）
+    sounds.ts                   SoundManager：静态包优先音效、立体声总线/定位、window.__wmpAudio
+    audio-assets.ts             静态包 URL 辅助
+    music.ts                    BGM 播放器单例（HTMLAudioElement）
+    itemDrag.ts                 指针拖拽系统与 drop zone 解析
+    createFilter.ts / jeiCreate.ts / miningPrediction.ts / worldPrediction.ts / hotbarClear.ts / guiLayouts.ts / assets.ts / direct-auth.ts / guest.ts / i18n.ts / base-url.ts / version.ts / agent-bridge.ts*
+  panels/                       各功能面板：JeiPanel、WorkbenchDock、MachineModal、CreateFilterModal、DropsWidget、MinimapPanel、LogPanel、AdminOpsModal、EntryPortal、MusicPlayerPanel(components/)、QuestBook、Ae2*、Flux*、KeybindingsModal…
+  components/                   AccountMenu、StatusHud、MusicPlayerPanel、FloatingWindow、VanillaPlayerInventory、VanillaGui/Window、ItemTooltip、DragGhostOverlay…
+  styles.css                    全部界面样式
+packages/protocol/src/          Mod/Gateway/Web 共享 RPC 方法名、事件、数据结构（改协议先改这里）
+packages/assets/src/            资源提取 CLI：extract.ts / extract-entities / extract-gecko / extract-obj / extract-gui / extract-quests / extract-sounds
+data/
+  packs/webmodpacks/index/   已提取客户端资源（约 355 MB，默认 packId 目录；含 block-models.json、atlas-v2.*、icons、lang-v2、entities、gecko、gui 等）
+  sounds/1.21.1/                 音效包（约 25 MB，883 个 ogg + manifest.json，已 gitignore，云端已上传）
+  music/                         原版 BGM（约 520 MB，60 首 + manifest.json，已 gitignore，云端已上传）
+  cache/                         本地 MC/模组 jar 缓存（含 vanilla client.jar、mods/*.jar）
+scripts/                         prepare-music.mjs、patch-vanilla-sounds.mjs
+deploy/                          Docker/nginx/Caddy/systemd 部署样例（云端实际以 openresty 为准）
+docs/                            gui-layouts.md（Mekanism/AE2/Flux GUI 坐标规范）、dsh-subagent.md
+.env / .env.example              本地配置（.env 不入库；含 MCSM 地址/API Key、BRIDGE_WS_URL/TOKEN 等）
+```
+
+\* `agent-bridge.ts`、`apps/web/src/main.tsx` 的本地改动、`apps/web/public/agent.md` 属于**另一个并行会话**，不是本项目主线代码；见 §10。
+
+## 5. 数据流与协议要点
+
+- 帧格式：`{kind:'req', id, sessionId, method, params}` / `{kind:'res', id, ok, data?, error?}` / `{kind:'event', event, payload}`（批量 `{kind:'batch', frames:[...]}`）。方法/事件名与类型在 `packages/protocol/src/*.ts`。
+- 会话：每个网页生成 guest 身份（`guest.ts`），RPC 帧携带 `sessionId`。`auth.login`（皮肤站账号密码）或 `auth.restore`（accessToken/clientToken/uuid/name）把会话绑定到真实账号；登录后由 `PlayerContextService` 的 FakePlayer/背包存档代表玩家，未登录只能观察者浏览。
+- 世界：`world.snapshot {radius,centerX,centerZ,dimension}`（radius 8..256，默认 64）返回调色板方块数组 + `blockEntities`（含 `extra` 运行时数据）+ 实体/掉落物；`world.delta` 推送变更（`changes:[{x,y,z,state,blockEntity}]`，`revision` 递增）。`WorldBridgeService.tickViewportSync` 每 tick 扫描两层、每 10 tick 处理 hot zone/批量 flush；**tracked animation BE（Create 冲压机/搅拌器、Oritech、AE2 铭刻器）在快照前登记到 `vp.trackedAnimBeStates`，每 2 tick 采样并在键变化时立即 flush**（冲压机 256 RPM 时一个工作行程只有 8 tick，不能按 0.5 s 采样）。
+- 乐观更新：`worldPrediction.ts`/`miningPrediction.ts` 先本地预测破坏/放置（草秒破、连锁多目标裂纹、连续挖），服务端 delta/revision 回来后对账；`gameStore` 的 `breakBlock/placeBlock/smartRightClick` 是入口。
+- 合成/拾取：`RecipeBridgeService` 合成前 `canFitAll` 预检，满背包直接报错不扣材料；`WorldBridgeService.pickupItems` 逐堆验证实际入包数量，满时保留掉落物并返回 `inventoryFull/message`。
+- 方块交互：`world.use` 先探测 Create 过滤面板/容器 GUI（`containerService.buildMenuState`），`MachineModal` 展示容器槽；工作盆等“容器+过滤”双用途机器把过滤面板内嵌在容器窗口旁（`createFilterEmbedded`）。
+- 拖拽：`itemDrag.ts` 用 `elementFromPoint(...).closest('[data-drop-zone]')` 命中顶层 drop zone；`WorkbenchDock` 注册 `inventory` 区（快捷栏拖回背包=清空快捷栏），`MachineModal` 注册机器槽，`CreateFilterModal` 每个过滤槽注册自己的 `data-drop-zone`（优先级高于外层背包区）。
+- Create 过滤：`CreateFilterBridgeAdapter` 处理漏斗/智能溜槽/工作盆/手持列表过滤等（RPC `create.filterGet/filterSet/filterItemGet/filterItemSet`）。槽内可幽灵复制普通物品；FilterItem 安装按服务端规则消耗/返还。
+- 音效：`sounds.ts` 的 `SoundManager` 先取 `${packBase}/sounds/manifest.json`（静态包），失败才回退网关 `/api/sounds/...`；所有 WebAudio 发声 `source → gain → StereoPannerNode → master(2ch explicit speakers) → destination`，`WorldCanvas` 每帧 `setListener(camera.position, camera.matrixWorld 右向量)`，带 `position` 的音效（方块 hit/break/place、攻击、拾取）按相机方位声像定位，UI 声居中。`window.__wmpAudio.getDiagnostics()` 可看 `ctxState/sampleRate/masterChannels/destinationChannels/lastVoice{bufferChannels,pan,panner,outputChannels}`。
+- BGM：`music.ts` + `MusicPlayerPanel.tsx`（顶栏「🎵 音乐」），60 首原版曲目按 7 类分组，流式 `HTMLAudioElement`，随机默认开、独立音量/静音、自动下一首、持久化；清单 `${packBase}/music/manifest.json`。
+
+## 6. 构建、检查、部署（Runbook）
+
+> 仓库实际位于 `/mnt/d/Code/web-modpacks`（会话默认 cwd 可能是别的目录，命令一律带绝对路径或 `cd`）。
+
+### Web 前端
+
+```bash
+cd /mnt/d/Code/web-modpacks
+VITE_BASE=/world/ npm --workspace @wmp/web run build      # 产物 apps/web/dist
+# 上传到云端静态目录（覆盖 assets，index.html 一起更新）
+tar -C apps/web/dist -czf - . | ssh -p 2233 -o BatchMode=yes root@<your-server> \
+  "cd /opt/1panel/apps/openresty/openresty/www/sites/mc.huyil.cn/index/world && rm -rf assets && tar -xzf - && ls -la assets && grep -E 'script|stylesheet' index.html"
+# 验证新哈希 200（把文件名换成上一步输出的）
+curl -sS -o /dev/null -w "%{http_code} %{size_download}\n" https://mc.huyil.cn/world/assets/index-<hash>.js
+```
+
+- 类型检查：`timeout 220 npm --workspace @wmp/web run typecheck`。**基线已有 21 个错误，不要新增**：
+  - `src/engine/Ae2CableBus3D.ts` 1 个（`getItemIconUrl`）
+  - `src/engine/Ae2Inscriber3D.ts` 1 个
+  - `src/engine/WorldCanvas.tsx` 2 个（GeckoLib `setState` 相关）
+  - `src/lib/base-url.ts` 1 个（`import.meta.env`）
+  - `src/store/gameStore.ts` 16 个（auth `accessToken/clientToken/yggdrasilUrl`）
+  修复后数量应仍为 21，且你改的文件 0 错。
+- 线上没有 `/world/api/*`；本地 Vite dev 若静态包不存在会自动回退网关（`audio-assets.ts`/`sounds.ts` 已处理）。
+
+### 桥接 Mod（Java）
+
+```bash
+export JAVA_HOME=/home/loli/tools/jdk21/jdk-21.0.13.1+2
+export PATH="$JAVA_HOME/bin:$PATH"
+export GRADLE_USER_HOME=/home/loli/.gradle
+cd /mnt/d/Code/web-modpacks/mods/bridge
+/home/loli/tools/gradle/gradle-8.14.4/bin/gradle build --no-daemon --console=plain   # ~15-30s
+# 产物：build/libs/webmodpacks-bridge-neoforge-1.21.1-2.0.0.jar
+# 部署 jar + 重启实例（读 .env 的 MCSM 配置）
+cd /mnt/d/Code/web-modpacks/apps/gateway && npx tsx src/cli-deploy-mod.ts --instance=atm10s --restart   # 当前测试实例昵称；也可用 UUID 或依赖 .env 的 MCSM_INSTANCE_UUID
+```
+
+- 重启后服务端约 **1.5–2 分钟**才在线（`status=3` 且 `info.mcPingOnline=true`）。
+- 反编译参考（路径里的 `ATM10SKY` 是本机测试整合包的外部目录名）：Create jar `/mnt/m/Minecraft/1.21.1/.minecraft/versions/ATM10SKY/mods/create-1.21.1-6.0.10.jar`；AE2 jar `.../mods/appliedenergistics2-19.2.17.jar`；vanilla 源码 `mods/bridge/build/moddev/artifacts/neoforge-21.1.172-sources.jar`。`javap` 在 `$JAVA_HOME/bin/javap`。
+
+### 资源 / 音频上传
+
+- 音效：`data/sounds/1.21.1/` → 云端 `.../pack/1.21.1/sounds/`（manifest.json 与 `minecraft/`、`create/`… 同级）。
+- BGM：`data/music/` → 云端 `.../pack/1.21.1/music/`（manifest.json + `game/`、`menu/`…）。
+- 重新生成 BGM：`node scripts/prepare-music.mjs`（从启动器 assets 对象库复制，不移动，生成含曲名/分类/时长的 manifest）。
+- `extract:sounds` 重新跑会覆盖修补过的 manifest：**重跑后必须再执行 `node scripts/patch-vanilla-sounds.mjs`**（补 `minecraft:entity.player.attack.strong` 与 `minecraft:block.glass.break` 的真实文件；`extract-sounds.ts` 本身仍有这两个缺口）。提取器的 `--source`/`MC_INSTANCE_DIR` 为通用入口，根目录任意 `*.jar` 视为客户端/服务端 jar（不再写死某个实例 jar 文件名）。
+- 打包上传示例：`tar -C data/sounds/1.21.1 -czf - . | ssh -p 2233 root@<your-server> "cd .../pack/1.21.1/sounds && tar -xzf -"`；音乐体积大用 `tar -cf -`（不压缩）直接管道。
+
+### 提交约定
+
+- Git 作者 `loli <loli@localhost>`；消息用 conventional 风格（如 `fix(create): …`、`feat(audio): …`）。
+- 本环境产出的提交在消息末尾带 dsh 徽章：
+  `[![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)`
+- 只 `git add` 自己改的文件；不要 `git add -A`。`.env`、`data/sounds/`、`data/music/`、`data/cache` 等已在 `.gitignore`，不要入库。
+
+## 7. 服务器运维（MCSM）与网络坑
+
+- `.env`（不入库）里有 `MCSM_BASE_URL=http://192.168.50.40:23333`、`MCSM_API_KEY`、`BRIDGE_WS_URL`、`BRIDGE_TOKEN` 等；脚本/探针从环境或 `.env` 读取，**不要把 key/密码写进文档、提交或最终回复**。
+- MCSM 接口（需 header `x-requested-with: XMLHttpRequest`，query 带 `apikey`/`apikey` 从 `.env` 取）：
+  - 实例列表：`GET /api/service/remote_services?apikey=…` → 找 UUID `5ccfdedf…`，看 `status`（3=运行）与 `info.mcPingOnline`。
+  - 启动/停止/重启：`GET /api/protected_instance/open|stop|restart|kill?apikey=…&daemonId=…&uuid=…`。
+  - 发送命令：`/api/protected_instance/command?…&command=<urlencoded>`；日志：`/api/protected_instance/outputlog?…`。
+  - `apps/gateway` 的 `McsmClient` 已封装；`npm run deploy:mod -- --instance=atm10s --restart` 一键上传+重启（当前测试实例；通用用法 `--instance=<昵称|UUID>` 或 `.env` 固定 `MCSM_INSTANCE_UUID`，不再有写死的整合包昵称匹配）。
+- **重启电脑后实例不会自启**：面板（23333）还活着，但 `atm10s` 状态 0 → 桥接 25565 没起 → 云端 7017 转发失败 → 网页连不上。用 `/api/protected_instance/open` 启动，轮询到 `status=3 && mcPingOnline=true`（约 1–2 分钟）。玩家要开机自启需在 MCSManager 实例设置里开。
+- **WSL 网络坑**：本机重启后 WSL 可能没有到 `192.168.50.40` 的路由（`curl` 502/空、python `No route to host`），但 Windows 主机到面板/MC 端口是通的。此时在 WSL 里用 Windows PowerShell 调 MCSM：
+  `/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -Command "Invoke-RestMethod -Uri 'http://192.168.50.40:23333/api/...' -Headers @{'x-requested-with'='XMLHttpRequest'}"`
+  或直接走公网 `https://mc.huyil.cn/...`、`wss://mc.huyil.cn:7017/ws`（WSL 可通）。
+- 线上快速自检：
+  - `curl -sS -o /dev/null -w "%{http_code} %{time_total}\n" https://mc.huyil.cn/world/`
+  - `curl -sS https://mc.huyil.cn/pack/1.21.1/sounds/manifest.json | head -c 200`
+  - WS 握手：node `ws` 连 `wss://mc.huyil.cn:7017/ws`（`rejectUnauthorized:false`）发 `server.handshake`，应返回 `mode=live modVersion=2.0.0 tps=20 bridgeConnected=true`。
+- 游戏内报错优先查桥接的 `admin.errorLog`（OP RPC，返回最近 entries，带 method/message/stack/诊断），比翻几千行服务端日志快；`[Perf]`/`[Ultimine]`/`[Hotbar]`/`Placed AE2 part ...` 等日志在 MCSM outputlog。
+
+## 8. 已实现功能现状（按模块，最近几轮）
+
+### 渲染 / 世界
+- 体素网格：按 Java 模型元素烘焙（face 顶点/UV 旋转/着色/内表面），Create 等用 OBJ/partial 模型；`WorldChunkMeshSync` 只重建脏区块（BE-only 变化零几何重建）。
+- 生物：`MobEntity3D` 支持 GeckoLib/方块模型、羊羊毛染色（`minecraft:sheep#fur`）、鱼/水生生物；掉落物/生物轮询（`pollDropUpdates` 1 Hz、`pollMobUpdates` 10 Hz）+ 客户端速度外推，修复了“只有交互才短暂显示”。
+- 相机：默认视距 64、可选 16..256；`recenterWorld` 相机移动同步渲染中心；`backgroundFps`（默认 0 不限）与 `kineticFps`（默认 60）可调；音量默认最大。
+- 小地图：紧凑模式禁止圈地/强制加载，左键拖动临时平移；全屏模式保留原功能。
+- 顶栏/账号：左上 StatusHud（连锁模式+中文形状、放置虚影、创造、观察者、生物隐藏、静音等状态）；右上账号胶囊展开 AccountMenu（账号信息、刷新登录、控制面板：视距/虚影/连锁/音效/音乐/图标/UI 缩放/动画帧率/后台帧数/生物显示/区块地图/FTB 队伍/键位设置/相机提示）；原左侧模式栏已移除。键位：ESC 监听时清空绑定，视角平移默认 WASD，AE 终端默认 Tab。日志面板有 WS 流量统计（`window.__wmpTraffic`）。
+
+### Create
+- 内表面修复（溜槽/智能溜槽/工作盆/搅拌器内部）、命名空间回退（`spruce_log_top` 等）。
+- 动态动力：`CREATE_KINETIC_BLOCKS`（齿轮/轴/水车/粉碎轮/飞轮…整体动态）与 `CREATE_KINETIC_OVERLAY_BLOCKS`（冲压机/搅拌器/十字齿轮箱/传送带/创造马达/钻头/锯/泵/风扇/磨石机/离合器/换向器…保留静态网格 + 叠加运动部件）。冲压机转轴按朝向水平（东西=X，南北=Z）。
+- 工作动画（2026-12-31 修复）：bridge 快照前创建/清空 viewport 并登记 tracked anim BEs；每 2 tick 采样并立即 flush；跟踪键含 `speed|axis|overStressed|source|running|runningTicks|prevTicks|headOffset|headSpeed|tickSpeed|headMode`。客户端 `CreateKinetic3D.applyOverlay`：冲压机压头按反编译 `PressingBehaviour.getRenderedHeadOffset`（`runningTicks` 每 tick 加 `tickSpeed`，0..240；<160 用 `clamp((t/240*2)^3,0,1)`，否则 `clamp((240-t)/240*3,0,1)`）；搅拌器按 `MechanicalMixerBlockEntity.getRenderedHeadOffset/RotationSpeed`（含 +0.4375 基准）。`createRunning=false` 时压头回 0。
+- 过滤 GUI：`CreateFilterPanel`（`CreateFilterModal.tsx`）**不再渲染额外背包网格**；过滤槽是 drop zone，从底部 WorkbenchDock 背包/快捷栏拖入（幽灵复制，不移动源物品；`jei` 仅当背包确有该物品时接受）；独立过滤窗口为可拖动、非模态浮窗（z-index 500，位于 dock 上方，不挡背包），Escape 在拖拽中只取消拖拽；嵌入工作盆容器窗口时与容器槽并排。保留抽取数量（任意/至多/恰好）、黑白名单/NBT 开关、手持列表过滤编辑。
+- JEI：`jeiCreate.ts` 覆盖 Create 21 类配方（混合/压制/粉碎/切割/辊压/注液/部署/机械合成/序列组装等），机器反查“用途”页、流体/标签/概率/加热/时间显示。
+
+### 挖掘 / 交互 / 合成 / 拾取
+- 裂纹用 `minecraft:block/destroy_stage_0..9` 真实贴图；连锁所有目标都显示裂纹；草等 `instantBreak` 秒破；长按连续挖（`scheduleAutoContinue`）；本地预测+服务端 revision 对账降低破坏/放置延迟。
+- 快捷栏清空：拖快捷栏物品到背包区或右键 → `player.setHotbarSlot(slot,null)` 把整堆移入背包（先合并部分堆叠，再填空位，溢出留在原槽），客户端校验返回槽为空否则报错。
+- 连锁掉落：逐目标校验入包（`[Ultimine]` 日志：targets/broken/movedStacks/invItemsBefore/invItemsAfter/leftover…），只有验证入包后才丢弃掉落物实体，否则留在世界。
+- 合成/拾取满背包：`canFitAll` 预检 → 报错不消耗；`pickupItems` 验证插入，满时 `inventoryFull:true`+message 且保留实体；实测有空间时正常合并入包。合成/掉落溢出在站立位置生成实体（站立维度）。
+- AE2 线缆/部件放置（2026-12-31 修复）：`WorldBridgeService.useAe2PartOn` 正常 `stack.useOn` 失败后**总是**用 null-player 上下文重试，再失败走 `placeAe2PartDirect`（反射 AE2 19.2.17：`CableBusBlock.getStateForPlacement` 建/取 `IPartHost` → `addPart` → 碰撞检查失败回滚 → 导入设置 → 播放声 → 生存扣 1）。失败错误带 `normalErr/bypass/direct/mayInteractClicked/mayInteractTarget/hit/loc` 诊断。**目标格若被掉落物等实体占据，AE2 碰撞检查会判定 obstructed，需先清理**。已在基地认领区块实测 `ae2:white_smart_cable` 放置成功为 `ae2:cable_bus` 并拆除恢复空气。
+
+### 会话 / 账号
+- **同账号单会话**：`auth.login/auth.restore` 成功后 `BridgeDispatcher.enforceSingleAccountSession` 会把其他同 uuid 已登录会话保存背包、清理 avatar/viewport、`clearAccount` 并从 SessionManager 移除；旧浏览器标签不会被推送踢出事件，其后续 RPC 按 guest 处理，刷新/重新登录即可恢复。
+- **WS 断线清理**：`WsClientRegistry` 记录每条连接的 sessionIds（`McSharedPortBridge.dispatchSingleRpc`/`BridgeNettyServer.handleWsRpc` 记录）；连接关闭 → 回调到服务器线程 `cleanupDisconnectedSession`：若同一 session 还有其他活连接（多标签同 guestId）则跳过；否则保存背包、清理 avatar/viewport、移除会话。空闲会话也有 prune。
+- 注意：智能体用账号做 WS 探测登录会**挤掉用户当前浏览器会话**；每次探测结束必须 `session.close`（并尽量少登录）。
+
+### 音频（2026-12-31）
+- 音效三个静音根因均已修：① 静态站无 `/api/sounds` → 改静态包优先；② `Number(localStorage.getItem(...))` 缺省得 0 → 缺省返回 1；③ 缺 `attack.strong`、`glass.break` 指向不存在文件 → 补真实 ogg + manifest + 别名回退。
+- 立体声：显式 2 声道 master（`channelCount=2, explicit, speakers`）+ 每发声 `StereoPannerNode`；883 个音效中 741 个原始单声道被上混并按相机方位 pan，142 个原始双声道保留；UI 声居中。实测：`AudioContext running/44100 Hz/destinationChannels=2`，点击试听 → `click.ogg`（单声道 0.28 s）`panner=true outputChannels=2`；`block.wood.break` 右侧 `pan=+1`、左侧 `-1`、正后 `0`；离线渲染同链路 `pan=-0.9` 左右 RMS `0.02428/0.00191`，`pan=0` 两侧 `0.01722` 相等，`pan=+0.9` 镜像。
+- 账号菜单音量条下显示音效状态（如「音效就绪 · 静态资源包 · 574 个事件」），失败可重试；点 `100%` 数值试听 `ui.button.click`。
+- BGM 播放器：顶栏 `🎵 音乐` 打开右上角/移动端底部抽屉；60 首、7 类（主世界 34/创造 6/下界 7/末地 3/水下 3/沼泽 3/菜单 4），点选、播放/暂停/停止、上一首/下一首、进度拖动、随机（默认开，6 首内不重复）、独立音量默认 0.6/静音、播完自动下一首、失败自动跳过、状态持久化、关闭面板继续播放；不会自动播放（遵守浏览器手势策略）。`window.__wmpAudio` 仅用于音效诊断。
+
+## 9. 调试 / 验证手法
+
+- **WS 探针**（Node `ws`，直连 `wss://mc.huyil.cn:7017/ws` 或 `ws://192.168.50.40:25565/ws`）：按 §5 帧格式发 `auth.login`（测试账号由用户提供，不写进仓库）→ `player.state` → `world.snapshot` → 调 RPC/听 `world.delta`、`world.entities`、`world.mobs`、`player.updated` 等事件 → **最后 `session.close`**。`auth.restore` 需要皮肤站 token。OP 会话可调 `admin.status`、`admin.errorLog`、`admin.auditLog`、`player.setCreative`、`admin.kickSession` 等。
+- **浏览器实测**：可用 Playwright MCP 打开 https://mc.huyil.cn/world/ 。进入时默认有 `.entry-portal` 入口遮罩（按钮 `.entry-btn-ghost` 离线预览 / `.entry-btn-primary` 进入世界）；离线预览只读/模拟，测试真实服需登录。账号胶囊 `button.account-pill`；音量试听按钮 `button.scale-val[title="点击试听音效"]`。控制台里可读 `window.__wmpAudio.getDiagnostics()`、`window.__wmpTraffic.stats()`。
+- **客户端调试钩子**：`window.__wmpTraffic`（WS 收发包/字节/事件计数）、`window.__wmpAudio`（SoundManager）。
+- **线上资源检查**：`curl -I https://mc.huyil.cn/pack/1.21.1/sounds/<path>`、`.../music/<path>` 应 200 且 `audio/ogg`（openresty 已正确识别）；manifest 200 `application/json`。
+- **本地构建冒烟**：`npm --workspace @wmp/gateway run test`（gateway 单测）、`npx tsx apps/gateway/src/cli-mcsm-probe.ts`（实例探测，读 .env）、`cli-verify-live.ts`。
+
+## 10. 约定与红线
+
+- **不要动/不要提交另一个会话的文件**：`apps/web/src/main.tsx`（工作区已修改）、`apps/web/src/lib/agent-bridge.ts`（未跟踪）、`apps/web/public/agent.md`（未跟踪）。它们会从工作区被 Vite 打进构建产物，这是现状；`git add` 时按文件名显式添加自己的文件。
+- **不要提交** `.env`、任何 API key/token/账号密码、`data/sounds`、`data/music`、`data/cache` 等大文件/缓存；不要把测试账号密码写进文档/日志/提交/最终回复。
+- **命名红线**：项目/仓库/文档标题等对外身份统一用 `MC-WebServer`，不要在项目身份、UI、mock 数据或文档标题里写死整合包名，也不要把版本号/加载器名当作项目名或默认 pack 标识（版本/加载器只放运行时配置与适配层）；内部包名/packId 等沿用 `webmodpacks` 技术标识，不要为了品牌名再次重命名已部署协议字段。整合包专属内容只应出现在用户配置（`.env`、桥接 config）或运行时数据里。
+- 部署涉及远端服务器与重启实例：属于外部可见/有影响操作，按用户明确要求执行；上传静态包/重启前确认目标路径，不要删除 `pack/1.21.1` 其它资产（web 部署命令只 `rm -rf assets` 于 `index/world/` 下）。
+- 修改协议先改 `packages/protocol`（新增字段尽量可选以兼容旧 bridge/web）；RPC 权限分类在 `BridgeDispatcher`（READ_ONLY/AUDITED/admin 需 OP），新增写操作记得纳入审计。
+- 客户端 `gameStore.ts` 很大（zustand 单文件）；改状态动作时注意 `player`/`world` 乐观更新与 `res.player` 回填模式。样式集中在 `styles.css`（类名如 `float-win`、`inv-slot`、`drag-over`、`mode-btn`、`nav-btn`）。
+- 不要凭空改部署架构（如把生产站改成 Node 网关、引入新服务器）；除非用户明确要求，不要启动替换现有 GUI 的服务。
+
+## 11. 已知问题 / 技术债 / 坑
+
+- `npm run typecheck` 全量因 21 个基线错误失败（见 §6），按文件过滤判断新增错误。
+- `packages/assets/src/extract-sounds.ts` 仍缺 `attack.strong`/`glass.break` 正确映射；重跑提取后必须跑 `scripts/patch-vanilla-sounds.mjs`，否则线上这两个音效又静音（前端还有别名回退兜底）。
+- AE2 直接兜底依赖反射 AE2 19.2.17 方法/字段名；升级 AE2 可能失效，错误信息会指明阶段。AE2 放置会被目标格内已有实体阻挡（掉落物/生物），这是 AE2 自身碰撞规则。
+- 单账号单会话：两个浏览器登录同一账号会互相顶替（每次 `auth.restore` 可能挤掉另一边）；被顶掉的旧标签不会收到提示事件，只会后续 RPC 变 guest。多标签同 guestId 断线清理已做保护。
+- 冲压机工作动画依赖每 2 tick flush 的 `world.delta`；若未来改回 0.5 s 采样或把 tracked anim 登记移到快照循环之后，会再次“机器不动”。搅拌器/冲压机 `createRunning` 字段来自桥接反射读取 `PressingBehaviour`/`MechanicalMixerBlockEntity`。
+- 生产站静态：任何依赖 `/api/*` 的旧路径在线上 404；音效/音乐已改静态包。新增静态资源记得同时上传云端 `pack/1.21.1/`。
+- 重启电脑后 MCSM 实例不自启、WSL 可能失联 LAN 地址（见 §7）。
+- `docs/gui-layouts.md` 是 Mekanism/AE2/Flux GUI 坐标规范；改这些 GUI 前先读。
+
+- `apps/web/src/engine/createPartials.generated.ts` 是生成文件；`scripts/` 下两个脚本可重复执行（幂等）。
+
+## 12. 近期提交脉络（便于 `git show`）
+
+- `2351324` 音效立体声总线 + 位置声像定位
+- `3f85369` 音效静音三根因/静态包、BGM 播放器、过滤槽拖拽（去掉重复背包网格）、AE2 线缆放置、tracked 动画同步、单账号会话/断线清理
+- `369aee8` 合成/拾取满背包预检与验证、站立维度
+- `5d47681` 真实裂纹/秒破/连续挖/乐观放置、连锁掉落验证、快捷栏拖回背包清空
+- `d437a89` 冲压机转轴、搅拌器内面、工作盆容器+过滤并排
+- `69639bc` Create 内表面/动力旋转/过滤 GUI/JEI Create 配方
+- `142759d` 账号菜单与控制面板、状态 HUD、相机重定位、区块增量重网格、鱼/水生生物
+- `7635051` WS 流量统计；`ad1a7ca` 击退/生物平滑；`b306dcd` 羊/实体同步
+
+[![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)

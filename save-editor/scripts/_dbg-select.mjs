@@ -1,0 +1,41 @@
+import fs from 'node:fs'; import fsp from 'node:fs/promises'; import os from 'node:os'; import path from 'node:path';
+import { spawn } from 'node:child_process'; import { setTimeout as sleep } from 'node:timers/promises';
+const ROOT='/mnt/d/Code/web-modpacks/save-editor', PORT=3097, BASE=`http://127.0.0.1:${PORT}`, SAMPLE='/mnt/d/Code/log-analysis/save/world';
+const server=spawn(process.execPath,['--import','tsx','server/index.ts'],{cwd:ROOT,env:{...process.env,PORT:String(PORT),SAVE_EDITOR_ROOTS:path.dirname(SAMPLE)},stdio:['ignore','pipe','pipe']});
+server.stderr.on('data',d=>process.stderr.write(d));
+for(let i=0;i<60;i++){try{if((await fetch(`${BASE}/api/health`)).ok)break}catch{} await sleep(500)}
+const {chromium}=await import('playwright-core');
+const libDir=path.join(ROOT,'.cache/chromium-libs/usr/lib/x86_64-linux-gnu'); const env={...process.env}; if(fs.existsSync(libDir)) env.LD_LIBRARY_PATH=`${libDir}:${env.LD_LIBRARY_PATH??''}`; env.FONTCONFIG_FILE=path.join(ROOT,'.cache/fonts.conf');
+const exe=[`${process.env.HOME}/.cache/ms-playwright/chromium_headless_shell-1255/chrome-headless-shell-linux64/chrome-headless-shell`,`${process.env.HOME}/.cache/ms-playwright/chromium-1255/chrome-linux64/chrome`].find(p=>fs.existsSync(p));
+const browser=await chromium.launch({headless:true,executablePath:exe,env,args:['--no-sandbox','--disable-gpu','--use-angle=swiftshader','--enable-unsafe-swiftshader']});
+const page=await browser.newPage({viewport:{width:1600,height:1000}});
+page.on('console',m=>console.log('[console]',m.type(),m.text().slice(0,200)));
+page.on('pageerror',e=>console.log('[pageerror]',e.message));
+await page.goto(BASE);
+const level=await fsp.readFile(path.join(SAMPLE,'level.dat')); const region=await fsp.readFile(path.join(SAMPLE,'region','r.-1.0.mca'));
+await page.evaluate(async ({level,region})=>{const root=await navigator.storage.getDirectory();const w=async(rel,b64)=>{const parts=rel.split('/');let d=root;for(const p of parts.slice(0,-1))d=await d.getDirectoryHandle(p,{create:true});const fh=await d.getFileHandle(parts.at(-1),{create:true});const bin=atob(b64);const u=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)u[i]=bin.charCodeAt(i);const wr=await fh.createWritable();await wr.write(u);await wr.close()};await w('world/level.dat',level);await w('world/region/r.-1.0.mca',region);await w('world/region/r.0.0.mca',region)},{level:level.toString('base64'),region:region.toString('base64')});
+await page.evaluate(()=>window.__openLocalOpfs('dbg'));
+await page.waitForSelector('.map-canvas',{timeout:120000});
+await page.getByRole('button',{name:'3D',exact:true}).click(); await page.waitForSelector('.canvas-wrap canvas');
+await page.waitForFunction(()=>/面/.test(document.querySelector('.viewer-sub')?.textContent??''),null,{timeout:120000});
+await sleep(1000);
+const box=await page.locator('.canvas-wrap canvas').boundingBox(); const cx=box.x+box.width*0.5, cy=box.y+box.height*0.55;
+console.log('box',box);
+await page.mouse.move(cx,cy); await sleep(500);
+console.log('jade before click:', await page.locator('.canvas-wrap .jade').innerText().catch(()=>'NONE'));
+await page.mouse.click(cx,cy); await sleep(800);
+console.log('viewer-sub:', (await page.locator('.viewer-sub').innerText()).replace(/\s+/g,' '));
+console.log('sel-cells:', await page.locator('.sel-cell').count());
+await page.screenshot({path:'artifacts/debug-select-single.png'});
+console.log('cells html:', await page.locator('.sel-cell').first().innerHTML().catch(()=>'NONE'));
+console.log('icon style:', await page.locator('.sel-cell .item-icon').first().evaluate(el=>{const st=getComputedStyle(el);return {bgImage:st.backgroundImage, bgColor:st.backgroundColor, w:st.width,h:st.height, cls:el.className}}).catch(()=>'NONE'));
+console.log('right tabs:', (await page.locator('.right-tabs').innerText()).replace(/\s+/g,' '));
+console.log('selection head:', await page.locator('.selection-head').innerText().catch(()=>'NONE'));
+// 框选后右键空白
+await page.mouse.move(cx, cy); await page.mouse.down(); await page.mouse.move(cx+14, cy+10,{steps:4}); await page.mouse.up(); await sleep(400);
+for (const [fx,fy] of [[0.02,0.02],[0.98,0.02],[0.02,0.98]]) { const px=box.x+box.width*fx, py=box.y+box.height*fy; await page.mouse.move(px,py); await sleep(250); if(await page.locator('.canvas-wrap .jade').count()===0){ console.log('empty at',fx,fy); await page.mouse.click(px,py,{button:'right'}); await sleep(500); break; } }
+console.log('after right-click sel-cells:', await page.locator('.sel-cell').count());
+await page.screenshot({path:'artifacts/debug-select.png'});
+console.log('cells html:', await page.locator('.sel-cell').first().innerHTML().catch(()=>'NONE'));
+console.log('icon style:', await page.locator('.sel-cell .item-icon').first().evaluate(el=>{const s=getComputedStyle(el);return {bg:s.backgroundImage, bc:s.backgroundColor, w:s.width,h:s.height}}).catch(()=>'NONE'));
+await browser.close(); server.kill('SIGTERM');

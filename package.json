@@ -1,0 +1,34 @@
+{
+  "name": "web-modpacks",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "MC-WebServer — Generic multi-version-ready, server-backed web game client for modded Minecraft (current runtime: MC 1.21.1 / NeoForge) (MCSManager + Bridge Mod + Gateway + React/Three.js)",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -k -n gateway,web -c magenta,cyan \"npm run dev:gateway\" \"npm run dev:web\"",
+    "dev:gateway": "npm --workspace @wmp/gateway run dev",
+    "dev:web": "npm --workspace @wmp/web run dev",
+    "build": "npm --workspace @wmp/protocol run build && npm --workspace @wmp/gateway run build && npm --workspace @wmp/web run build",
+    "typecheck": "npm --workspace @wmp/protocol run typecheck && npm --workspace @wmp/assets run typecheck && npm --workspace @wmp/gateway run typecheck && npm --workspace @wmp/web run typecheck",
+    "test": "npm --workspace @wmp/gateway run test",
+    "mcsm:probe": "npm --workspace @wmp/gateway run mcsm:probe",
+    "deploy:mod": "npm --workspace @wmp/gateway run deploy:mod",
+    "extract:assets": "npm --workspace @wmp/assets run extract",
+    "extract:sounds": "npm --workspace @wmp/assets run extract:sounds",
+    "extract:gecko": "npm --workspace @wmp/assets run extract:gecko",
+    "extract:obj": "npm --workspace @wmp/assets run extract:obj",
+    "extract:entities": "npm --workspace @wmp/assets run extract:entities",
+    "extract:quests": "npm --workspace @wmp/assets run extract:quests",
+    "extract:gui": "npm --workspace @wmp/assets run extract:gui",
+    "start": "npm --workspace @wmp/gateway run start"
+  },
+  "devDependencies": {
+    "concurrently": "^9.2.0",
+    "tsx": "^4.20.3",
+    "typescript": "^5.8.3"
+  }
+}

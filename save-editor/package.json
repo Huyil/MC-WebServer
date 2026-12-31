@@ -1,0 +1,48 @@
+{
+  "name": "mc-save-editor",
+  "version": "3.0.12",
+  "private": true,
+  "type": "module",
+  "description": "Minecraft Java 存档编辑器：NBT 类型保真、Anvil 安全改写、容器物品编辑、MCSM 回传",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:web": "vite",
+    "dev:server": "tsx watch server/index.ts",
+    "build": "vite build",
+    "start": "tsx server/index.ts",
+    "test": "node --import tsx --test tests/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "probe": "tsx scripts/probe.ts",
+    "verify": "node scripts/verify.mjs",
+    "verify:ui": "node scripts/ui-check.mjs",
+    "libs": "bash scripts/fetch-browser-libs.sh",
+    "verify:mcsm": "node scripts/mcsm-e2e.mjs",
+    "verify:mcsm-real": "node scripts/mcsm-real.mjs",
+    "verify:mcsm:readonly": "node scripts/mcsm-readonly.mjs",
+    "verify:vfs": "node scripts/vfs-check.mjs",
+    "verify:core-browser": "node scripts/core-browser-check.mjs",
+    "verify:local": "node scripts/local-mode-check.mjs",
+    "verify:shards": "node scripts/pack-shards-check.mjs",
+    "verify:sources": "node scripts/sources-check.mjs",
+    "verify:selection": "node scripts/selection-check.mjs",
+    "verify:map": "node scripts/map-v3-check.mjs",
+    "verify:viewer-camera": "node scripts/viewer-camera-check.mjs"
+  },
+  "dependencies": {
+    "fflate": "^0.8.2",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "three": "^0.178.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.1.8",
+    "@types/react-dom": "^19.1.6",
+    "@types/three": "^0.178.0",
+    "@vitejs/plugin-react": "^4.7.0",
+    "playwright-core": "^1.65.1",
+    "tsx": "^4.20.3",
+    "typescript": "^5.8.3",
+    "vite": "^7.0.0"
+  }
+}

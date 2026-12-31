@@ -1,0 +1,519 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useGameStore } from '../store/gameStore';
+import { getLocalizedNameFromMap } from '../lib/i18n';
+import {
+  beginItemPointerDrag,
+  readHtml5Drag,
+  registerDropZone,
+  useItemDragState,
+  type DragItemPayload,
+} from '../lib/itemDrag';
+import { ItemBadge, formatCount } from '../components/ItemBadge';
+import { showItemTooltip, moveItemTooltip, hideItemTooltip } from '../components/ItemTooltip';
+import { clearHotbarSlot } from '../lib/hotbarClear';
+
+/**
+ * Permanent docked bottom workspace combining:
+ *   - Left: Built-in 3x3 Crafting Workbench (drag from inventory/hotbar/JEI or JEI '+' quick-fill; server-computed)
+ *   - Right: Flat searchable inventory
+ *     - Left-click: equip to hotbar (switches if present, fills empty slot, or replaces current slot)
+ *     - Dragging a hotbar slot onto the backpack area clears that hotbar slot (right-click also clears)
+ *     - When a floating Machine GUI is open: drag items directly to machine slots or Shift+Left-Click to quick-move
+ */
+export function WorkbenchDock() {
+  const player = useGameStore((s) => s.player);
+  const itemMap = useGameStore((s) => s.itemMap);
+  const assetVersion = useGameStore((s) => s.assetVersion);
+  const grid = useGameStore((s) => s.craftingGrid);
+  const craftPreview = useGameStore((s) => s.craftPreview);
+  const droppedItems = useGameStore((s) => s.droppedItems);
+  const open = useGameStore((s) => s.ui.workbenchDock);
+  const keybindings = useGameStore((s) => s.keybindings);
+  const activeMachine = useGameStore((s) => s.activeMachine);
+  const openMachines = useGameStore((s) => s.openMachines);
+  const ae2Window = useGameStore((s) => s.ae2Window);
+  const aeStore = useGameStore((s) => s.aeStore);
+  const setHoveredInvItem = useGameStore((s) => s.setHoveredInvItem);
+
+  const togglePanel = useGameStore((s) => s.togglePanel);
+  const setSlot = useGameStore((s) => s.setCraftingSlot);
+  const clearGrid = useGameStore((s) => s.clearCraftingGrid);
+  const craftRecipe = useGameStore((s) => s.craftRecipe);
+  const selectHotbar = useGameStore((s) => s.selectHotbar);
+  const equipInventoryItem = useGameStore((s) => s.equipInventoryItem);
+  const transferMachine = useGameStore((s) => s.transferMachine);
+  const openJeiRecipe = useGameStore((s) => s.openJeiRecipe);
+  const pickupAllDrops = useGameStore((s) => s.pickupAllDrops);
+
+  const { activePayload, hoveredZone } = useItemDragState();
+
+  const [invQuery, setInvQuery] = useState('');
+  const [dragOverSlot, setDragOverSlot] = useState<number | null>(null);
+  const [dragOverInv, setDragOverInv] = useState(false);
+
+  const hasOpenMachine = Boolean(activeMachine || openMachines.length > 0);
+  const hasFilterPanel = useGameStore((s) => Boolean(s.createFilterModal) || Object.keys(s.createFilterEmbedded).length > 0);
+  const labelOf = (id: string) => getLocalizedNameFromMap(id, itemMap);
+
+  const hotbarDragSlot =
+    activePayload?.source === 'hotbar' &&
+    activePayload.playerSlot !== undefined &&
+    activePayload.playerSlot >= 0 &&
+    activePayload.playerSlot <= 8
+      ? activePayload.playerSlot
+      : null;
+  const hotbarClearHover = hotbarDragSlot !== null && hoveredZone === 'inventory';
+  // Ready state while the pointer is not over another drop target (craft grid, machine slot, world...).
+  const hotbarClearReady = hotbarDragSlot !== null && (hoveredZone === null || hoveredZone === 'inventory');
+
+  const applyCraftDrop = (payload: DragItemPayload, targetIdx: number) => {
+    if (!payload?.itemId) return;
+    if (payload.source === 'inventory' || payload.source === 'hotbar') {
+      setSlot(targetIdx, { itemId: payload.itemId, ghost: false });
+    } else if (payload.source === 'jei') {
+      setSlot(targetIdx, { itemId: payload.itemId, ghost: true });
+    } else if (payload.source === 'ae2') {
+      const have = useGameStore.getState().player?.inventory[payload.itemId] ?? 0;
+      setSlot(targetIdx, { itemId: payload.itemId, ghost: have <= 0 });
+    } else if (payload.source === 'craft') {
+      if (payload.fromSlot !== undefined && payload.fromSlot !== targetIdx) {
+        setSlot(payload.fromSlot, null);
+      }
+      setSlot(targetIdx, { itemId: payload.itemId, ghost: Boolean(payload.ghost) });
+    }
+  };
+
+  const applyInvDrop = (payload: DragItemPayload) => {
+    if (payload.source === 'hotbar' && payload.playerSlot !== undefined) {
+      void clearHotbarSlot(payload.playerSlot);
+      return;
+    }
+    if (payload.source === 'machine' && payload.slotIndex !== undefined) {
+      void transferMachine({
+        ...(payload.machineId ? { machineId: payload.machineId } : {}),
+        direction: 'to_player',
+        slotIndex: payload.slotIndex,
+        amount: 64,
+      });
+    }
+  };
+
+  const craftDropRef = useRef(applyCraftDrop);
+  craftDropRef.current = applyCraftDrop;
+  const invDropRef = useRef(applyInvDrop);
+  invDropRef.current = applyInvDrop;
+
+  useEffect(() => {
+    if (!open) return;
+    const unsubs: Array<() => void> = [];
+    for (let i = 0; i < 9; i++) {
+      const idx = i;
+      unsubs.push(registerDropZone(`craft:${idx}`, (payload) => craftDropRef.current(payload, idx)));
+    }
+    unsubs.push(registerDropZone('inventory', (payload) => invDropRef.current(payload)));
+    return () => {
+      for (const fn of unsubs) fn();
+    };
+  }, [open]);
+
+  const hasGhost = grid.some((s) => s?.ghost);
+  const rawGrid = useMemo(() => grid.map((s) => (s ? s.itemId : null)), [grid]);
+  const canCraft = Boolean(!hasGhost && craftPreview?.matched && craftPreview.canCraft && craftPreview.output);
+
+  const invEntries = useMemo(() => {
+    if (!player) return [];
+    const q = invQuery.trim().toLowerCase();
+    const out: Array<{
+      key: string;
+      id: string;
+      count: number;
+      playerSlot: number;
+      stack: NonNullable<typeof player.slots>[number];
+      label: string;
+    }> = [];
+    const mergedIndices = new Map<string, number>();
+
+    const pushEntry = (
+      id: string,
+      count: number,
+      playerSlot: number,
+      stack: NonNullable<typeof player.slots>[number],
+    ) => {
+      if (count <= 0) return;
+      const isPattern = Boolean(stack?.pattern);
+      const outId = stack?.pattern?.primaryOutput;
+      const label = outId ? labelOf(outId) : labelOf(id);
+      if (q) {
+        const def = itemMap.get(id);
+        const outDef = outId ? itemMap.get(outId) : undefined;
+        const ok =
+          id.toLowerCase().includes(q) ||
+          (def?.name && def.name.toLowerCase().includes(q)) ||
+          labelOf(id).toLowerCase().includes(q) ||
+          (outId && outId.toLowerCase().includes(q)) ||
+          (outDef?.name && outDef.name.toLowerCase().includes(q)) ||
+          label.toLowerCase().includes(q);
+        if (!ok) return;
+      }
+      if (isPattern) {
+        out.push({ key: `pat-${playerSlot}-${id}`, id, count, playerSlot, stack, label });
+        return;
+      }
+      const existing = mergedIndices.get(id);
+      if (existing !== undefined) {
+        out[existing].count += count;
+      } else {
+        mergedIndices.set(id, out.length);
+        out.push({ key: id, id, count, playerSlot, stack, label });
+      }
+    };
+
+    if (player.slots && player.slots.length > 0) {
+      for (let i = 0; i < player.slots.length; i++) {
+        const st = player.slots[i];
+        if (st && st.count > 0) pushEntry(st.id, st.count, i, st);
+      }
+    } else {
+      for (const [id, count] of Object.entries(player.inventory)) {
+        if (count > 0) pushEntry(id, count, -1, null);
+      }
+    }
+    return out.sort((a, b) => (a.stack?.pattern ? 1 : 0) - (b.stack?.pattern ? 1 : 0) || b.count - a.count);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [player, invQuery, itemMap, assetVersion]);
+
+  const handleDropOnCraftSlot = (e: React.DragEvent, targetIdx: number) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setDragOverSlot(null);
+    const payload = readHtml5Drag(e);
+    if (!payload) return;
+    applyCraftDrop(payload, targetIdx);
+  };
+
+  const handleDropOnInventory = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setDragOverInv(false);
+    const payload = readHtml5Drag(e);
+    if (!payload) return;
+    applyInvDrop(payload);
+  };
+
+  if (!player) return null;
+
+  return (
+    <section className={`workbench-dock ${open ? 'expanded' : 'collapsed'}`}>
+      <div className="dock-bar">
+        <div className="dock-hotbar">
+          {player.hotbar.map((id, i) => {
+            const count = id ? player.inventory[id] ?? 0 : 0;
+            const slotStack = player.slots?.[i] ?? null;
+            const hotPayload: DragItemPayload | null = id
+              ? { source: 'hotbar', itemId: id, playerSlot: i }
+              : null;
+            const isDragSource = hotbarDragSlot === i;
+            return (
+              <button
+                key={i}
+                className={`hot-slot sm ${player.selectedHotbar === i ? 'selected' : ''}`}
+                style={
+                  isDragSource
+                    ? { boxShadow: '0 0 0 2px rgba(255, 98, 108, 0.85)', borderColor: 'var(--danger)' }
+                    : undefined
+                }
+                onPointerDown={(e) => {
+                  if (hotPayload) beginItemPointerDrag(e, hotPayload);
+                }}
+                onClick={() => void selectHotbar(i)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  if (!id) return;
+                  hideItemTooltip();
+                  void clearHotbarSlot(i);
+                }}
+                onMouseEnter={(e) => {
+                  if (id) showItemTooltip({ itemId: id, count, stack: slotStack, hint: `热栏 #${i + 1} · 按 ${i + 1} 切换 · 拖到背包清空 · 可拖至工作台/机器 · 右键清空`, x: e.clientX, y: e.clientY });
+                }}
+                onMouseMove={(e) => moveItemTooltip(e.clientX, e.clientY)}
+                onMouseLeave={hideItemTooltip}
+              >
+                <span className="hot-idx">{i + 1}</span>
+                {id ? <ItemBadge id={id} stack={slotStack} size={28} disableTooltip /> : null}
+                {count > 0 && !slotStack?.pattern ? <span className="slot-count">{formatCount(count)}</span> : null}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="dock-bar-actions">
+          <button
+            className={`mini-btn ${droppedItems.length > 0 ? 'accent' : ''}`}
+            onClick={() => void pickupAllDrops()}
+            title={`一键拾取空岛上的全部 3D 掉落物 (快捷键 ${keybindings.pickupDrop.toUpperCase()})`}
+          >
+            拾取掉落物 ({droppedItems.length}) <kbd>{keybindings.pickupDrop.toUpperCase()}</kbd>
+          </button>
+          <button className="mini-btn" onClick={() => togglePanel('workbenchDock')}>
+            {open ? '收起工作台与平铺背包 ▾' : '展开工作台与平铺背包 ▴'} <kbd>{keybindings.toggleWorkbench.toUpperCase()}</kbd>
+          </button>
+        </div>
+      </div>
+
+      {open && (
+        <div className="dock-body">
+          <div className="dock-workbench">
+            <div className="dock-section-head">
+              <span className="dock-section-title">内置 3×3 工作台（拖拽 / JEI 填充）</span>
+              <button className="mini-btn" onClick={clearGrid}>
+                清空
+              </button>
+            </div>
+            <div className="dock-craft-row">
+              <div className="craft-grid compact">
+                {grid.map((slot, i) => {
+                  const id = slot?.itemId ?? null;
+                  const isGhost = Boolean(slot?.ghost);
+                  const have = id ? player.inventory[id] ?? 0 : 0;
+                  const lacked = Boolean(id && !isGhost && have <= 0);
+                  const isOver = dragOverSlot === i || hoveredZone === `craft:${i}`;
+                  const craftPayload: DragItemPayload | null = slot
+                    ? { source: 'craft', itemId: slot.itemId, fromSlot: i, ghost: slot.ghost }
+                    : null;
+                  return (
+                    <button
+                      key={i}
+                      data-drop-zone={`craft:${i}`}
+                      className={`craft-slot sm ${isGhost ? 'ghost' : ''} ${lacked ? 'lacked' : ''} ${isOver ? 'drag-over' : ''}`}
+                      onPointerDown={(e) => {
+                        if (craftPayload) beginItemPointerDrag(e, craftPayload);
+                      }}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        e.dataTransfer.dropEffect = 'copy';
+                        if (dragOverSlot !== i) setDragOverSlot(i);
+                      }}
+                      onDragLeave={() => {
+                        if (dragOverSlot === i) setDragOverSlot(null);
+                      }}
+                      onDrop={(e) => handleDropOnCraftSlot(e, i)}
+                      onClick={() => setSlot(i, null)}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        setSlot(i, null);
+                      }}
+                      onMouseEnter={(e) => {
+                        if (id) {
+                          showItemTooltip({
+                            itemId: id,
+                            count: isGhost ? undefined : have,
+                            hint: isGhost ? 'JEI 虚影（仅参考无法合成）· 点击清空' : '点击清空合成格',
+                            x: e.clientX,
+                            y: e.clientY,
+                          });
+                        }
+                      }}
+                      onMouseMove={(e) => moveItemTooltip(e.clientX, e.clientY)}
+                      onMouseLeave={hideItemTooltip}
+                    >
+                      {id ? <ItemBadge id={id} size={30} disableTooltip /> : null}
+                      {isGhost && <span className="ghost-tag">虚影</span>}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="craft-arrow">⇒</div>
+              <div className="craft-output-col">
+                <div className={`craft-output-slot sm ${canCraft ? 'ready' : ''}`}>
+                  {hasGhost ? (
+                    <span className="muted" style={{ fontSize: 10 }}>
+                      含虚影
+                    </span>
+                  ) : craftPreview?.output ? (
+                    <>
+                      <ItemBadge id={craftPreview.output.item} size={34} />
+                      <span className="slot-count">{craftPreview.output.count}</span>
+                    </>
+                  ) : (
+                    <span className="muted" style={{ fontSize: 10 }}>
+                      待放入
+                    </span>
+                  )}
+                </div>
+                <div className="craft-btns">
+                  <button
+                    className="primary-btn sm"
+                    disabled={!canCraft}
+                    onClick={() => void craftRecipe({ grid: rawGrid, count: 1 })}
+                  >
+                    合成×1
+                  </button>
+                  <button
+                    className="mini-btn"
+                    disabled={!canCraft || (craftPreview?.maxCraftable ?? 0) < 2}
+                    onClick={() => void craftRecipe({ grid: rawGrid, count: Math.min(16, craftPreview?.maxCraftable ?? 16) })}
+                  >
+                    ×{Math.min(16, Math.max(2, craftPreview?.maxCraftable ?? 16))}
+                  </button>
+                </div>
+                {hasGhost ? (
+                  <div className="text-err" style={{ fontSize: 10.5 }}>
+                    JEI 虚影不可合成
+                  </div>
+                ) : craftPreview?.matched && craftPreview.missing && craftPreview.missing.length > 0 ? (
+                  <div className="text-err" style={{ fontSize: 10.5 }}>
+                    缺 {craftPreview.missing.length} 种原料
+                  </div>
+                ) : null}
+              </div>
+            </div>
+          </div>
+
+          <div
+            data-drop-zone="inventory"
+            className="dock-inventory"
+            style={{
+              position: 'relative',
+              ...(hotbarClearReady
+                ? {
+                    outline: `2px dashed ${hotbarClearHover ? 'var(--danger)' : 'rgba(255, 98, 108, 0.7)'}`,
+                    outlineOffset: 2,
+                    borderRadius: 8,
+                    background: hotbarClearHover ? 'rgba(255, 98, 108, 0.16)' : 'rgba(255, 98, 108, 0.06)',
+                  }
+                : {}),
+            }}
+          >
+            <div className="dock-section-head">
+              <span className="dock-section-title">
+                平铺背包 ({invEntries.length} 种 · Lv.{player.xpLevel})
+                {hasOpenMachine ? ' · 可拖拽/Shift+左键至上方机器' : ''}
+                {hotbarDragSlot !== null ? (
+                  <span style={{ color: 'var(--danger)', marginLeft: 6 }}>
+                    · 拖到背包区域松手清空快捷栏 #{hotbarDragSlot + 1}
+                  </span>
+                ) : null}
+              </span>
+              <input
+                className="text-input sm"
+                style={{ width: 190 }}
+                placeholder="过滤背包物品..."
+                value={invQuery}
+                onChange={(e) => setInvQuery(e.target.value)}
+              />
+            </div>
+            <div
+              className={`flat-inv-grid ${hotbarDragSlot === null && (dragOverInv || (hasOpenMachine && hoveredZone === 'inventory')) ? 'drag-over' : ''}`}
+              onDragOver={(e) => {
+                if (!hasOpenMachine) return;
+                e.preventDefault();
+                e.stopPropagation();
+                e.dataTransfer.dropEffect = 'move';
+                if (!dragOverInv) setDragOverInv(true);
+              }}
+              onDragLeave={() => setDragOverInv(false)}
+              onDrop={handleDropOnInventory}
+            >
+              {invEntries.length === 0 ? (
+                <div className="empty-hint">背包为空（挖掘方块后点击 3D 掉落物或按 {keybindings.pickupDrop.toUpperCase()} 拾取）</div>
+              ) : (
+                invEntries.map((entry) => {
+                  const { key, id, count, playerSlot: matchedIdx, stack: matchedStack, label: displayName } = entry;
+                  const invPayload: DragItemPayload = {
+                    source: 'inventory',
+                    itemId: id,
+                    ...(matchedIdx >= 0 ? { playerSlot: matchedIdx } : {}),
+                  };
+                  const hint = ae2Window.open
+                    ? '左键：装备到快捷栏 · Shift+左键 / 拖拽：存入 ME 网络 · 右键：查配方'
+                    : hasOpenMachine
+                      ? `左键：装备到快捷栏 · Shift+左键 / 拖拽：放入机器${hasFilterPanel ? '或过滤器槽位' : ''} · 右键：查配方`
+                      : hasFilterPanel
+                        ? '左键：装备到快捷栏 · 拖拽：放入过滤器槽位或工作台 · 右键：查配方'
+                        : '左键：装备到快捷栏 · 拖拽：工作台 · 右键：查配方';
+                  return (
+                    <button
+                      key={key}
+                      className={`flat-inv-card ${matchedStack?.pattern ? (matchedStack.pattern.isCrafting ? 'is-pat-craft' : 'is-pat-proc') : ''}`}
+                      onPointerDown={(e) => {
+                        beginItemPointerDrag(e, invPayload);
+                      }}
+                      onClick={(e) => {
+                        if (e.shiftKey) {
+                          if (ae2Window.open) {
+                            void aeStore(id, Math.min(64, count));
+                            return;
+                          }
+                          if (hasOpenMachine) {
+                            void transferMachine({
+                              direction: 'to_machine',
+                              itemId: id,
+                              amount: Math.min(64, count),
+                              ...(matchedIdx >= 0 ? { playerSlot: matchedIdx } : {}),
+                            });
+                            return;
+                          }
+                        }
+                        void equipInventoryItem(id);
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        openJeiRecipe(matchedStack?.pattern?.primaryOutput || id, 'recipes');
+                      }}
+                      onMouseEnter={(e) => {
+                        setHoveredInvItem(id);
+                        showItemTooltip({ itemId: id, count, stack: matchedStack, hint: `${hint} · 悬停按 1–9 移至热栏 · 拖至世界丢弃`, x: e.clientX, y: e.clientY });
+                      }}
+                      onMouseMove={(e) => moveItemTooltip(e.clientX, e.clientY)}
+                      onMouseLeave={() => {
+                        if (useGameStore.getState().hoveredInvItem === id) setHoveredInvItem(null);
+                        hideItemTooltip();
+                      }}
+                    >
+                      <ItemBadge id={id} stack={matchedStack} size={28} disableTooltip />
+                      <div className="flat-inv-meta">
+                        <div className="flat-inv-name">{displayName}</div>
+                        <div className="flat-inv-cnt">
+                          {matchedStack?.pattern
+                            ? (matchedStack.pattern.isCrafting ? '合成样板' : '处理样板')
+                            : `×${formatCount(count)}`}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+            {hotbarDragSlot !== null && hotbarClearReady ? (
+              <div
+                aria-hidden="true"
+                style={{
+                  position: 'absolute',
+                  left: '50%',
+                  top: '50%',
+                  transform: 'translate(-50%, -50%)',
+                  pointerEvents: 'none',
+                  zIndex: 6,
+                  padding: '7px 14px',
+                  borderRadius: 9,
+                  border: `1px solid ${hotbarClearHover ? 'var(--danger)' : 'rgba(255, 98, 108, 0.65)'}`,
+                  background: 'rgba(28, 12, 16, 0.9)',
+                  color: '#ffd7da',
+                  fontSize: 12,
+                  fontWeight: 700,
+                  whiteSpace: 'nowrap',
+                  boxShadow: '0 6px 20px rgba(0, 0, 0, 0.45)',
+                }}
+              >
+                {hotbarClearHover
+                  ? `松开以清空快捷栏槽位 #${hotbarDragSlot + 1}`
+                  : `拖到背包区域清空快捷栏槽位 #${hotbarDragSlot + 1}`}
+              </div>
+            ) : null}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}

@@ -1,0 +1,40 @@
+services:
+  gateway:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: wmp-gateway
+    restart: unless-stopped
+    env_file:
+      - .env.production
+    environment:
+      - GATEWAY_HOST=0.0.0.0
+      - GATEWAY_PORT=3081
+      - GATEWAY_ADMIN_PORT=0
+    ports:
+      - "127.0.0.1:3081:3081"
+    volumes:
+      - ../data:/app/data:ro
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: wmp-caddy
+    restart: unless-stopped
+    depends_on:
+      - gateway
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

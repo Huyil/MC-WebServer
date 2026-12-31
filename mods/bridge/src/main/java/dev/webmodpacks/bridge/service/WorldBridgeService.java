@@ -1,0 +1,3087 @@
+package dev.webmodpacks.bridge.service;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import dev.webmodpacks.bridge.WebModpacksBridgeMod;
+import dev.webmodpacks.bridge.adapter.FluxNetworksBridgeAdapter;
+import dev.webmodpacks.bridge.adapter.FtbChunksBridgeAdapter;
+import dev.webmodpacks.bridge.config.BridgeConfig;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.InteractionResult;
+import net.minecraft.world.ItemInteractionResult;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.animal.Sheep;
+import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.monster.Enemy;
+import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.item.BlockItem;
+import net.minecraft.world.item.BucketItem;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.ItemUtils;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.item.context.BlockPlaceContext;
+import net.minecraft.world.item.context.UseOnContext;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.BucketPickup;
+import net.minecraft.world.level.block.EntityBlock;
+import net.minecraft.world.level.block.LiquidBlockContainer;
+import net.minecraft.world.level.block.SlabBlock;
+import net.minecraft.world.level.block.StairBlock;
+import net.minecraft.world.level.block.TorchBlock;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+import net.minecraft.world.level.block.state.properties.Property;
+import net.minecraft.world.level.block.state.properties.SlabType;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.material.Fluids;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.CollisionContext;
+import net.minecraft.world.phys.shapes.VoxelShape;
+
+import java.lang.reflect.Method;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Comparator;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BiConsumer;
+
+public class WorldBridgeService {
+    private record HotZone(int cx, int cy, int cz, int radius, long expireTick) {}
+    private record EntityQuery(ServerLevel level, AABB box) {}
+    private static final int MAX_VIEWPORTS = 16;
+    private static final class ViewportState {
+        String syncDim;
+        int syncMinX, syncMinY, syncMinZ, syncSx, syncSy, syncSz;
+        int[] syncStateIds;
+        int syncCursorY = 0;
+        int lastCenterX, lastCenterY, lastCenterZ, lastRadius;
+        boolean hasLastSnapshotCenter = false;
+        long lastAccessTick = 0;
+        final Set<BlockPos> pendingSyncPositions = new LinkedHashSet<>();
+        final List<HotZone> hotZones = new ArrayList<>();
+        final Map<BlockPos, String> trackedAnimBeStates = new HashMap<>();
+    }
+
+    private final MinecraftServer server;
+    private final BridgeConfig config;
+    private final PlayerContextService playerService;
+    private ContainerBridgeService containerService;
+    private FtbChunksBridgeAdapter chunksAdapter;
+    private FluxNetworksBridgeAdapter fluxAdapter;
+    private BiConsumer<String, JsonElement> broadcaster;
+    private long revision = 1;
+    private String lastEntitiesSig = "";
+    private String lastMobsSig = "";
+    private long lastTickCounter = 0;
+    private int viewportRoundRobin = 0;
+    private final Map<String, ViewportState> viewports = new LinkedHashMap<>();
+    private static final Class<?> AE2_PART_ITEM_CLASS = resolveAe2PartItemClass();
+    private static final Class<?> AE2_PART_HOST_CLASS = resolveAe2Class("appeng.api.parts.IPartHost");
+    private static final Class<?> AE2_PART_CLASS = resolveAe2Class("appeng.api.parts.IPart");
+    /** Diagnostic from the last failed AE2 placement attempt on the current thread (surfaced in the RPC error). */
+    private static final ThreadLocal<String> LAST_AE2_PLACE_DIAG = new ThreadLocal<>();
+
+    private static Class<?> resolveAe2PartItemClass() {
+        return resolveAe2Class("appeng.api.parts.IPartItem");
+    }
+
+    private static Class<?> resolveAe2Class(String name) {
+        try {
+            return Class.forName(name);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    public WorldBridgeService(MinecraftServer server, BridgeConfig config, PlayerContextService playerService) {
+        this.server = server;
+        this.config = config;
+        this.playerService = playerService;
+    }
+
+    public void setContainerService(ContainerBridgeService containerService) {
+        this.containerService = containerService;
+    }
+
+    public void setChunksAdapter(FtbChunksBridgeAdapter chunksAdapter) {
+        this.chunksAdapter = chunksAdapter;
+    }
+
+    public void setFluxAdapter(FluxNetworksBridgeAdapter fluxAdapter) {
+        this.fluxAdapter = fluxAdapter;
+    }
+
+    public void setBroadcaster(BiConsumer<String, JsonElement> broadcaster) {
+        this.broadcaster = broadcaster;
+    }
+
+    private ViewportState currentViewport(boolean create) {
+        String sid = playerService.getSessionManager().currentSessionId();
+        ViewportState vp = viewports.get(sid);
+        if (vp == null && create) {
+            if (viewports.size() >= MAX_VIEWPORTS) {
+                String oldestKey = null;
+                long oldestTick = Long.MAX_VALUE;
+                for (Map.Entry<String, ViewportState> e : viewports.entrySet()) {
+                    if (e.getValue().lastAccessTick < oldestTick) {
+                        oldestTick = e.getValue().lastAccessTick;
+                        oldestKey = e.getKey();
+                    }
+                }
+                if (oldestKey != null) viewports.remove(oldestKey);
+            }
+            vp = new ViewportState();
+            viewports.put(sid, vp);
+        }
+        if (vp != null) vp.lastAccessTick = lastTickCounter;
+        return vp;
+    }
+
+    public void removeViewport(String sessionId) {
+        if (sessionId != null) viewports.remove(sessionId);
+    }
+
+    public ServerLevel resolveLevel(String dimId) {
+        String target = (dimId != null && !dimId.isBlank()) ? dimId : config.dimension;
+        ResourceLocation rl = ResourceLocation.tryParse(target);
+        if (rl != null) {
+            ServerLevel lvl = server.getLevel(ResourceKey.create(Registries.DIMENSION, rl));
+            if (lvl != null) return lvl;
+        }
+        return server.overworld();
+    }
+
+    public void forceLoadIslandChunks(boolean force) {
+        if (!config.forceLoadIsland) return;
+        ServerLevel level = resolveLevel(config.dimension);
+        int minCx = Math.floorDiv(config.islandCenterX - config.islandRadius, 16);
+        int maxCx = Math.floorDiv(config.islandCenterX + config.islandRadius, 16);
+        int minCz = Math.floorDiv(config.islandCenterZ - config.islandRadius, 16);
+        int maxCz = Math.floorDiv(config.islandCenterZ + config.islandRadius, 16);
+        for (int cx = minCx; cx <= maxCx; cx++) {
+            for (int cz = minCz; cz <= maxCz; cz++) {
+                level.setChunkForced(cx, cz, force);
+            }
+        }
+    }
+
+    public record SnapshotProbe(
+        Map<net.minecraft.world.level.ChunkPos, java.util.concurrent.CompletableFuture<java.util.Optional<CompoundTag>>> pendingReads
+    ) {}
+
+    public SnapshotProbe prepareSnapshotProbe(JsonObject params) {
+        String reqDim = params.has("dimension") && !params.get("dimension").isJsonNull()
+            ? params.get("dimension").getAsString() : null;
+        ServerLevel level = reqDim != null
+            ? resolveLevel(reqDim)
+            : (playerService.isLoggedIn() ? playerService.resolveStandingLevel() : resolveLevel(null));
+        BlockPos sharedSpawn = level.getSharedSpawnPos();
+        Vec3 standPos = playerService.isLoggedIn() ? playerService.getStandingPos() : null;
+        int defCx = standPos != null ? (int) Math.floor(standPos.x) : (config.autoDetectSpawn ? sharedSpawn.getX() : config.islandCenterX);
+        int defCz = standPos != null ? (int) Math.floor(standPos.z) : (config.autoDetectSpawn ? sharedSpawn.getZ() : config.islandCenterZ);
+
+        int centerX = params.has("centerX") ? params.get("centerX").getAsInt() : defCx;
+        int centerZ = params.has("centerZ") ? params.get("centerZ").getAsInt() : defCz;
+        int radius = params.has("radius") ? Math.min(256, Math.max(8, params.get("radius").getAsInt())) : config.islandRadius;
+        int minCx = Math.floorDiv(centerX - radius, 16);
+        int maxCx = Math.floorDiv(centerX + radius, 16);
+        int minCz = Math.floorDiv(centerZ - radius, 16);
+        int maxCz = Math.floorDiv(centerZ + radius, 16);
+
+        Map<net.minecraft.world.level.ChunkPos, java.util.concurrent.CompletableFuture<java.util.Optional<CompoundTag>>> pending = new HashMap<>();
+        for (int cz = minCz; cz <= maxCz; cz++) {
+            for (int cx = minCx; cx <= maxCx; cx++) {
+                if (level.getChunkSource().getChunkNow(cx, cz) != null) continue;
+                try {
+                    net.minecraft.world.level.ChunkPos cp = new net.minecraft.world.level.ChunkPos(cx, cz);
+                    pending.put(cp, level.getChunkSource().chunkMap.read(cp));
+                } catch (Throwable ignored) {}
+            }
+        }
+        return new SnapshotProbe(pending);
+    }
+
+    public JsonObject getSnapshot(JsonObject params) {
+        return finishSnapshotWithDiskHint(params, null);
+    }
+
+    public JsonObject finishSnapshotWithDiskHint(JsonObject params, Set<net.minecraft.world.level.ChunkPos> existingOnDisk) {
+        String reqDim = params.has("dimension") && !params.get("dimension").isJsonNull()
+            ? params.get("dimension").getAsString() : null;
+        ServerLevel level = reqDim != null
+            ? resolveLevel(reqDim)
+            : (playerService.isLoggedIn() ? playerService.resolveStandingLevel() : resolveLevel(null));
+        BlockPos sharedSpawn = level.getSharedSpawnPos();
+        Vec3 standPos = playerService.isLoggedIn() ? playerService.getStandingPos() : null;
+        int defCx = standPos != null ? (int) Math.floor(standPos.x) : (config.autoDetectSpawn ? sharedSpawn.getX() : config.islandCenterX);
+        int defCy = standPos != null ? (int) Math.floor(standPos.y) : (config.autoDetectSpawn ? sharedSpawn.getY() : config.islandCenterY);
+        int defCz = standPos != null ? (int) Math.floor(standPos.z) : (config.autoDetectSpawn ? sharedSpawn.getZ() : config.islandCenterZ);
+        int defMinY = (standPos != null || config.autoDetectSpawn) ? Math.max(level.getMinBuildHeight(), defCy - 20) : config.islandMinY;
+        int defMaxY = (standPos != null || config.autoDetectSpawn) ? Math.min(level.getMaxBuildHeight() - 1, defCy + 28) : config.islandMaxY;
+
+        int centerX = params.has("centerX") ? params.get("centerX").getAsInt() : defCx;
+        int centerZ = params.has("centerZ") ? params.get("centerZ").getAsInt() : defCz;
+        int radius = params.has("radius") ? Math.min(256, Math.max(8, params.get("radius").getAsInt())) : config.islandRadius;
+        int minY = params.has("minY") ? params.get("minY").getAsInt() : defMinY;
+        int maxY = params.has("maxY") ? params.get("maxY").getAsInt() : defMaxY;
+
+        int minX = centerX - radius;
+        int maxX = centerX + radius;
+        int minZ = centerZ - radius;
+        int maxZ = centerZ + radius;
+        int sx = maxX - minX + 1;
+        int sy = maxY - minY + 1;
+        int sz = maxZ - minZ + 1;
+
+        // Pre-resolve ONLY already-existing chunks (never generate new chunks or create new .mca files!)
+        int minCx = Math.floorDiv(minX, 16);
+        int maxCx = Math.floorDiv(maxX, 16);
+        int minCz = Math.floorDiv(minZ, 16);
+        int maxCz = Math.floorDiv(maxZ, 16);
+        int cSpanX = maxCx - minCx + 1;
+        int cSpanZ = maxCz - minCz + 1;
+        LevelChunk[] chunkCache = new LevelChunk[cSpanX * cSpanZ];
+        // Create/reset the viewport BEFORE summarizing block entities so summarizeBlockEntity can
+        // register tracked animation BEs (press/mixer/inscriber/oritech) in vp.trackedAnimBeStates.
+        ViewportState vp = currentViewport(true);
+        vp.trackedAnimBeStates.clear();
+        vp.pendingSyncPositions.clear();
+        for (int cz = minCz; cz <= maxCz; cz++) {
+            for (int cx = minCx; cx <= maxCx; cx++) {
+                LevelChunk lc = level.getChunkSource().getChunkNow(cx, cz);
+                if (lc == null) {
+                    net.minecraft.world.level.ChunkPos cp = new net.minecraft.world.level.ChunkPos(cx, cz);
+                    if (existingOnDisk != null) {
+                        if (existingOnDisk.contains(cp)) {
+                            try { lc = level.getChunk(cx, cz); } catch (Throwable ignored) {}
+                        }
+                    } else {
+                        try {
+                            var readOpt = level.getChunkSource().chunkMap.read(cp).join();
+                            if (readOpt.isPresent()) {
+                                lc = level.getChunk(cx, cz);
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                }
+                chunkCache[(cz - minCz) * cSpanX + (cx - minCx)] = lc;
+            }
+        }
+
+        Map<String, Integer> paletteMap = new LinkedHashMap<>();
+        JsonArray paletteArr = new JsonArray();
+        // Index 0 is always air
+        JsonObject airObj = serializeBlockState(Blocks.AIR.defaultBlockState());
+        paletteMap.put("minecraft:air|", 0);
+        paletteArr.add(airObj);
+
+        JsonArray blocksArr = new JsonArray(sx * sy * sz);
+        int[] stateIds = new int[sx * sy * sz];
+        JsonObject blockEntitiesObj = new JsonObject();
+        BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+
+        int flatIdx = 0;
+        for (int dy = 0; dy < sy; dy++) {
+            int wy = minY + dy;
+            for (int dz = 0; dz < sz; dz++) {
+                int wz = minZ + dz;
+                int cRow = (Math.floorDiv(wz, 16) - minCz) * cSpanX;
+                for (int dx = 0; dx < sx; dx++, flatIdx++) {
+                    int wx = minX + dx;
+                    LevelChunk lc = chunkCache[cRow + (Math.floorDiv(wx, 16) - minCx)];
+                    if (lc == null) {
+                        blocksArr.add(0);
+                        stateIds[flatIdx] = 0;
+                        continue;
+                    }
+                    cursor.set(wx, wy, wz);
+                    BlockState state = lc.getBlockState(cursor);
+                    if (state.isAir()) {
+                        blocksArr.add(0);
+                        stateIds[flatIdx] = 0;
+                        continue;
+                    }
+                    stateIds[flatIdx] = Block.getId(state);
+                    String key = canonicalKey(state);
+                    Integer idx = paletteMap.get(key);
+                    if (idx == null) {
+                        idx = paletteArr.size();
+                        paletteMap.put(key, idx);
+                        paletteArr.add(serializeBlockState(state));
+                    }
+                    blocksArr.add(idx);
+
+                    if (state.hasBlockEntity()) {
+                        BlockEntity be = lc.getBlockEntity(cursor);
+                        if (be != null) {
+                            blockEntitiesObj.add(wx + "," + wy + "," + wz, summarizeBlockEntity(level, be));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Initialize incremental viewport diff cache for low-TPS auto-sync (isolated per session)
+        vp.syncDim = level.dimension().location().toString();
+        vp.syncMinX = minX;
+        vp.syncMinY = minY;
+        vp.syncMinZ = minZ;
+        vp.syncSx = sx;
+        vp.syncSy = sy;
+        vp.syncSz = sz;
+        vp.syncStateIds = stateIds;
+        vp.syncCursorY = 0;
+        vp.lastCenterX = centerX;
+        vp.lastCenterY = (minY + maxY) / 2;
+        vp.lastCenterZ = centerZ;
+        vp.lastRadius = radius;
+        vp.hasLastSnapshotCenter = true;
+
+        JsonObject origin = new JsonObject();
+        origin.addProperty("x", minX);
+        origin.addProperty("y", minY);
+        origin.addProperty("z", minZ);
+
+        JsonArray size = new JsonArray();
+        size.add(sx);
+        size.add(sy);
+        size.add(sz);
+
+        JsonObject spawn = new JsonObject();
+        spawn.addProperty("x", defCx);
+        spawn.addProperty("y", defCy);
+        spawn.addProperty("z", defCz);
+
+        JsonObject bounds = new JsonObject();
+        bounds.addProperty("minX", minX);
+        bounds.addProperty("minY", minY);
+        bounds.addProperty("minZ", minZ);
+        bounds.addProperty("maxX", maxX);
+        bounds.addProperty("maxY", maxY);
+        bounds.addProperty("maxZ", maxZ);
+
+        JsonObject snapshot = new JsonObject();
+        snapshot.addProperty("dimension", level.dimension().location().toString());
+        snapshot.add("origin", origin);
+        snapshot.add("size", size);
+        snapshot.add("spawn", spawn);
+        snapshot.add("bounds", bounds);
+        snapshot.add("palette", paletteArr);
+        snapshot.add("blocks", blocksArr);
+        snapshot.add("blockEntities", blockEntitiesObj);
+        snapshot.add("droppedItems", getDroppedItemsJson(level, new AABB(minX, minY, minZ, maxX + 1, maxY + 1, maxZ + 1)));
+        snapshot.addProperty("revision", revision);
+        return snapshot;
+    }
+
+    private AABB defaultIslandBox(ServerLevel level) {
+        BlockPos sp = level.getSharedSpawnPos();
+        int cx = config.autoDetectSpawn ? sp.getX() : config.islandCenterX;
+        int cy = config.autoDetectSpawn ? sp.getY() : config.islandCenterY;
+        int cz = config.autoDetectSpawn ? sp.getZ() : config.islandCenterZ;
+        int r = config.islandRadius + 4;
+        return new AABB(cx - r, Math.max(level.getMinBuildHeight(), cy - 24), cz - r, cx + r + 1, Math.min(level.getMaxBuildHeight(), cy + 32), cz + r + 1);
+    }
+
+    private static JsonObject droppedItemJson(ItemEntity e) {
+        ItemStack st = e.getItem();
+        JsonObject obj = new JsonObject();
+        obj.addProperty("entityId", e.getId());
+        obj.addProperty("itemId", BuiltInRegistries.ITEM.getKey(st.getItem()).toString());
+        obj.addProperty("count", st.getCount());
+        obj.addProperty("x", Math.round(e.getX() * 100.0) / 100.0);
+        obj.addProperty("y", Math.round(e.getY() * 100.0) / 100.0);
+        obj.addProperty("z", Math.round(e.getZ() * 100.0) / 100.0);
+        obj.addProperty("age", e.getAge());
+        return obj;
+    }
+
+    public JsonArray getDroppedItemsJson(ServerLevel level, AABB box) {
+        JsonArray arr = new JsonArray();
+        List<ItemEntity> list = level.getEntitiesOfClass(ItemEntity.class, box, e -> e.isAlive() && !e.getItem().isEmpty());
+        for (ItemEntity e : list) {
+            arr.add(droppedItemJson(e));
+        }
+        return arr;
+    }
+
+    private static AABB viewportBox(ViewportState vp) {
+        return viewportBox(vp, 8);
+    }
+
+    private static AABB viewportBox(ViewportState vp, int pad) {
+        return new AABB(
+            vp.syncMinX - pad, vp.syncMinY - pad, vp.syncMinZ - pad,
+            vp.syncMinX + vp.syncSx + pad, vp.syncMinY + vp.syncSy + pad, vp.syncMinZ + vp.syncSz + pad
+        );
+    }
+
+    private static AABB unionBox(AABB a, AABB b) {
+        return new AABB(
+            Math.min(a.minX, b.minX), Math.min(a.minY, b.minY), Math.min(a.minZ, b.minZ),
+            Math.max(a.maxX, b.maxX), Math.max(a.maxY, b.maxY), Math.max(a.maxZ, b.maxZ)
+        );
+    }
+
+    private AABB standingBox(ServerLevel level) {
+        Vec3 stand = playerService.isLoggedIn() ? playerService.getStandingPos() : null;
+        if (stand == null) return null;
+        int radius = Math.max(8, config.islandRadius + 8);
+        int minY = Math.max(level.getMinBuildHeight(), (int) Math.floor(stand.y) - 32);
+        int maxY = Math.min(level.getMaxBuildHeight(), (int) Math.floor(stand.y) + 40);
+        return new AABB(
+            stand.x - radius, minY, stand.z - radius,
+            stand.x + radius + 1, maxY + 1, stand.z + radius + 1
+        );
+    }
+
+    public JsonArray getEntitiesJson() {
+        return getDroppedItemsJson(activeEntityQueries());
+    }
+
+    private static boolean hasSnapshotBounds(ViewportState vp) {
+        return vp != null && vp.hasLastSnapshotCenter && vp.syncSx > 0 && vp.syncSy > 0 && vp.syncSz > 0;
+    }
+
+    /**
+     * Boxes to scan for dropped items: island box, every active viewport, and the standing position.
+     * The same set is used from the server tick and from session-bound RPCs, so the periodic
+     * broadcast and the post-interaction broadcast always agree (no entity flicker).
+     */
+    private List<EntityQuery> activeEntityQueries() {
+        List<EntityQuery> queries = new ArrayList<>();
+        ServerLevel islandLevel = resolveLevel(config.dimension);
+        queries.add(new EntityQuery(islandLevel, defaultIslandBox(islandLevel)));
+
+        String sid = playerService.getSessionManager().currentSessionId();
+        ViewportState ownVp = sid != null ? viewports.get(sid) : null;
+        if (hasSnapshotBounds(ownVp)) ownVp.lastAccessTick = lastTickCounter;
+        for (ViewportState vp : viewports.values()) {
+            if (!hasSnapshotBounds(vp)) continue;
+            queries.add(new EntityQuery(resolveLevel(vp.syncDim), viewportBox(vp)));
+        }
+
+        ServerLevel standLevel = playerService.isLoggedIn() ? playerService.resolveStandingLevel() : islandLevel;
+        AABB standBox = standingBox(standLevel);
+        if (standBox != null) queries.add(new EntityQuery(standLevel, standBox));
+        return queries;
+    }
+
+    /** Same areas as {@link #activeEntityQueries()} but padded for mobs wandering around the view. */
+    private List<EntityQuery> activeMobQueries() {
+        List<EntityQuery> queries = new ArrayList<>();
+        ServerLevel islandLevel = resolveLevel(config.dimension);
+        queries.add(new EntityQuery(islandLevel, defaultIslandBox(islandLevel).inflate(16)));
+        for (ViewportState vp : viewports.values()) {
+            if (!hasSnapshotBounds(vp)) continue;
+            queries.add(new EntityQuery(resolveLevel(vp.syncDim), viewportBox(vp, 16)));
+        }
+        ServerLevel standLevel = playerService.isLoggedIn() ? playerService.resolveStandingLevel() : islandLevel;
+        AABB standBox = standingBox(standLevel);
+        if (standBox != null) queries.add(new EntityQuery(standLevel, standBox));
+        return queries;
+    }
+
+    private Vec3 mobSortReference() {
+        String sid = playerService.getSessionManager().currentSessionId();
+        ViewportState own = sid != null ? viewports.get(sid) : null;
+        if (own != null && own.hasLastSnapshotCenter) {
+            return new Vec3(own.lastCenterX + 0.5, own.lastCenterY + 0.5, own.lastCenterZ + 0.5);
+        }
+        if (playerService.isLoggedIn() && playerService.getStandingPos() != null) {
+            return playerService.getStandingPos();
+        }
+        for (ViewportState vp : viewports.values()) {
+            if (vp.hasLastSnapshotCenter) {
+                return new Vec3(vp.lastCenterX + 0.5, vp.lastCenterY + 0.5, vp.lastCenterZ + 0.5);
+            }
+        }
+        ServerLevel level = resolveLevel(config.dimension);
+        BlockPos sp = level.getSharedSpawnPos();
+        return new Vec3(sp.getX() + 0.5, sp.getY() + 0.5, sp.getZ() + 0.5);
+    }
+
+    private JsonArray getDroppedItemsJson(List<EntityQuery> queries) {
+        Map<ServerLevel, List<AABB>> boxesByLevel = new LinkedHashMap<>();
+        for (EntityQuery query : queries) {
+            if (query == null || query.level() == null || query.box() == null) continue;
+            boxesByLevel.computeIfAbsent(query.level(), k -> new ArrayList<>()).add(query.box());
+        }
+        JsonArray arr = new JsonArray();
+        for (Map.Entry<ServerLevel, List<AABB>> entry : boxesByLevel.entrySet()) {
+            ServerLevel level = entry.getKey();
+            Set<Integer> seenEntityIds = new HashSet<>();
+            for (AABB box : entry.getValue()) {
+                List<ItemEntity> list = level.getEntitiesOfClass(ItemEntity.class, box, e -> e.isAlive() && !e.getItem().isEmpty());
+                for (ItemEntity e : list) {
+                    if (!seenEntityIds.add(e.getId())) continue;
+                    arr.add(droppedItemJson(e));
+                }
+            }
+        }
+        return arr;
+    }
+
+    public JsonArray getMobsJson() {
+        List<LivingEntity> list = new ArrayList<>();
+        Set<Integer> seenEntityIds = new HashSet<>();
+        Map<ServerLevel, List<AABB>> boxesByLevel = new LinkedHashMap<>();
+        for (EntityQuery query : activeMobQueries()) {
+            if (query == null || query.level() == null || query.box() == null) continue;
+            boxesByLevel.computeIfAbsent(query.level(), k -> new ArrayList<>()).add(query.box());
+        }
+        for (Map.Entry<ServerLevel, List<AABB>> entry : boxesByLevel.entrySet()) {
+            ServerLevel level = entry.getKey();
+            for (AABB box : entry.getValue()) {
+                List<LivingEntity> found = level.getEntitiesOfClass(
+                    LivingEntity.class,
+                    box,
+                    e -> !(e instanceof Player) && e.isAlive() && !e.isRemoved()
+                );
+                for (LivingEntity e : found) {
+                    if (seenEntityIds.add(e.getId())) list.add(e);
+                }
+            }
+        }
+        Vec3 ref = mobSortReference();
+        if (list.size() > 1) {
+            list.sort(Comparator.comparingDouble(e -> e.distanceToSqr(ref.x, ref.y, ref.z)));
+        }
+
+        int limit = Math.min(list.size(), 100);
+        JsonArray arr = new JsonArray();
+        for (int i = 0; i < limit; i++) {
+            LivingEntity e = list.get(i);
+            JsonObject obj = new JsonObject();
+            obj.addProperty("entityId", e.getId());
+            obj.addProperty("type", BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()).toString());
+            obj.addProperty("name", e.getDisplayName().getString());
+            obj.addProperty("x", Math.round(e.getX() * 1000.0) / 1000.0);
+            obj.addProperty("y", Math.round(e.getY() * 1000.0) / 1000.0);
+            obj.addProperty("z", Math.round(e.getZ() * 1000.0) / 1000.0);
+            obj.addProperty("yaw", Math.round(e.getYRot() * 10.0) / 10.0);
+            obj.addProperty("headYaw", Math.round(e.getYHeadRot() * 10.0) / 10.0);
+            obj.addProperty("pitch", Math.round(e.getXRot() * 10.0) / 10.0);
+            obj.addProperty("width", Math.round(e.getBbWidth() * 100.0) / 100.0);
+            obj.addProperty("height", Math.round(e.getBbHeight() * 100.0) / 100.0);
+            obj.addProperty("hp", Math.round(e.getHealth() * 10.0) / 10.0);
+            obj.addProperty("maxHp", Math.round(e.getMaxHealth() * 10.0) / 10.0);
+            if (e.isBaby()) {
+                obj.addProperty("baby", true);
+            }
+            if (e instanceof Enemy) {
+                obj.addProperty("hostile", true);
+            }
+            if (e.hurtTime > 0) {
+                obj.addProperty("hurtTime", e.hurtTime);
+            }
+            if (e instanceof Sheep sheep) {
+                obj.addProperty("color", sheep.getColor().getTextureDiffuseColor() & 0xFFFFFF);
+            }
+            arr.add(obj);
+        }
+        return arr;
+    }
+
+    public JsonObject attackEntity(JsonObject params) {
+        ServerLevel level = activeActionLevel();
+        ServerPlayer player = playerService.resolvePlayer(level);
+        int entityId = params.get("entityId").getAsInt();
+        Entity target = level.getEntity(entityId);
+        if (target == null || !target.isAlive() || target instanceof Player) {
+            throw new IllegalArgumentException("Target entity not found or invalid: " + entityId);
+        }
+        checkFtbChunkPermission(player, target.blockPosition(), true);
+
+        // Place the executor on the attacker's side of the target so vanilla knockback pushes
+        // the mob away from the web player instead of a random direction from the block center.
+        Vec3 attackerPos = playerService.isLoggedIn() && playerService.getStandingPos() != null
+            ? playerService.getStandingPos() : player.position();
+        double kx = attackerPos.x - target.getX();
+        double kz = attackerPos.z - target.getZ();
+        double klen = Math.hypot(kx, kz);
+        if (klen < 1.0E-3) {
+            Vec3 look = player.getLookAngle();
+            kx = -look.x;
+            kz = -look.z;
+            klen = Math.hypot(kx, kz);
+        }
+        if (klen < 1.0E-3) {
+            kx = 0.0;
+            kz = 1.0;
+            klen = 1.0;
+        }
+        playerService.syncPlayerForAction(player, target.blockPosition());
+        player.setPos(target.getX() + (kx / klen), target.getY(), target.getZ() + (kz / klen));
+        // Face the target: vanilla knockback direction (sprint hit) and sweep use the attacker's yaw.
+        float attackYaw = (float) Math.toDegrees(Math.atan2(kx / klen, -kz / klen));
+        player.setYRot(attackYaw);
+        player.setYHeadRot(attackYaw);
+        player.setYBodyRot(attackYaw);
+        player.setXRot(0.0f);
+        player.setOnGround(true);
+        try {
+            player.attack(target);
+        } finally {
+            playerService.restoreIdleSpectator(player);
+        }
+
+        pollEntityUpdates();
+
+        JsonObject out = new JsonObject();
+        out.addProperty("ok", true);
+        out.addProperty("entityId", entityId);
+        out.addProperty("alive", target.isAlive());
+        if (target instanceof LivingEntity living) {
+            out.addProperty("hp", Math.round(living.getHealth() * 10.0) / 10.0);
+            out.addProperty("maxHp", Math.round(living.getMaxHealth() * 10.0) / 10.0);
+        } else {
+            out.addProperty("hp", 0.0);
+            out.addProperty("maxHp", 0.0);
+        }
+        out.add("player", playerService.getPlayerStateJson());
+        return out;
+    }
+
+    public JsonObject interactEntity(JsonObject params) {
+        ServerLevel level = activeActionLevel();
+        ServerPlayer player = playerService.resolvePlayer(level);
+        int entityId = params.get("entityId").getAsInt();
+        Entity target = level.getEntity(entityId);
+        if (target == null || !target.isAlive() || target instanceof Player) {
+            throw new IllegalArgumentException("Target entity not found or invalid: " + entityId);
+        }
+        checkFtbChunkPermission(player, target.blockPosition(), false);
+
+        playerService.syncPlayerForAction(player, target.blockPosition());
+        InteractionResult res;
+        try {
+            res = player.interactOn(target, InteractionHand.MAIN_HAND);
+        } finally {
+            playerService.restoreIdleSpectator(player);
+        }
+
+        pollEntityUpdates();
+
+        JsonObject out = new JsonObject();
+        out.addProperty("ok", res.consumesAction());
+        out.addProperty("result", res.name());
+        out.addProperty("message", "Interacted with " + target.getDisplayName().getString() + " (" + res.name() + ")");
+        out.add("player", playerService.getPlayerStateJson());
+        return out;
+    }
+
+    public void pollEntityUpdates() {
+        pollDropUpdates();
+        pollMobUpdates();
+    }
+
+    /** Dropped items change rarely; polled at a low frequency. */
+    public void pollDropUpdates() {
+        if (broadcaster == null) return;
+        JsonArray arr = getDroppedItemsJson(activeEntityQueries());
+        String sig = arr.toString();
+        if (!sig.equals(lastEntitiesSig)) {
+            lastEntitiesSig = sig;
+            broadcaster.accept("world.entities", arr);
+        }
+    }
+
+    /** Mobs move every tick; polled frequently so the client can interpolate smoothly. */
+    public void pollMobUpdates() {
+        if (broadcaster == null) return;
+        JsonArray mobs = getMobsJson();
+        String mobsSig = mobs.toString();
+        if (!mobsSig.equals(lastMobsSig)) {
+            lastMobsSig = mobsSig;
+            broadcaster.accept("world.mobs", mobs);
+        }
+    }
+
+    public JsonObject pickupItems(JsonObject params) {
+        // Pickup is island-wide: scan the player's current level over the island box, widened by
+        // the active session's viewport box so drops near the player outside the island box also work.
+        ServerLevel level = activeActionLevel();
+        AABB box = defaultIslandBox(level);
+        String sid = playerService.getSessionManager().currentSessionId();
+        if (sid != null && !SessionManager.DEFAULT_SESSION_ID.equals(sid)) {
+            ViewportState vp = viewports.get(sid);
+            if (hasSnapshotBounds(vp) && resolveLevel(vp.syncDim) == level) {
+                box = unionBox(box, viewportBox(vp));
+            }
+        }
+        ServerPlayer player = playerService.resolvePlayer(level);
+        boolean pickupAll = params.has("all") && params.get("all").getAsBoolean();
+        int targetId = params.has("entityId") && !params.get("entityId").isJsonNull() ? params.get("entityId").getAsInt() : -1;
+        boolean hasCenter = params.has("x") && params.has("y") && params.has("z") && params.has("radius");
+        double cx = hasCenter ? params.get("x").getAsDouble() : 0;
+        double cy = hasCenter ? params.get("y").getAsDouble() : 0;
+        double cz = hasCenter ? params.get("z").getAsDouble() : 0;
+        double rSq = hasCenter ? Math.pow(Math.max(1, params.get("radius").getAsDouble()), 2) : 0;
+        List<ItemEntity> list = level.getEntitiesOfClass(ItemEntity.class, box, e -> e.isAlive() && !e.getItem().isEmpty());
+        JsonArray picked = new JsonArray();
+        boolean anyFull = false;
+        boolean anyPartial = false;
+
+        for (ItemEntity e : list) {
+            if (targetId >= 0) {
+                if (e.getId() != targetId) continue;
+            } else if (hasCenter) {
+                double dx = e.getX() - cx, dy = e.getY() - cy, dz = e.getZ() - cz;
+                if (dx * dx + dy * dy + dz * dz > rSq) continue;
+            } else if (!pickupAll) {
+                continue;
+            }
+            ItemStack st = e.getItem().copy();
+            String itemId = BuiltInRegistries.ITEM.getKey(st.getItem()).toString();
+            int want = st.getCount();
+            int before = playerService.countItem(player, itemId);
+            // Insert only what actually fits; NEVER discard an entity unless its whole stack went into the inventory.
+            playerService.insertNoDrop(player.getInventory(), st, true);
+            int after = playerService.countItem(player, itemId);
+            int inserted = Math.max(0, Math.min(want, after - before));
+            if (inserted > 0) {
+                JsonObject pObj = new JsonObject();
+                pObj.addProperty("itemId", itemId);
+                pObj.addProperty("count", inserted);
+                picked.add(pObj);
+            }
+            if (inserted >= want) {
+                e.discard();
+            } else {
+                anyFull = true;
+                if (inserted > 0) anyPartial = true;
+                ItemStack keep = e.getItem().copy();
+                keep.setCount(want - inserted);
+                e.setItem(keep);
+                e.setPickUpDelay(10);
+            }
+            if (targetId >= 0) break;
+        }
+
+        if (!picked.isEmpty()) {
+            try { playerService.saveCurrentAccountInventory(); } catch (Throwable ignored) {}
+        }
+
+        JsonArray remaining = getDroppedItemsJson(level, box);
+        lastEntitiesSig = remaining.toString();
+        JsonObject state = playerService.getPlayerStateJson();
+        if (broadcaster != null) {
+            broadcaster.accept("world.entities", remaining);
+            broadcaster.accept("player.updated", state);
+        }
+
+        JsonObject out = new JsonObject();
+        out.add("picked", picked);
+        out.add("remaining", remaining);
+        out.add("player", state);
+        if (anyFull) {
+            out.addProperty("inventoryFull", true);
+            out.addProperty("message", anyPartial
+                ? "背包已满，部分掉落物未能拾取，请先腾出空间"
+                : "背包已满，无法拾取掉落物，请先腾出空间");
+        }
+        return out;
+    }
+
+    private boolean isFtbChunkProtected(ServerPlayer player, BlockPos pos, boolean isEdit) {
+        if (chunksAdapter != null) {
+            return chunksAdapter.checkBlockModifyPermission(player.serverLevel(), pos, isEdit) != null;
+        }
+        return false;
+    }
+
+    private void checkFtbChunkPermission(ServerPlayer player, BlockPos pos, boolean isEdit) {
+        if (chunksAdapter != null) {
+            String deny = chunksAdapter.checkBlockModifyPermission(player.serverLevel(), pos, isEdit);
+            if (deny != null) {
+                throw new SecurityException(deny);
+            }
+        }
+    }
+
+    private ServerLevel activeActionLevel() {
+        return playerService.isLoggedIn() ? playerService.resolveStandingLevel() : resolveLevel(config.dimension);
+    }
+
+    public ServerLevel getActiveLevel() {
+        return activeActionLevel();
+    }
+
+    public int getLastCenterX() {
+        ViewportState vp = currentViewport(false);
+        if (vp != null && vp.hasLastSnapshotCenter) return vp.lastCenterX;
+        Vec3 standPos = playerService.isLoggedIn() ? playerService.getStandingPos() : null;
+        if (standPos != null) return (int) Math.floor(standPos.x);
+        return config.autoDetectSpawn ? activeActionLevel().getSharedSpawnPos().getX() : config.islandCenterX;
+    }
+
+    public int getLastCenterY() {
+        ViewportState vp = currentViewport(false);
+        if (vp != null && vp.hasLastSnapshotCenter) return vp.lastCenterY;
+        Vec3 standPos = playerService.isLoggedIn() ? playerService.getStandingPos() : null;
+        if (standPos != null) return (int) Math.floor(standPos.y);
+        return config.autoDetectSpawn ? activeActionLevel().getSharedSpawnPos().getY() : config.islandCenterY;
+    }
+
+    public int getLastCenterZ() {
+        ViewportState vp = currentViewport(false);
+        if (vp != null && vp.hasLastSnapshotCenter) return vp.lastCenterZ;
+        Vec3 standPos = playerService.isLoggedIn() ? playerService.getStandingPos() : null;
+        if (standPos != null) return (int) Math.floor(standPos.z);
+        return config.autoDetectSpawn ? activeActionLevel().getSharedSpawnPos().getZ() : config.islandCenterZ;
+    }
+
+    public JsonObject teleportTo(JsonObject params) {
+        ServerLevel level = activeActionLevel();
+        double x = params.get("x").getAsDouble();
+        double z = params.get("z").getAsDouble();
+        double y;
+        ViewportState vp = currentViewport(true);
+        if (params.has("y") && !params.get("y").isJsonNull()) {
+            y = params.get("y").getAsDouble();
+        } else {
+            int blockX = (int) Math.floor(x);
+            int blockZ = (int) Math.floor(z);
+            LevelChunk chunk = level.getChunkSource().getChunkNow(blockX >> 4, blockZ >> 4);
+            if (chunk != null) {
+                int minBuild = level.getMinBuildHeight();
+                int maxBuild = level.getMaxBuildHeight() - 1;
+                int topY = chunk.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, blockX & 15, blockZ & 15);
+                int scanY = Math.min(topY, maxBuild);
+                int foundSolid = minBuild - 1;
+                BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+                while (scanY >= minBuild) {
+                    cursor.set(blockX, scanY, blockZ);
+                    if (!chunk.getBlockState(cursor).isAir()) {
+                        foundSolid = scanY;
+                        break;
+                    }
+                    scanY--;
+                }
+                y = foundSolid >= minBuild ? (foundSolid + 1.0) : 65.0;
+            } else {
+                y = vp.hasLastSnapshotCenter ? vp.lastCenterY : 65.0;
+            }
+        }
+
+        // Survival non-OP teleport guard: allow own standing/saved area or own/allied claimed chunks
+        if (playerService.isLoggedIn() && !playerService.isOp() && chunksAdapter != null && config.enforceFtbChunksClaim) {
+            BlockPos destPos = BlockPos.containing(x, y, z);
+            Vec3 curStand = playerService.getStandingPos();
+            boolean nearSelf = curStand != null && Math.abs(x - curStand.x) <= 96 && Math.abs(z - curStand.z) <= 96;
+            if (!nearSelf) {
+                String deny = chunksAdapter.checkBlockModifyPermission(level, destPos, false);
+                if (deny != null) {
+                    throw new SecurityException("生存模式下仅 OP 可传送至非本队领地坐标");
+                }
+            }
+        }
+
+        playerService.updateStandingPos(new Vec3(x, y, z), level.dimension().location().toString());
+        if (playerService.isLoggedIn()) {
+            playerService.restoreIdleSpectator(playerService.resolvePlayer(level));
+        }
+        vp.lastCenterX = (int) Math.floor(x);
+        vp.lastCenterY = (int) Math.floor(y);
+        vp.lastCenterZ = (int) Math.floor(z);
+        vp.hasLastSnapshotCenter = true;
+
+        JsonObject out = new JsonObject();
+        out.addProperty("ok", true);
+        out.addProperty("x", x);
+        out.addProperty("y", y);
+        out.addProperty("z", z);
+        return out;
+    }
+
+    public JsonObject placeBlock(JsonObject params) {
+        long tStart = System.nanoTime();
+        ServerLevel level = activeActionLevel();
+        ServerPlayer player = playerService.resolvePlayer(level);
+        int x = params.get("x").getAsInt();
+        int y = params.get("y").getAsInt();
+        int z = params.get("z").getAsInt();
+        BlockPos pos = new BlockPos(x, y, z);
+        checkFtbChunkPermission(player, pos, true);
+
+        String itemId = params.has("itemId") && !params.get("itemId").isJsonNull()
+            ? params.get("itemId").getAsString()
+            : playerService.getSelectedItemId(player);
+
+        if (itemId == null || itemId.isBlank()) {
+            throw new IllegalArgumentException("No item selected to place");
+        }
+        ResourceLocation rl = ResourceLocation.tryParse(itemId);
+        if (rl == null) throw new IllegalArgumentException("Invalid item id: " + itemId);
+        Item item = BuiltInRegistries.ITEM.get(rl);
+        // 1. Place non-BlockItem placeables (e.g. AE2 PartItem cables/panels/buses/facades) via native UseOnContext
+        if (!(item instanceof BlockItem blockItem)) {
+            String faceStr = params.has("face") && !params.get("face").isJsonNull()
+                ? params.get("face").getAsString() : "up";
+            Direction hitFace = Direction.byName(faceStr);
+            if (hitFace == null) hitFace = Direction.UP;
+            BlockPos clickedPos = pos.relative(hitFace.getOpposite());
+            if (level.getBlockState(clickedPos).isAir()) {
+                clickedPos = pos;
+            }
+            checkFtbChunkPermission(player, clickedPos, true);
+
+            ItemStack toUse = null;
+            int foundSlot = -1;
+            if (!playerService.isCreative()) {
+                var inv = player.getInventory();
+                for (int i = 0; i < 36; i++) {
+                    ItemStack st = inv.getItem(i);
+                    if (!st.isEmpty() && BuiltInRegistries.ITEM.getKey(st.getItem()).toString().equals(itemId)) {
+                        foundSlot = i;
+                        toUse = st;
+                        break;
+                    }
+                }
+                if (toUse == null) {
+                    throw new IllegalStateException("Insufficient item in inventory: " + itemId);
+                }
+            } else {
+                toUse = new ItemStack(item, 1);
+            }
+
+            playerService.syncPlayerForAction(player, pos);
+            ItemStack prevMain = player.getMainHandItem().copy();
+            Map<BlockPos, String> before = captureNeighborhood(level, List.of(pos, clickedPos), 1);
+            try {
+                player.setItemInHand(InteractionHand.MAIN_HAND, toUse);
+                BlockHitResult hit = new BlockHitResult(Vec3.atCenterOf(clickedPos).relative(hitFace, 0.5), hitFace, clickedPos, false);
+                int beforeCount = toUse.getCount();
+                LAST_AE2_PLACE_DIAG.remove();
+                InteractionResult useRes = usePlacementItemOn(item, level, player, toUse, hit);
+                if (!useRes.consumesAction() && !clickedPos.equals(pos)) {
+                    BlockHitResult hit2 = new BlockHitResult(Vec3.atCenterOf(pos), hitFace, pos, false);
+                    useRes = usePlacementItemOn(item, level, player, toUse, hit2);
+                }
+                if (!useRes.consumesAction()) {
+                    String diag = LAST_AE2_PLACE_DIAG.get();
+                    LAST_AE2_PLACE_DIAG.remove();
+                    throw new IllegalStateException("无法在此处放置物品: " + itemId + " (" + useRes.name()
+                        + (diag != null && !diag.isEmpty() ? "; " + diag : "") + ")");
+                }
+                LAST_AE2_PLACE_DIAG.remove();
+                if (!playerService.isCreative() && foundSlot >= 0) {
+                    if (toUse.getCount() == beforeCount) {
+                        toUse.shrink(1);
+                    }
+                    player.getInventory().setItem(foundSlot, toUse.isEmpty() ? ItemStack.EMPTY : toUse);
+                }
+                emitNeighborhoodDelta(level, before);
+                addHotZone(pos, 6);
+                addHotZone(clickedPos, 6);
+            } finally {
+                if (playerService.isCreative() || foundSlot < 0) {
+                    player.setItemInHand(InteractionHand.MAIN_HAND, prevMain);
+                }
+                playerService.restoreIdleSpectator(player);
+            }
+            JsonObject out = new JsonObject();
+            out.add("state", serializeBlockState(level.getBlockState(pos)));
+            out.add("player", playerService.getPlayerStateJson());
+            out.addProperty("chunkTicking", level.shouldTickBlocksAt(pos));
+            out.addProperty("revision", revision);
+            long placeMs = (System.nanoTime() - tStart) / 1_000_000L;
+            if (placeMs >= 50) {
+                WebModpacksBridgeMod.LOGGER.info("[Perf] world.place(non-block) took {}ms item={} pos=[{}, {}, {}]", placeMs, itemId, x, y, z);
+            }
+            return out;
+        }
+        playerService.syncPlayerForAction(player, pos);
+        String faceStr = params.has("face") && !params.get("face").isJsonNull()
+            ? params.get("face").getAsString() : null;
+        String facingStr = params.has("facing") && !params.get("facing").isJsonNull()
+            ? params.get("facing").getAsString() : null;
+        boolean explicitFacing = params.has("explicitFacing") && !params.get("explicitFacing").isJsonNull()
+            && params.get("explicitFacing").getAsBoolean();
+        Direction hitFace = faceStr != null ? Direction.byName(faceStr) : null;
+        if (hitFace == null) hitFace = Direction.UP;
+        Direction targetDir = facingStr != null ? Direction.byName(facingStr) : null;
+
+        BlockPos clickedPos = pos.relative(hitFace.getOpposite());
+        if (level.getBlockState(clickedPos).isAir()) clickedPos = pos;
+
+        ItemStack placeStack;
+        int foundSlot = -1;
+        if (playerService.isCreative()) {
+            placeStack = new ItemStack(blockItem, 1);
+        } else {
+            var inv = player.getInventory();
+            ItemStack found = null;
+            int selected = inv.selected;
+            if (!inv.getItem(selected).isEmpty()
+                && BuiltInRegistries.ITEM.getKey(inv.getItem(selected).getItem()).toString().equals(itemId)) {
+                found = inv.getItem(selected);
+                foundSlot = selected;
+            } else {
+                for (int i = 0; i < 36; i++) {
+                    ItemStack st = inv.getItem(i);
+                    if (!st.isEmpty() && BuiltInRegistries.ITEM.getKey(st.getItem()).toString().equals(itemId)) {
+                        found = st;
+                        foundSlot = i;
+                        break;
+                    }
+                }
+            }
+            if (found == null) throw new IllegalStateException("Insufficient item in inventory: " + itemId);
+            placeStack = found;
+        }
+
+        int countBefore = placeStack.getCount();
+        BlockPos resultPos = pos;
+        Map<BlockPos, String> before = captureNeighborhood(level, List.of(pos, clickedPos), 1);
+        float prevYRot = player.getYRot();
+        float prevXRot = player.getXRot();
+        float prevYHeadRot = player.getYHeadRot();
+
+        try {
+            if (targetDir != null) {
+                if (targetDir.getAxis().isHorizontal()) {
+                    float yaw = targetDir.toYRot();
+                    player.setYRot(yaw);
+                    player.setXRot(0.0f);
+                    player.setYHeadRot(yaw);
+                } else if (targetDir == Direction.UP) {
+                    // Looking down so getNearestLookingDirection() is DOWN and opposite is UP
+                    player.setXRot(90.0f);
+                } else if (targetDir == Direction.DOWN) {
+                    // Looking up so getNearestLookingDirection() is UP and opposite is DOWN
+                    player.setXRot(-90.0f);
+                }
+            }
+
+            BlockHitResult hit = new BlockHitResult(Vec3.atCenterOf(clickedPos).relative(hitFace, 0.5), hitFace, clickedPos, false);
+            BlockPlaceContext context = new BlockPlaceContext(player, InteractionHand.MAIN_HAND, placeStack, hit);
+            BlockPos placementPos = context.getClickedPos();
+            InteractionResult placedResult = blockItem.place(context);
+            if (placedResult.consumesAction()) {
+                if (!playerService.isCreative() && countBefore > 0 && placeStack.getCount() == countBefore) {
+                    placeStack.shrink(1);
+                }
+                resultPos = placementPos;
+                if (explicitFacing && targetDir != null) {
+                    BlockState actual = level.getBlockState(resultPos);
+                    BlockState adjusted = actual;
+                    if (adjusted.hasProperty(BlockStateProperties.FACING) && adjusted.getValue(BlockStateProperties.FACING) != targetDir) {
+                        adjusted = adjusted.setValue(BlockStateProperties.FACING, targetDir);
+                    } else if (adjusted.hasProperty(BlockStateProperties.HORIZONTAL_FACING)
+                        && targetDir.getAxis().isHorizontal()
+                        && adjusted.getValue(BlockStateProperties.HORIZONTAL_FACING) != targetDir) {
+                        adjusted = adjusted.setValue(BlockStateProperties.HORIZONTAL_FACING, targetDir);
+                    } else if (adjusted.hasProperty(BlockStateProperties.AXIS)
+                        && adjusted.getValue(BlockStateProperties.AXIS) != targetDir.getAxis()) {
+                        adjusted = adjusted.setValue(BlockStateProperties.AXIS, targetDir.getAxis());
+                    } else if (adjusted.hasProperty(BlockStateProperties.SLAB_TYPE)
+                        && (targetDir == Direction.UP || targetDir == Direction.DOWN)
+                        && adjusted.getValue(BlockStateProperties.SLAB_TYPE) != SlabType.DOUBLE) {
+                        adjusted = adjusted.setValue(
+                            BlockStateProperties.SLAB_TYPE,
+                            targetDir == Direction.UP ? SlabType.TOP : SlabType.BOTTOM
+                        );
+                    }
+                    if (adjusted != actual) {
+                        level.setBlock(resultPos, adjusted, 3);
+                    }
+                }
+            } else {
+                // Fallback to manual state placement only when vanilla BlockItem.place refuses the context.
+                BlockState existing = level.getBlockState(pos);
+                BlockState placed = blockItem.getBlock().defaultBlockState();
+                if (targetDir != null) {
+                    if (placed.hasProperty(BlockStateProperties.HORIZONTAL_FACING) && targetDir.getAxis().isHorizontal()) {
+                        placed = placed.setValue(BlockStateProperties.HORIZONTAL_FACING, targetDir);
+                    }
+                    if (placed.hasProperty(BlockStateProperties.FACING)) {
+                        placed = placed.setValue(BlockStateProperties.FACING, targetDir);
+                    }
+                    if (placed.hasProperty(BlockStateProperties.AXIS)) {
+                        placed = placed.setValue(BlockStateProperties.AXIS, targetDir.getAxis());
+                    }
+                    if (placed.hasProperty(BlockStateProperties.SLAB_TYPE)) {
+                        placed = placed.setValue(
+                            BlockStateProperties.SLAB_TYPE,
+                            (targetDir == Direction.UP || hitFace == Direction.DOWN) ? SlabType.TOP : SlabType.BOTTOM
+                        );
+                    }
+                } else if (placed.hasProperty(BlockStateProperties.SLAB_TYPE)) {
+                    placed = placed.setValue(
+                        BlockStateProperties.SLAB_TYPE,
+                        hitFace == Direction.DOWN ? SlabType.TOP : SlabType.BOTTOM
+                    );
+                }
+                if (existing.getFluidState().isSource() && placed.hasProperty(BlockStateProperties.WATERLOGGED)) {
+                    placed = placed.setValue(BlockStateProperties.WATERLOGGED, true);
+                }
+                level.setBlockAndUpdate(pos, placed);
+                placed.getBlock().setPlacedBy(level, pos, placed, player, new ItemStack(blockItem));
+                if (!playerService.isCreative() && countBefore > 0 && placeStack.getCount() == countBefore) {
+                    placeStack.shrink(1);
+                }
+                resultPos = pos;
+            }
+            if (!playerService.isCreative() && foundSlot >= 0) {
+                player.getInventory().setItem(foundSlot, placeStack.isEmpty() ? ItemStack.EMPTY : placeStack);
+            }
+            emitNeighborhoodDelta(level, before);
+            addHotZone(resultPos, 6);
+            addHotZone(pos, 6);
+            addHotZone(clickedPos, 6);
+        } finally {
+            player.setYRot(prevYRot);
+            player.setXRot(prevXRot);
+            player.setYHeadRot(prevYHeadRot);
+            playerService.restoreIdleSpectator(player);
+        }
+
+        JsonObject out = new JsonObject();
+        out.add("state", serializeBlockState(level.getBlockState(resultPos)));
+        out.add("player", playerService.getPlayerStateJson());
+        out.addProperty("chunkTicking", level.shouldTickBlocksAt(resultPos));
+        out.addProperty("revision", revision);
+        long placeMs = (System.nanoTime() - tStart) / 1_000_000L;
+        if (placeMs >= 50) {
+            WebModpacksBridgeMod.LOGGER.info("[Perf] world.place took {}ms item={} pos=[{}, {}, {}]", placeMs, itemId, x, y, z);
+        }
+        return out;
+    }
+
+    public boolean isUltimineAvailable() {
+        try {
+            Class.forName("dev.ftb.mods.ftbultimine.FTBUltimine");
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private Object getUltiminePlayerData(ServerPlayer player) {
+        try {
+            Class<?> cls = Class.forName("dev.ftb.mods.ftbultimine.FTBUltimine");
+            Object inst = cls.getMethod("getInstance").invoke(null);
+            if (inst == null) return null;
+            return cls.getMethod("getOrCreatePlayerData", Player.class).invoke(inst, player);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private String readUltimineShapeName(Object data) {
+        if (data == null) return "shapeless";
+        try {
+            Object shape = data.getClass().getMethod("getCurrentShape").invoke(data);
+            if (shape == null) return "shapeless";
+            try {
+                Method m = shape.getClass().getMethod("getName");
+                Object n = m.invoke(shape);
+                if (n != null) return n.toString();
+            } catch (NoSuchMethodException ignored) {}
+            return shape.getClass().getSimpleName();
+        } catch (Throwable ignored) {
+            return "shapeless";
+        }
+    }
+
+    private List<BlockPos> fallbackBfsPositions(ServerLevel level, BlockPos origin, int limit) {
+        Block targetBlock = level.getBlockState(origin).getBlock();
+        List<BlockPos> result = new ArrayList<>();
+        Set<BlockPos> visited = new HashSet<>();
+        Deque<BlockPos> queue = new ArrayDeque<>();
+        queue.add(origin);
+        visited.add(origin);
+        while (!queue.isEmpty() && result.size() < limit) {
+            BlockPos cur = queue.poll();
+            if (!level.getBlockState(cur).is(targetBlock)) continue;
+            result.add(cur);
+            for (int dx = -1; dx <= 1; dx++) {
+                for (int dy = -1; dy <= 1; dy++) {
+                    for (int dz = -1; dz <= 1; dz++) {
+                        if (dx == 0 && dy == 0 && dz == 0) continue;
+                        BlockPos next = cur.offset(dx, dy, dz);
+                        if (visited.add(next) && level.getBlockState(next).is(targetBlock)) {
+                            queue.add(next);
+                        }
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<BlockPos> getUltiminePositions(ServerLevel level, ServerPlayer player, BlockPos origin, Direction face) {
+        if (level.getBlockState(origin).isAir()) return List.of(origin);
+        List<BlockPos> positions = new ArrayList<>();
+        Object data = getUltiminePlayerData(player);
+        if (data != null) {
+            try {
+                Method update = data.getClass().getMethod("updateBlocks", ServerPlayer.class, BlockPos.class, Direction.class, boolean.class, int.class);
+                update.invoke(data, player, origin, face, false, 64);
+                Method cached = data.getClass().getMethod("cachedPositions");
+                Collection<BlockPos> col = (Collection<BlockPos>) cached.invoke(data);
+                if (col != null) {
+                    for (BlockPos p : col) {
+                        if (p != null && !level.getBlockState(p).isAir()) {
+                            positions.add(p.immutable());
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+                positions.clear();
+            }
+        }
+        if (positions.isEmpty()) {
+            positions = fallbackBfsPositions(level, origin, 64);
+        }
+        if (!positions.contains(origin)) {
+            positions.add(0, origin);
+        } else {
+            positions.remove(origin);
+            positions.add(0, origin);
+        }
+        return positions;
+    }
+
+    public JsonObject previewUltimine(JsonObject params) {
+        ServerLevel level = resolveLevel(config.dimension);
+        ServerPlayer player = playerService.resolvePlayer(level);
+        int x = params.get("x").getAsInt();
+        int y = params.get("y").getAsInt();
+        int z = params.get("z").getAsInt();
+        BlockPos pos = new BlockPos(x, y, z);
+        String faceStr = params.has("face") && !params.get("face").isJsonNull() ? params.get("face").getAsString() : "up";
+        Direction face = Direction.byName(faceStr);
+        if (face == null) face = Direction.UP;
+
+        playerService.syncPlayerForAction(player, pos);
+        Object data = getUltiminePlayerData(player);
+        List<BlockPos> list = getUltiminePositions(level, player, pos, face);
+
+        JsonArray arr = new JsonArray();
+        for (BlockPos p : list) {
+            JsonObject o = new JsonObject();
+            o.addProperty("x", p.getX());
+            o.addProperty("y", p.getY());
+            o.addProperty("z", p.getZ());
+            arr.add(o);
+        }
+        JsonObject out = new JsonObject();
+        out.addProperty("available", isUltimineAvailable());
+        out.addProperty("shape", readUltimineShapeName(data));
+        out.add("positions", arr);
+        return out;
+    }
+
+    public JsonObject cycleUltimineShape(JsonObject params) {
+        ServerLevel level = resolveLevel(config.dimension);
+        ServerPlayer player = playerService.resolvePlayer(level);
+        boolean reverse = params.has("reverse") && params.get("reverse").getAsBoolean();
+        Object data = getUltiminePlayerData(player);
+        if (data != null) {
+            try {
+                data.getClass().getMethod("cycleShape", boolean.class).invoke(data, reverse);
+            } catch (Throwable ignored) {}
+        }
+        JsonObject out = new JsonObject();
+        out.addProperty("available", isUltimineAvailable());
+        out.addProperty("shape", readUltimineShapeName(data));
+        return out;
+    }
+
+    private static final class DropCollectStats {
+        int entities;
+        int movedStacks;
+        int movedItems;
+        int leftoverEntities;
+        int leftoverItems;
+        int mismatches;
+        final List<String> movedSummary = new ArrayList<>();
+
+        void noteMoved(String itemId, int count) {
+            if (count > 0 && movedSummary.size() < 24) movedSummary.add(itemId + " x" + count);
+        }
+    }
+
+    private static int countAllItems(Inventory inv) {
+        int total = 0;
+        for (int i = 0; i < 36; i++) total += inv.getItem(i).getCount();
+        return total;
+    }
+
+    private static int countMatchingItems(Inventory inv, ItemStack prototype) {
+        int total = 0;
+        for (int i = 0; i < 36; i++) {
+            ItemStack st = inv.getItem(i);
+            if (!st.isEmpty() && ItemStack.isSameItemSameComponents(st, prototype)) total += st.getCount();
+        }
+        return total;
+    }
+
+    /**
+     * Inserts newly spawned drop entities inside {@code box} into the player's inventory and verifies,
+     * by counting the matching inventory contents before/after, that every item removed from an entity
+     * really landed in the inventory. An entity is only discarded when its whole stack was verifiably
+     * inserted; anything unverified stays (or is put back) on the entity in the world so drops cannot vanish.
+     */
+    private void collectNewDrops(ServerLevel level, AABB box, Set<Integer> preExistingIds, ServerPlayer player, DropCollectStats stats) {
+        Inventory inv = player.getInventory();
+        List<ItemEntity> found = level.getEntitiesOfClass(ItemEntity.class, box, ent -> ent.isAlive() && !ent.getItem().isEmpty());
+        for (ItemEntity e : found) {
+            if (preExistingIds.contains(e.getId())) continue;
+            ItemStack original = e.getItem();
+            if (original.isEmpty()) continue;
+            int want = original.getCount();
+            String itemId = BuiltInRegistries.ITEM.getKey(original.getItem()).toString();
+            ItemStack stack = original.copy();
+            int invCountBefore = countMatchingItems(inv, original);
+            try {
+                playerService.insertNoDrop(inv, stack, true);
+            } catch (Throwable t) {
+                WebModpacksBridgeMod.LOGGER.warn("[Ultimine] insertNoDrop threw for {} x{}: {}", itemId, want, t.toString());
+            }
+            int remainingInStack = stack.isEmpty() ? 0 : stack.getCount();
+            int consumed = Math.max(0, want - remainingInStack);
+            int verified = countMatchingItems(inv, original) - invCountBefore;
+            stats.entities++;
+            if (verified < consumed) {
+                // The inventory did not verifiably gain everything removed from the stack: put the unverified amount back on the entity.
+                int lost = consumed - verified;
+                ItemStack keep = stack.isEmpty() ? original.copy() : stack.copy();
+                keep.setCount(Math.max(1, Math.min(want, remainingInStack + lost)));
+                e.setItem(keep);
+                e.setPickUpDelay(10);
+                stats.mismatches++;
+                stats.leftoverEntities++;
+                stats.leftoverItems += keep.getCount();
+                WebModpacksBridgeMod.LOGGER.warn(
+                    "[Ultimine] drop verification mismatch for {}: want={} consumed={} verified={} -> kept {} in world at [{}, {}, {}]",
+                    itemId, want, consumed, verified, keep.getCount(), e.getBlockX(), e.getBlockY(), e.getBlockZ()
+                );
+            } else if (remainingInStack <= 0) {
+                e.discard();
+                stats.movedStacks++;
+                stats.movedItems += verified;
+                stats.noteMoved(itemId, verified);
+            } else {
+                e.setItem(stack.copy());
+                e.setPickUpDelay(10);
+                stats.movedStacks++;
+                stats.movedItems += verified;
+                stats.noteMoved(itemId, verified);
+                stats.leftoverEntities++;
+                stats.leftoverItems += remainingInStack;
+                WebModpacksBridgeMod.LOGGER.info(
+                    "[Ultimine] inventory full: kept {} x{} in world at [{}, {}, {}]",
+                    itemId, remainingInStack, e.getBlockX(), e.getBlockY(), e.getBlockZ()
+                );
+            }
+        }
+    }
+
+    public JsonObject breakBlock(JsonObject params) {
+        long tStart = System.nanoTime();
+        ServerLevel level = activeActionLevel();
+        ServerPlayer player = playerService.resolvePlayer(level);
+        int x = params.get("x").getAsInt();
+        int y = params.get("y").getAsInt();
+        int z = params.get("z").getAsInt();
+        BlockPos pos = new BlockPos(x, y, z);
+        BlockState state = level.getBlockState(pos);
+        if (state.isAir()) {
+            throw new IllegalArgumentException("Target block is already air");
+        }
+        checkFtbChunkPermission(player, pos, true);
+        String faceStr = params.has("face") && !params.get("face").isJsonNull() ? params.get("face").getAsString() : "up";
+        Direction hitFace = Direction.byName(faceStr);
+        if (hitFace == null) hitFace = Direction.UP;
+        boolean ultimine = params.has("ultimine") && params.get("ultimine").getAsBoolean();
+
+        playerService.syncPlayerForAction(player, pos);
+        long tPrepStart = System.nanoTime();
+        List<BlockPos> rawTargets = ultimine ? getUltiminePositions(level, player, pos, hitFace) : List.of(pos);
+        List<BlockPos> targets = new ArrayList<>();
+        for (BlockPos tp : rawTargets) {
+            if (!isFtbChunkProtected(player, tp, true)) targets.add(tp);
+        }
+        if (targets.isEmpty()) targets.add(pos);
+        Map<BlockPos, String> before = captureNeighborhood(level, targets, 1);
+
+        boolean hadTool = !player.getMainHandItem().isEmpty() && player.getMainHandItem().isDamageableItem();
+        Object data = ultimine ? getUltiminePlayerData(player) : null;
+        Method setPressedMethod = null;
+        List<BlockPos> broken = new ArrayList<>();
+
+        // Ultimine (survival): collect each target's drops right after it is destroyed. A snapshot of the
+        // ids already lying in the area lets us tell freshly spawned drops apart from pre-existing ones.
+        boolean collectDrops = ultimine && !playerService.isCreative();
+        AABB collectBox = null;
+        Set<Integer> existingDropIds = null;
+        DropCollectStats collectStats = null;
+        int invItemsBefore = 0;
+        if (collectDrops) {
+            int minX = pos.getX(), minY = pos.getY(), minZ = pos.getZ();
+            int maxX = minX, maxY = minY, maxZ = minZ;
+            for (BlockPos tp : targets) {
+                if (tp.getX() < minX) minX = tp.getX();
+                if (tp.getY() < minY) minY = tp.getY();
+                if (tp.getZ() < minZ) minZ = tp.getZ();
+                if (tp.getX() > maxX) maxX = tp.getX();
+                if (tp.getY() > maxY) maxY = tp.getY();
+                if (tp.getZ() > maxZ) maxZ = tp.getZ();
+            }
+            collectBox = new AABB(minX - 3.0, minY - 3.0, minZ - 3.0, maxX + 4.0, maxY + 4.0, maxZ + 4.0);
+            existingDropIds = new HashSet<>();
+            for (ItemEntity e : level.getEntitiesOfClass(ItemEntity.class, collectBox, ItemEntity::isAlive)) {
+                existingDropIds.add(e.getId());
+            }
+            collectStats = new DropCollectStats();
+            invItemsBefore = countAllItems(player.getInventory());
+        }
+        long tPrepEnd = System.nanoTime();
+
+        try {
+            if (data != null) {
+                try {
+                    setPressedMethod = data.getClass().getMethod("setPressed", boolean.class);
+                    setPressedMethod.invoke(data, true);
+                } catch (Throwable ignored) {
+                    setPressedMethod = null;
+                }
+            }
+            for (int i = 0; i < targets.size(); i++) {
+                BlockPos targetPos = targets.get(i);
+                if (level.getBlockState(targetPos).isAir()) continue;
+                if (i > 0 && !playerService.isCreative() && hadTool && player.getMainHandItem().isEmpty()) {
+                    break;
+                }
+                if (player.gameMode.destroyBlock(targetPos)) {
+                    broken.add(targetPos);
+                } else if (level.getBlockState(targetPos).isAir()) {
+                    // A break-event handler removed the block during the attempt.
+                    broken.add(targetPos);
+                } else {
+                    BlockState curState = level.getBlockState(targetPos);
+                    if (!curState.isAir() && curState.getDestroySpeed(level, targetPos) >= 0) {
+                        if (level.destroyBlock(targetPos, !playerService.isCreative(), player)) {
+                            broken.add(targetPos);
+                        }
+                    }
+                }
+                if (collectDrops) {
+                    try {
+                        collectNewDrops(level, new AABB(targetPos).inflate(2.0), existingDropIds, player, collectStats);
+                    } catch (Throwable t) {
+                        WebModpacksBridgeMod.LOGGER.warn("[Ultimine] per-target drop collection failed at {}: {}", targetPos, t.toString());
+                    }
+                }
+            }
+            if (broken.isEmpty() && !level.getBlockState(pos).isAir()) {
+                throw new IllegalStateException("无法破坏该方块（可能被权限/保护拦截或为不可破坏方块）");
+            }
+            if (collectDrops) {
+                try {
+                    // Final sweep: catches drops spawned outside a per-target box (e.g. attached blocks that popped off).
+                    collectNewDrops(level, collectBox, existingDropIds, player, collectStats);
+                } catch (Throwable t) {
+                    WebModpacksBridgeMod.LOGGER.warn("[Ultimine] final drop sweep failed: {}", t.toString());
+                }
+            }
+        } finally {
+            if (data != null && setPressedMethod != null) {
+                try {
+                    setPressedMethod.invoke(data, false);
+                } catch (Throwable ignored) {}
+            }
+            playerService.restoreIdleSpectator(player);
+            if (collectDrops && collectStats != null && collectStats.entities > 0) {
+                try {
+                    playerService.saveCurrentAccountInventory();
+                } catch (Throwable t) {
+                    WebModpacksBridgeMod.LOGGER.warn("[Ultimine] inventory save failed: {}", t.toString());
+                }
+            }
+        }
+        long tDestroyEnd = System.nanoTime();
+
+        if (collectDrops) {
+            int invItemsAfter = countAllItems(player.getInventory());
+            WebModpacksBridgeMod.LOGGER.info(
+                "[Ultimine] targets={} broken={} newDropEntities={} movedStacks={} movedItems={} invItemsBefore={} invItemsAfter={} leftoverEntities={} leftoverItems={} mismatches={} stacks=[{}] tookMs={}",
+                targets.size(), broken.size(), collectStats.entities, collectStats.movedStacks, collectStats.movedItems,
+                invItemsBefore, invItemsAfter, collectStats.leftoverEntities, collectStats.leftoverItems, collectStats.mismatches,
+                String.join(", ", collectStats.movedSummary), (System.nanoTime() - tStart) / 1_000_000L
+            );
+        }
+
+        // Built once from the same executor FakePlayer/inventory that just received the drops.
+        JsonObject playerState = playerService.getPlayerStateJson();
+        if (collectDrops && broadcaster != null) {
+            try {
+                broadcaster.accept("player.updated", playerState);
+            } catch (Throwable ignored) {}
+        }
+        emitNeighborhoodDelta(level, before);
+        addHotZone(pos, 6);
+        // Entity/mob polling is periodic in the server tick (drops every 1s, mobs every 0.1s); running it
+        // inline here made every break wait on island-wide entity scans, so it is deliberately not called.
+        try {
+            playerService.saveCurrentAccountInventory();
+        } catch (Throwable t) {
+            WebModpacksBridgeMod.LOGGER.warn("[Perf] inventory save failed after break: {}", t.toString());
+        }
+        long tEnd = System.nanoTime();
+
+        JsonArray brokenArr = new JsonArray();
+        for (BlockPos bp : broken) {
+            JsonObject o = new JsonObject();
+            o.addProperty("x", bp.getX());
+            o.addProperty("y", bp.getY());
+            o.addProperty("z", bp.getZ());
+            brokenArr.add(o);
+        }
+
+        JsonObject out = new JsonObject();
+        out.add("state", serializeBlockState(level.getBlockState(pos)));
+        out.add("player", playerState);
+        out.add("brokenPositions", brokenArr);
+        out.addProperty("revision", revision);
+        long totalMs = (tEnd - tStart) / 1_000_000L;
+        if (totalMs >= 50) {
+            WebModpacksBridgeMod.LOGGER.info(
+                "[Perf] world.break{} took {}ms (prep={}ms destroy+collect={}ms state+delta+save={}ms) targets={} broken={}",
+                ultimine ? "(ultimine)" : "", totalMs,
+                (tPrepEnd - tPrepStart) / 1_000_000L, (tDestroyEnd - tPrepEnd) / 1_000_000L, (tEnd - tDestroyEnd) / 1_000_000L,
+                targets.size(), broken.size()
+            );
+        }
+        return out;
+    }
+
+    public JsonObject useBlock(JsonObject params) {
+        long tStart = System.nanoTime();
+        ServerLevel level = activeActionLevel();
+        ServerPlayer player = playerService.resolvePlayer(level);
+        int x = params.get("x").getAsInt();
+        int y = params.get("y").getAsInt();
+        int z = params.get("z").getAsInt();
+        BlockPos pos = new BlockPos(x, y, z);
+        checkFtbChunkPermission(player, pos, true);
+        BlockState state = level.getBlockState(pos);
+        String blockId = BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
+        String faceStr = params.has("face") && !params.get("face").isJsonNull() ? params.get("face").getAsString() : "up";
+        Direction hitFace = Direction.byName(faceStr);
+        if (hitFace == null) hitFace = Direction.UP;
+
+        JsonObject out = new JsonObject();
+        if (state.isAir()) {
+            out.addProperty("action", "none");
+            out.addProperty("message", "No block to interact with");
+            out.add("player", playerService.getPlayerStateJson());
+            return out;
+        }
+        if (blockId.contains("crafting_table")) {
+            out.addProperty("action", "open_crafting");
+            out.addProperty("message", "Opened crafting table");
+            return out;
+        }
+        if (blockId.startsWith("ae2:") && (blockId.contains("controller") || blockId.contains("drive") || blockId.contains("wireless_access_point"))) {
+            dev.webmodpacks.bridge.service.WebSessionContext sctx = playerService.getSessionManager().current();
+            sctx.hasAe2Pos = true;
+            sctx.ae2X = x;
+            sctx.ae2Y = y;
+            sctx.ae2Z = z;
+            // Fall through so ae2:drive opens its 10-slot storage cell container GUI instead of ME Terminal!
+        }
+        if (blockId.equals("ae2:chest")) {
+            dev.webmodpacks.bridge.service.WebSessionContext sctx = playerService.getSessionManager().current();
+            sctx.hasAe2Pos = true;
+            sctx.ae2X = x;
+            sctx.ae2Y = y;
+            sctx.ae2Z = z;
+            BlockEntity chestBe = level.getBlockEntity(pos);
+            Direction termFace = Direction.UP;
+            if (chestBe != null) {
+                try {
+                    Object top = chestBe.getClass().getMethod("getTop").invoke(chestBe);
+                    if (top instanceof Direction d) termFace = d;
+                } catch (Throwable ignored) {}
+            }
+            if (hitFace == termFace) {
+                out.addProperty("action", "open_ae2");
+                out.addProperty("hasCraftingGrid", false);
+                out.addProperty("message", "Opened ME Chest terminal at " + x + "," + y + "," + z);
+                return out;
+            }
+            // Clicking any other face opens the ME Chest cell bay slot GUI!
+        }
+        if (blockId.equals("ae2:cable_bus")) {
+            BlockEntity busBe = level.getBlockEntity(pos);
+            if (busBe != null) {
+                try {
+                    Method getPart = busBe.getClass().getMethod("getPart", Direction.class);
+                    Object part = getPart.invoke(busBe, hitFace);
+                    if (part != null) {
+                        String pCls = part.getClass().getName();
+                        if (pCls.contains("PatternAccess")) {
+                            dev.webmodpacks.bridge.service.WebSessionContext sctx = playerService.getSessionManager().current();
+                            sctx.hasAe2Pos = true;
+                            sctx.ae2X = x;
+                            sctx.ae2Y = y;
+                            sctx.ae2Z = z;
+                            out.addProperty("action", "open_ae2_pattern_access");
+                            out.addProperty("message", "Opened AE2 Pattern Access Terminal (" + hitFace.getName() + ")");
+                            return out;
+                        }
+                        if (pCls.contains("PatternEncoding")) {
+                            dev.webmodpacks.bridge.service.WebSessionContext sctx = playerService.getSessionManager().current();
+                            sctx.hasAe2Pos = true;
+                            sctx.ae2X = x;
+                            sctx.ae2Y = y;
+                            sctx.ae2Z = z;
+                            out.addProperty("action", "open_ae2");
+                            out.addProperty("hasCraftingGrid", true);
+                            out.addProperty("initialMode", "crafting_pattern");
+                            out.addProperty("message", "Opened AE2 Pattern Encoding Terminal (" + hitFace.getName() + ")");
+                            return out;
+                        }
+                        if (pCls.contains("Terminal")) {
+                            dev.webmodpacks.bridge.service.WebSessionContext sctx = playerService.getSessionManager().current();
+                            sctx.hasAe2Pos = true;
+                            sctx.ae2X = x;
+                            sctx.ae2Y = y;
+                            sctx.ae2Z = z;
+                            out.addProperty("action", "open_ae2");
+                            out.addProperty("hasCraftingGrid", true);
+                            out.addProperty("initialMode", "craft");
+                            out.addProperty("message", "Opened AE2 " + part.getClass().getSimpleName() + " (" + hitFace.getName() + ")");
+                            return out;
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }
+        if (blockId.startsWith("ae2:") && blockId.contains("terminal")) {
+            dev.webmodpacks.bridge.service.WebSessionContext sctx = playerService.getSessionManager().current();
+            sctx.hasAe2Pos = true;
+            sctx.ae2X = x;
+            sctx.ae2Y = y;
+            sctx.ae2Z = z;
+            out.addProperty("action", "open_ae2");
+            out.addProperty("hasCraftingGrid", blockId.contains("crafting"));
+            out.addProperty("message", "Bound and opened AE2 terminal at " + x + "," + y + "," + z);
+            return out;
+        }
+        if (fluxAdapter != null && fluxAdapter.isFluxDevice(level.getBlockEntity(pos))) {
+            out.addProperty("action", "open_flux");
+            out.addProperty("message", "Opened Flux Network device: " + blockId);
+            out.add("flux", fluxAdapter.buildDeviceState(level, pos));
+            return out;
+        }
+        if (containerService != null && containerService.isDefinitelyGui(level, pos, hitFace)) {
+            out.addProperty("action", "open_menu");
+            out.addProperty("message", "Opened machine GUI: " + blockId);
+            out.add("menu", containerService.buildMenuState(level, pos, hitFace));
+            return out;
+        }
+
+        playerService.syncPlayerForAction(player, pos);
+        Map<BlockPos, String> before = captureNeighborhood(level, List.of(pos), 1);
+        BlockHitResult hit = new BlockHitResult(Vec3.atCenterOf(pos).relative(hitFace, 0.5), hitFace, pos, false);
+
+        AbstractContainerMenu menuBefore = player.containerMenu;
+        boolean menuOpenedByBlock = false;
+        boolean consumed = false;
+        String resultName = "PASS";
+        try {
+            ItemStack held = player.getMainHandItem();
+            ItemInteractionResult itemRes = state.useItemOn(held, level, player, InteractionHand.MAIN_HAND, hit);
+            if (itemRes.consumesAction()) {
+                consumed = true;
+                resultName = itemRes.name();
+            } else if (itemRes == ItemInteractionResult.PASS_TO_DEFAULT_BLOCK_INTERACTION) {
+                InteractionResult blockRes = state.useWithoutItem(level, player, hit);
+                if (blockRes.consumesAction()) {
+                    consumed = true;
+                    resultName = blockRes.name();
+                } else {
+                    resultName = blockRes.name();
+                }
+            } else {
+                resultName = itemRes.name();
+            }
+
+            if (!consumed && !held.isEmpty() && held.getItem() instanceof BucketItem bucket) {
+                if (bucket.content != Fluids.EMPTY) {
+                    boolean canWaterlog = state.getBlock() instanceof LiquidBlockContainer lbc
+                        && lbc.canPlaceLiquid(player, level, pos, state, bucket.content);
+                    boolean isNonSourceFluid = !state.getFluidState().isEmpty() && !state.getFluidState().isSource();
+                    boolean canReplaceNonSource = !state.getFluidState().isSource() && state.canBeReplaced(bucket.content);
+                    BlockPos fluidPos = (canWaterlog || isNonSourceFluid || canReplaceNonSource) ? pos : pos.relative(hitFace);
+                    Map<BlockPos, String> fluidBefore = captureNeighborhood(level, List.of(fluidPos), 1);
+                    boolean emptied = bucket.emptyContents(player, level, fluidPos, hit, held);
+                    if (!emptied && isNonSourceFluid && fluidPos.equals(pos)) {
+                        BlockState sourceState = bucket.content.defaultFluidState().createLegacyBlock();
+                        if (!sourceState.isAir() && level.setBlock(fluidPos, sourceState, 11)) {
+                            emptied = true;
+                        }
+                    }
+                    if (emptied) {
+                        bucket.checkExtraContent(player, level, held, fluidPos);
+                        if (!playerService.isCreative()) {
+                            player.setItemInHand(InteractionHand.MAIN_HAND, BucketItem.getEmptySuccessItem(held, player));
+                        }
+                        emitNeighborhoodDelta(level, fluidBefore);
+                        addHotZone(fluidPos, 6);
+                        consumed = true;
+                        resultName = "BUCKET_EMPTY";
+                    }
+                } else {
+                    BlockPos[] candidates = new BlockPos[] { pos, pos.relative(hitFace) };
+                    for (BlockPos cand : candidates) {
+                        BlockState cState = level.getBlockState(cand);
+                        if (cState.getBlock() instanceof BucketPickup pickup) {
+                            Map<BlockPos, String> fluidBefore = captureNeighborhood(level, List.of(cand), 1);
+                            ItemStack filled = pickup.pickupBlock(player, level, cand, cState);
+                            if (!filled.isEmpty()) {
+                                if (!playerService.isCreative()) {
+                                    player.setItemInHand(
+                                        InteractionHand.MAIN_HAND,
+                                        ItemUtils.createFilledResult(held, player, filled)
+                                    );
+                                }
+                                emitNeighborhoodDelta(level, fluidBefore);
+                                addHotZone(cand, 6);
+                                consumed = true;
+                                resultName = "BUCKET_PICKUP";
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!consumed && !held.isEmpty() && !(held.getItem() instanceof BlockItem)) {
+                InteractionResult useOnRes = usePlacementItemOn(held.getItem(), level, player, held, hit);
+                if (useOnRes.consumesAction()) {
+                    consumed = true;
+                    resultName = useOnRes.name();
+                }
+            }
+        } finally {
+            if (player.containerMenu != menuBefore) {
+                try {
+                    player.closeContainer();
+                } catch (Throwable ignored) {}
+                menuOpenedByBlock = true;
+            }
+            playerService.restoreIdleSpectator(player);
+        }
+
+        emitNeighborhoodDelta(level, before);
+        BlockEntity be = level.getBlockEntity(pos);
+        boolean itemDisplay = containerService != null && containerService.isItemDisplayHost(level, be);
+        if (consumed && itemDisplay) {
+            // Displayed item changes without a block state change; push the updated BE explicitly.
+            emitDelta(level, pos);
+        }
+        addHotZone(pos, 6);
+        // Entity/mob polling runs periodically in the server tick; doing it inline made every interaction
+        // wait on island-wide entity scans, so it is deliberately not called here.
+
+        boolean openMenu = false;
+        if (containerService != null && (menuOpenedByBlock || !consumed)) {
+            openMenu = containerService.canBuildMenu(level, pos, hitFace);
+        }
+        if (openMenu) {
+            out.addProperty("action", "open_menu");
+            out.addProperty("message", "Opened machine GUI: " + blockId);
+            out.add("menu", containerService.buildMenuState(level, pos, hitFace));
+        } else {
+            out.addProperty("action", (consumed || itemDisplay || menuOpenedByBlock) ? "interacted" : "none");
+            out.addProperty("message", "Interacted with " + blockId + " (" + resultName + ")");
+        }
+        out.addProperty("chunkTicking", level.shouldTickBlocksAt(pos));
+        out.add("player", playerService.getPlayerStateJson());
+        if (be != null) {
+            try {
+                out.add("blockEntity", summarizeBlockEntity(level, be));
+            } catch (Throwable t) {
+                WebModpacksBridgeMod.LOGGER.warn("[Perf] summarizeBlockEntity failed in useBlock at {}: {}", pos, t.toString());
+            }
+        }
+        long useMs = (System.nanoTime() - tStart) / 1_000_000L;
+        if (useMs >= 50) {
+            WebModpacksBridgeMod.LOGGER.info("[Perf] world.use took {}ms block={} pos=[{}, {}, {}]", useMs, blockId, x, y, z);
+        }
+        return out;
+    }
+
+    private static boolean isAe2PartItem(Item item) {
+        return item != null && AE2_PART_ITEM_CLASS != null && AE2_PART_ITEM_CLASS.isInstance(item);
+    }
+
+    private InteractionResult usePlacementItemOn(Item item, ServerLevel level, ServerPlayer player, ItemStack stack, BlockHitResult hit) {
+        if (isAe2PartItem(item)) return useAe2PartOn(level, player, stack, hit);
+        return stack.useOn(new UseOnContext(level, player, InteractionHand.MAIN_HAND, stack, hit));
+    }
+
+    private InteractionResult useAe2PartOn(ServerLevel level, ServerPlayer player, ItemStack stack, BlockHitResult hit) {
+        if (stack.isEmpty() || !isAe2PartItem(stack.getItem())) return InteractionResult.PASS;
+        StringBuilder diag = new StringBuilder();
+        InteractionResult normal = InteractionResult.FAIL;
+        try {
+            normal = stack.useOn(new UseOnContext(level, player, InteractionHand.MAIN_HAND, stack, hit));
+            if (normal.consumesAction()) return normal;
+        } catch (Throwable t) {
+            normal = InteractionResult.FAIL;
+            diag.append("normalErr=").append(t.getClass().getSimpleName()).append(':').append(String.valueOf(t.getMessage())).append(' ');
+        }
+        int before = stack.getCount();
+        try {
+            // AE2's PartPlacement fails to create a fresh cable-bus host for the isolated Web FakePlayer inside
+            // FTB-Chunks-claimed chunks (existing hosts still accept parts). AE2 skips mayInteract and player
+            // ownership hooks when the context player is null, so always retry that path whenever the normal one failed.
+            InteractionResult bypass = stack.useOn(new UseOnContext(level, (Player) null, InteractionHand.MAIN_HAND, stack, hit));
+            if (bypass.consumesAction()) {
+                WebModpacksBridgeMod.LOGGER.info("[WebModpacksBridge] Placed AE2 part {} via null-player placement retry at {} (normal={})",
+                    BuiltInRegistries.ITEM.getKey(stack.getItem()), hit.getBlockPos().toShortString(), normal.name());
+                if (!playerService.isCreative() && before > 0 && stack.getCount() == before) {
+                    stack.shrink(1);
+                }
+                return bypass;
+            }
+            diag.append("bypass=").append(bypass.name()).append(' ');
+        } catch (Throwable t) {
+            diag.append("bypassErr=").append(t.getClass().getSimpleName()).append(':').append(String.valueOf(t.getMessage())).append(' ');
+        }
+        // Last resort: create the cable-bus host and attach the part directly through AE2's public part-host API.
+        String directFail = placeAe2PartDirect(level, player, stack, hit);
+        if (directFail == null) return InteractionResult.CONSUME;
+        diag.append("direct=").append(directFail).append(' ');
+        try {
+            diag.append("mayInteractClicked=").append(level.mayInteract(player, hit.getBlockPos()))
+                .append(" mayInteractTarget=").append(level.mayInteract(player, hit.getBlockPos().relative(hit.getDirection())))
+                .append(" creative=").append(playerService.isCreative())
+                .append(" hit=").append(hit.getBlockPos().toShortString()).append('/').append(hit.getDirection().getName())
+                .append(" loc=").append(hit.getLocation()).append(' ');
+        } catch (Throwable ignored) {}
+        LAST_AE2_PLACE_DIAG.set(diag.toString().trim());
+        return normal;
+    }
+
+    private static Object getAe2PartHost(ServerLevel level, BlockPos pos) {
+        BlockEntity be = level.getBlockEntity(pos);
+        return (be != null && AE2_PART_HOST_CLASS != null && AE2_PART_HOST_CLASS.isInstance(be)) ? be : null;
+    }
+
+    private static boolean canAe2HostAddPart(Object host, ItemStack stack, Direction side) {
+        try {
+            return Boolean.TRUE.equals(AE2_PART_HOST_CLASS.getMethod("canAddPart", ItemStack.class, Direction.class).invoke(host, stack, side));
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static boolean canCreateAe2HostAt(ServerLevel level, BlockPos pos) {
+        return level.isEmptyBlock(pos) || level.getBlockState(pos).canBeReplaced();
+    }
+
+    private static Object getAe2PartAt(Object host, Direction side) {
+        try {
+            Method getPart = AE2_PART_HOST_CLASS.getMethod("getPart", Direction.class);
+            Object p = getPart.invoke(host, side);
+            if (p != null) return p;
+            return getPart.invoke(host, (Object) null);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static Object ae2CableBusState(ServerLevel level, BlockPos pos) throws Exception {
+        Class<?> aeBlocks = Class.forName("appeng.core.definitions.AEBlocks");
+        Object cableBusDef = aeBlocks.getField("CABLE_BUS").get(null);
+        Object block = cableBusDef.getClass().getMethod("block").invoke(cableBusDef);
+        Method getState = block.getClass().getMethod("getStateForPlacement", Level.class, BlockPos.class);
+        return getState.invoke(block, level, pos);
+    }
+
+    private static void rollbackAe2Host(ServerLevel level, BlockPos target, Object host) {
+        try {
+            Object empty = AE2_PART_HOST_CLASS.getMethod("isEmpty").invoke(host);
+            if (Boolean.TRUE.equals(empty)) AE2_PART_HOST_CLASS.getMethod("cleanup").invoke(host);
+        } catch (Throwable ignored) {}
+        try {
+            if (level.getBlockEntity(target) == host) level.removeBlock(target, false);
+        } catch (Throwable ignored) {}
+    }
+
+    /**
+     * Direct AE2 part placement fallback. Returns null on success, otherwise a short failure stage description.
+     * Mirrors PartPlacement.getPartPlacement/placePart but never consults the FakePlayer's mayInteract permission
+     * and tolerates a throwing onPlacement callback by falling back to a null-player addPart.
+     */
+    private String placeAe2PartDirect(ServerLevel level, ServerPlayer player, ItemStack stack, BlockHitResult hit) {
+        if (AE2_PART_ITEM_CLASS == null || AE2_PART_HOST_CLASS == null || AE2_PART_CLASS == null) return "ae2-api-missing";
+        Item item = stack.getItem();
+        if (!AE2_PART_ITEM_CLASS.isInstance(item)) return "not-part-item";
+        BlockPos clickedPos = hit.getBlockPos();
+        Direction face = hit.getDirection();
+        try {
+            BlockPos target;
+            Direction side;
+            Object host = null;
+            Object clickedHost = getAe2PartHost(level, clickedPos);
+            boolean clickedOk = clickedHost != null ? canAe2HostAddPart(clickedHost, stack, face) : canCreateAe2HostAt(level, clickedPos);
+            if (clickedOk) {
+                target = clickedPos;
+                side = face;
+                host = clickedHost;
+            } else {
+                BlockPos adjacent = clickedPos.relative(face);
+                Direction adjacentSide = face.getOpposite();
+                Object adjacentHost = getAe2PartHost(level, adjacent);
+                boolean adjacentOk = adjacentHost != null ? canAe2HostAddPart(adjacentHost, stack, adjacentSide) : canCreateAe2HostAt(level, adjacent);
+                if (!adjacentOk) {
+                    return "no-placement(target=" + adjacent.toShortString() + ", clicked=" + clickedPos.toShortString() + ", face=" + face.getName() + ")";
+                }
+                target = adjacent;
+                side = adjacentSide;
+                host = adjacentHost;
+            }
+            boolean createdHost = false;
+            if (host == null) {
+                Object stateObj = ae2CableBusState(level, target);
+                if (!(stateObj instanceof BlockState state)) return "no-cablebus-state";
+                boolean placed = level.setBlockAndUpdate(target, state);
+                BlockEntity be = level.getBlockEntity(target);
+                if (be == null || !AE2_PART_HOST_CLASS.isInstance(be)) {
+                    if (placed) {
+                        try { level.removeBlock(target, false); } catch (Throwable ignored) {}
+                    }
+                    return "host-create-failed(target=" + target.toShortString() + ", placed=" + placed + ", be=" + (be == null ? "null" : be.getClass().getName()) + ")";
+                }
+                host = be;
+                createdHost = true;
+            }
+            Method addPart = AE2_PART_HOST_CLASS.getMethod("addPart", AE2_PART_ITEM_CLASS, Direction.class, Player.class);
+            Object part = null;
+            Throwable addErr = null;
+            try {
+                part = addPart.invoke(host, item, side, player);
+            } catch (Throwable t) {
+                addErr = t;
+            }
+            if (part == null && addErr != null) {
+                // onPlacement may have thrown after the part was already registered on the host.
+                Object existing = getAe2PartAt(host, side);
+                if (existing != null) {
+                    part = existing;
+                    addErr = null;
+                }
+            }
+            if (part == null) {
+                try {
+                    part = addPart.invoke(host, item, side, (Player) null);
+                    addErr = null;
+                } catch (Throwable t) {
+                    addErr = t;
+                }
+            }
+            if (part == null) {
+                if (createdHost) rollbackAe2Host(level, target, host);
+                return "addPart-null(target=" + target.toShortString() + ", side=" + side.getName() + ", createdHost=" + createdHost
+                    + (addErr != null ? ", err=" + addErr : "") + ")";
+            }
+            boolean obstructed = false;
+            try {
+                Method getShape = AE2_PART_HOST_CLASS.getMethod("getCollisionShape", CollisionContext.class);
+                Object shapeObj = getShape.invoke(host, (Object) null);
+                if (shapeObj instanceof VoxelShape shape && !shape.isEmpty()) {
+                    obstructed = !level.isUnobstructed(null, shape.move(target.getX(), target.getY(), target.getZ()));
+                }
+            } catch (Throwable ignored) {}
+            if (obstructed) {
+                try { AE2_PART_HOST_CLASS.getMethod("removePart", AE2_PART_CLASS).invoke(host, part); } catch (Throwable ignored) {}
+                rollbackAe2Host(level, target, host);
+                return "obstructed(target=" + target.toShortString() + ")";
+            }
+            try {
+                Class<?> settingsFrom = Class.forName("appeng.util.SettingsFrom");
+                Object dismantle = settingsFrom.getField("DISMANTLE_ITEM").get(null);
+                Method importSettings = part.getClass().getMethod("importSettings", settingsFrom, net.minecraft.core.component.DataComponentMap.class, Player.class);
+                importSettings.invoke(part, dismantle, stack.getComponents(), player);
+            } catch (Throwable ignored) {}
+            try {
+                BlockState placedState = level.getBlockState(target);
+                var sound = placedState.getSoundType(level, target, player);
+                level.playSound(null, target, sound.getPlaceSound(), net.minecraft.sounds.SoundSource.BLOCKS,
+                    (sound.getVolume() + 1.0f) / 2.0f, sound.getPitch() * 0.8f);
+            } catch (Throwable ignored) {}
+            if (!playerService.isCreative()) stack.shrink(1);
+            WebModpacksBridgeMod.LOGGER.info("[WebModpacksBridge] Placed AE2 part {} via direct host fallback at [{}, {}, {}] side={}",
+                BuiltInRegistries.ITEM.getKey(item), target.getX(), target.getY(), target.getZ(), side.getName());
+            return null;
+        } catch (Throwable t) {
+            return "direct-exception(" + t.getClass().getSimpleName() + ':' + t.getMessage() + ")";
+        }
+    }
+
+    private static final Map<Class<?>, Boolean> CREATE_BEHAVIOUR_CLASS_CACHE = new ConcurrentHashMap<>();
+
+    private static boolean hasCreateBehaviours(Class<?> cls) {
+        return CREATE_BEHAVIOUR_CLASS_CACHE.computeIfAbsent(cls, c -> {
+            boolean isCreateHierarchy = false;
+            for (Class<?> cur = c; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+                if (cur.getName().startsWith("com.simibubi.create.")) {
+                    isCreateHierarchy = true;
+                    break;
+                }
+            }
+            if (!isCreateHierarchy) return false;
+            try {
+                c.getMethod("getAllBehaviours");
+                return true;
+            } catch (Throwable ignored) {
+                return false;
+            }
+        });
+    }
+
+    private static void addCreateFilter(BlockEntity be, JsonObject out) {
+        if (!hasCreateBehaviours(be.getClass())) return;
+        try {
+            Method getAll = be.getClass().getMethod("getAllBehaviours");
+            Object result = getAll.invoke(be);
+            if (!(result instanceof Collection<?> behaviours)) return;
+            for (Object behaviour : behaviours) {
+                if (behaviour == null || !behaviour.getClass().getName().endsWith("FilteringBehaviour")) continue;
+                ItemStack filter = null;
+                try {
+                    Object value = behaviour.getClass().getMethod("getFilter").invoke(behaviour);
+                    if (value instanceof ItemStack stack) filter = stack;
+                } catch (Throwable ignored) {}
+                if (filter == null || filter.isEmpty()) continue;
+                out.addProperty("filterItem", BuiltInRegistries.ITEM.getKey(filter.getItem()).toString());
+                try {
+                    Object value = behaviour.getClass().getMethod("getAmount").invoke(behaviour);
+                    if (value instanceof Number n && n.intValue() > 0) out.addProperty("filterCount", n.intValue());
+                } catch (Throwable ignored) {}
+                return;
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private List<Object> findCreateScrollBehaviours(BlockEntity be) {
+        List<Object> list = new ArrayList<>();
+        if (be == null) return list;
+        try {
+            Method getAll = be.getClass().getMethod("getAllBehaviours");
+            Object res = getAll.invoke(be);
+            if (!(res instanceof Collection<?> behaviours)) return list;
+            for (Object b : behaviours) {
+                if (b == null) continue;
+                boolean isScroll = false;
+                for (Class<?> cur = b.getClass(); cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+                    if (cur.getName().equals("com.simibubi.create.foundation.blockEntity.behaviour.scrollValue.ScrollValueBehaviour")) {
+                        isScroll = true;
+                        break;
+                    }
+                }
+                if (!isScroll) continue;
+                try {
+                    Method isActive = b.getClass().getMethod("isActive");
+                    Object active = isActive.invoke(b);
+                    if (active instanceof Boolean ab && !ab) continue;
+                } catch (Throwable ignored) {}
+                list.add(b);
+            }
+        } catch (Throwable ignored) {}
+        return list;
+    }
+
+    private int readScrollFieldInt(Object behaviour, String fieldName, int fallback) {
+        for (Class<?> cur = behaviour.getClass(); cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            try {
+                java.lang.reflect.Field f = cur.getDeclaredField(fieldName);
+                f.setAccessible(true);
+                Object v = f.get(behaviour);
+                if (v instanceof Number n) return n.intValue();
+            } catch (NoSuchFieldException ignored) {
+            } catch (Throwable t) {
+                return fallback;
+            }
+        }
+        return fallback;
+    }
+
+    private JsonObject serializeScrollBehaviour(Object b, int idx) {
+        JsonObject item = new JsonObject();
+        item.addProperty("index", idx);
+        int value = 0;
+        try {
+            Object v = b.getClass().getMethod("getValue").invoke(b);
+            if (v instanceof Number n) value = n.intValue();
+        } catch (Throwable ignored) {}
+        int min = readScrollFieldInt(b, "min", 0);
+        int max = readScrollFieldInt(b, "max", 256);
+        String formatted = String.valueOf(value);
+        try {
+            Object f = b.getClass().getMethod("formatValue").invoke(b);
+            if (f != null) formatted = f.toString();
+        } catch (Throwable ignored) {}
+        String label = "参数";
+        try {
+            for (Class<?> cur = b.getClass(); cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+                try {
+                    java.lang.reflect.Field lf = cur.getDeclaredField("label");
+                    lf.setAccessible(true);
+                    Object lv = lf.get(b);
+                    if (lv instanceof net.minecraft.network.chat.Component comp) {
+                        label = comp.getString();
+                    } else if (lv != null) {
+                        label = lv.toString();
+                    }
+                    break;
+                } catch (NoSuchFieldException ignored) {}
+            }
+        } catch (Throwable ignored) {}
+        item.addProperty("label", label);
+        item.addProperty("value", value);
+        item.addProperty("min", min);
+        item.addProperty("max", max);
+        item.addProperty("formatted", formatted);
+        return item;
+    }
+
+    public JsonObject getCreateScrollValues(JsonObject params) {
+        ServerLevel level = activeActionLevel();
+        int x = params.get("x").getAsInt();
+        int y = params.get("y").getAsInt();
+        int z = params.get("z").getAsInt();
+        BlockPos pos = new BlockPos(x, y, z);
+        BlockEntity be = level.getBlockEntity(pos);
+        JsonObject out = new JsonObject();
+        JsonArray items = new JsonArray();
+        List<Object> behaviours = findCreateScrollBehaviours(be);
+        for (int i = 0; i < behaviours.size(); i++) {
+            items.add(serializeScrollBehaviour(behaviours.get(i), i));
+        }
+        out.add("items", items);
+        return out;
+    }
+
+    public JsonObject setCreateScrollValue(JsonObject params) {
+        ServerLevel level = activeActionLevel();
+        ServerPlayer player = playerService.resolvePlayer(level);
+        int x = params.get("x").getAsInt();
+        int y = params.get("y").getAsInt();
+        int z = params.get("z").getAsInt();
+        int idx = params.has("index") ? params.get("index").getAsInt() : 0;
+        int nextVal = params.get("value").getAsInt();
+        BlockPos pos = new BlockPos(x, y, z);
+        checkFtbChunkPermission(player, pos, true);
+        BlockEntity be = level.getBlockEntity(pos);
+        List<Object> behaviours = findCreateScrollBehaviours(be);
+        JsonObject out = new JsonObject();
+        if (idx < 0 || idx >= behaviours.size()) {
+            out.addProperty("ok", false);
+            return out;
+        }
+        Object b = behaviours.get(idx);
+        int min = readScrollFieldInt(b, "min", Integer.MIN_VALUE);
+        int max = readScrollFieldInt(b, "max", Integer.MAX_VALUE);
+        int clamped = Math.max(min, Math.min(max, nextVal));
+        Map<BlockPos, String> before = captureNeighborhood(level, List.of(pos), 1);
+        try {
+            b.getClass().getMethod("setValue", int.class).invoke(b, clamped);
+            be.setChanged();
+            try {
+                be.getClass().getMethod("sendData").invoke(be);
+            } catch (Throwable ignored) {}
+        } catch (Throwable t) {
+            throw new IllegalStateException("Failed to set Create scroll value: " + t.getMessage(), t);
+        }
+        emitNeighborhoodDelta(level, before);
+        addHotZone(pos, 6);
+        out.addProperty("ok", true);
+        out.add("item", serializeScrollBehaviour(b, idx));
+        out.addProperty("chunkTicking", level.shouldTickBlocksAt(pos));
+        return out;
+    }
+
+    public JsonObject inspectBlock(JsonObject params) {
+        ServerLevel level = activeActionLevel();
+        ServerPlayer player = playerService.resolvePlayer(level);
+        int x = params.get("x").getAsInt();
+        int y = params.get("y").getAsInt();
+        int z = params.get("z").getAsInt();
+        BlockPos pos = new BlockPos(x, y, z);
+        BlockState state = level.getBlockState(pos);
+        ResourceLocation key = BuiltInRegistries.BLOCK.getKey(state.getBlock());
+
+        float progressPerTick;
+        int destroyTicks;
+        boolean canHarvest;
+        playerService.syncPlayerForAction(player, pos);
+        try {
+            progressPerTick = state.getDestroyProgress(player, level, pos);
+            destroyTicks = progressPerTick <= 0f ? -1 : (int) Math.ceil(1.0f / progressPerTick);
+            canHarvest = !state.requiresCorrectToolForDrops() || player.hasCorrectToolForDrops(state, level, pos);
+        } finally {
+            playerService.restoreIdleSpectator(player);
+        }
+
+        JsonObject posObj = new JsonObject();
+        posObj.addProperty("x", x);
+        posObj.addProperty("y", y);
+        posObj.addProperty("z", z);
+
+        JsonObject out = new JsonObject();
+        out.add("pos", posObj);
+        out.add("state", serializeBlockState(state));
+        out.addProperty("name", state.getBlock().getName().getString());
+        out.addProperty("modId", key.getNamespace());
+        out.addProperty("modName", key.getNamespace());
+        out.addProperty("hardness", state.getDestroySpeed(level, pos));
+        float safeProgress = (Float.isInfinite(progressPerTick) || Float.isNaN(progressPerTick)) ? 1000.0f : progressPerTick;
+        out.addProperty("destroyProgressPerTick", safeProgress);
+        out.addProperty("destroyTicks", destroyTicks);
+        out.addProperty("canHarvest", canHarvest);
+
+        BlockEntity be = level.getBlockEntity(pos);
+        if (be != null) {
+            out.add("blockEntity", summarizeBlockEntity(level, be));
+        }
+        return out;
+    }
+
+    public void notifyExternalBlockChange(ServerLevel level, BlockPos pos) {
+        if (!level.dimension().location().toString().equals(config.dimension)) return;
+        if (Math.abs(pos.getX() - config.islandCenterX) > config.islandRadius) return;
+        if (Math.abs(pos.getZ() - config.islandCenterZ) > config.islandRadius) return;
+        if (pos.getY() < config.islandMinY || pos.getY() > config.islandMaxY) return;
+        emitDelta(level, pos);
+    }
+
+    private Map<BlockPos, String> captureNeighborhood(ServerLevel level, Collection<BlockPos> centers, int radius) {
+        Map<BlockPos, String> snapshot = new LinkedHashMap<>();
+        for (BlockPos c : centers) {
+            for (int dx = -radius; dx <= radius; dx++) {
+                for (int dy = -radius; dy <= radius; dy++) {
+                    for (int dz = -radius; dz <= radius; dz++) {
+                        BlockPos p = c.offset(dx, dy, dz);
+                        if (!snapshot.containsKey(p)) {
+                            snapshot.put(p, canonicalKey(level.getBlockState(p)));
+                        }
+                    }
+                }
+            }
+        }
+        return snapshot;
+    }
+
+    private void addHotZone(BlockPos center, int radius) {
+        ViewportState vp = currentViewport(false);
+        if (vp == null) return;
+        long expire = lastTickCounter + 600L;
+        for (int i = 0; i < vp.hotZones.size(); i++) {
+            HotZone hz = vp.hotZones.get(i);
+            if (Math.abs(hz.cx - center.getX()) <= 3 && Math.abs(hz.cy - center.getY()) <= 3 && Math.abs(hz.cz - center.getZ()) <= 3) {
+                vp.hotZones.set(i, new HotZone(hz.cx, hz.cy, hz.cz, Math.max(hz.radius, radius), expire));
+                return;
+            }
+        }
+        if (vp.hotZones.size() >= 12) {
+            vp.hotZones.remove(0);
+        }
+        vp.hotZones.add(new HotZone(center.getX(), center.getY(), center.getZ(), radius, expire));
+    }
+
+    private void updateSyncCache(BlockPos pos, BlockState state) {
+        int id = state.isAir() ? 0 : Block.getId(state);
+        for (ViewportState vp : viewports.values()) {
+            if (vp.syncStateIds == null || vp.syncSx <= 0) continue;
+            int lx = pos.getX() - vp.syncMinX;
+            int ly = pos.getY() - vp.syncMinY;
+            int lz = pos.getZ() - vp.syncMinZ;
+            if (lx < 0 || lx >= vp.syncSx || ly < 0 || ly >= vp.syncSy || lz < 0 || lz >= vp.syncSz) continue;
+            vp.syncStateIds[lx + vp.syncSx * (lz + vp.syncSz * ly)] = id;
+        }
+    }
+
+    private int getFastStateId(ServerLevel level, int wx, int wy, int wz) {
+        LevelChunk chunk = level.getChunkSource().getChunkNow(wx >> 4, wz >> 4);
+        if (chunk == null) return Integer.MIN_VALUE;
+        int secIdx = chunk.getSectionIndex(wy);
+        LevelChunkSection[] sections = chunk.getSections();
+        if (secIdx < 0 || secIdx >= sections.length) return 0;
+        LevelChunkSection sec = sections[secIdx];
+        if (sec == null || sec.hasOnlyAir()) return 0;
+        BlockState st = sec.getBlockState(wx & 15, wy & 15, wz & 15);
+        return st.isAir() ? 0 : Block.getId(st);
+    }
+
+    public void tickViewportSync(long tickCounter) {
+        this.lastTickCounter = tickCounter;
+        if (broadcaster == null || viewports.isEmpty()) return;
+
+        // Collect valid active viewports; cap total Y-layers scanned across ALL viewports to 2 layers/tick
+        List<ViewportState> active = new ArrayList<>(viewports.size());
+        for (ViewportState vp : viewports.values()) {
+            if (vp.syncStateIds != null && vp.syncSx > 0 && vp.syncSy > 0 && vp.syncSz > 0) {
+                active.add(vp);
+            }
+        }
+        if (active.isEmpty()) return;
+
+        for (int pass = 0; pass < 2; pass++) {
+            ViewportState vp = active.get((viewportRoundRobin++) % active.size());
+            ServerLevel level = resolveLevel(vp.syncDim);
+            int dy = vp.syncCursorY;
+            vp.syncCursorY = (vp.syncCursorY + 1) % vp.syncSy;
+            int wy = vp.syncMinY + dy;
+            int yBase = dy * vp.syncSx * vp.syncSz;
+            for (int dz = 0; dz < vp.syncSz; dz++) {
+                int wz = vp.syncMinZ + dz;
+                int rowBase = yBase + dz * vp.syncSx;
+                for (int dx = 0; dx < vp.syncSx; dx++) {
+                    int wx = vp.syncMinX + dx;
+                    int curId = getFastStateId(level, wx, wy, wz);
+                    if (curId == Integer.MIN_VALUE) continue;
+                    int idx = rowBase + dx;
+                    if (curId != vp.syncStateIds[idx]) {
+                        vp.syncStateIds[idx] = curId;
+                        vp.pendingSyncPositions.add(new BlockPos(wx, wy, wz));
+                    }
+                }
+            }
+        }
+
+        // Tracked animation BEs (Create press/mixer etc.) run on game ticks; press cycles last only
+        // 8 ticks at 256 RPM, so sample them every 2 ticks (0.1s) and flush changes immediately.
+        boolean animChanged = false;
+        if (tickCounter % 2 == 0) {
+            for (ViewportState vp : active) {
+                if (vp.trackedAnimBeStates.isEmpty()) continue;
+                ServerLevel level = resolveLevel(vp.syncDim);
+                Iterator<Map.Entry<BlockPos, String>> beIt = vp.trackedAnimBeStates.entrySet().iterator();
+                while (beIt.hasNext()) {
+                    Map.Entry<BlockPos, String> entry = beIt.next();
+                    BlockPos p = entry.getKey();
+                    if (level.getChunkSource().getChunkNow(p.getX() >> 4, p.getZ() >> 4) == null) continue;
+                    BlockEntity be = level.getBlockEntity(p);
+                    if (be == null || (!isOritechEntity(be) && !isCreateKineticEntity(be) && !isAe2Inscriber(be))) {
+                        beIt.remove();
+                        continue;
+                    }
+                    String nextKey = computeTrackedAnimKey(level.getBlockState(p), be);
+                    if (!nextKey.equals(entry.getValue())) {
+                        entry.setValue(nextKey);
+                        vp.pendingSyncPositions.add(p);
+                        animChanged = true;
+                    }
+                }
+            }
+        }
+        // Every 10 ticks (0.5s): flush hot zones + batched world.delta; anim-only changes flush at 0.1s cadence.
+        if (tickCounter % 10 != 0 && !animChanged) return;
+
+        for (ViewportState vp : active) {
+            ServerLevel level = resolveLevel(vp.syncDim);
+            if (tickCounter % 10 == 0) {
+            Iterator<HotZone> it = vp.hotZones.iterator();
+            while (it.hasNext()) {
+                HotZone hz = it.next();
+                if (hz.expireTick < tickCounter) {
+                    it.remove();
+                    continue;
+                }
+                int x0 = Math.max(vp.syncMinX, hz.cx - hz.radius);
+                int x1 = Math.min(vp.syncMinX + vp.syncSx - 1, hz.cx + hz.radius);
+                int y0 = Math.max(vp.syncMinY, hz.cy - hz.radius);
+                int y1 = Math.min(vp.syncMinY + vp.syncSy - 1, hz.cy + hz.radius);
+                int z0 = Math.max(vp.syncMinZ, hz.cz - hz.radius);
+                int z1 = Math.min(vp.syncMinZ + vp.syncSz - 1, hz.cz + hz.radius);
+                for (int wy = y0; wy <= y1; wy++) {
+                    int dy = wy - vp.syncMinY;
+                    int yBase = dy * vp.syncSx * vp.syncSz;
+                    for (int wz = z0; wz <= z1; wz++) {
+                        int dz = wz - vp.syncMinZ;
+                        int rowBase = yBase + dz * vp.syncSx;
+                        for (int wx = x0; wx <= x1; wx++) {
+                            int curId = getFastStateId(level, wx, wy, wz);
+                            if (curId == Integer.MIN_VALUE) continue;
+                            int idx = rowBase + (wx - vp.syncMinX);
+                            if (curId != vp.syncStateIds[idx]) {
+                                vp.syncStateIds[idx] = curId;
+                                vp.pendingSyncPositions.add(new BlockPos(wx, wy, wz));
+                            }
+                        }
+                    }
+                }
+            }
+            } // end tickCounter % 10 hot-zone scan
+
+            if (vp.pendingSyncPositions.isEmpty()) continue;
+
+            JsonArray changes = new JsonArray();
+            int flushed = 0;
+            Iterator<BlockPos> pIt = vp.pendingSyncPositions.iterator();
+            while (pIt.hasNext() && flushed < 512) {
+                BlockPos p = pIt.next();
+                pIt.remove();
+                flushed++;
+                BlockState st = level.getBlockState(p);
+                JsonObject change = new JsonObject();
+                change.addProperty("x", p.getX());
+                change.addProperty("y", p.getY());
+                change.addProperty("z", p.getZ());
+                change.add("state", serializeBlockState(st));
+                BlockEntity be = level.getBlockEntity(p);
+                if (be != null) {
+                    change.add("blockEntity", summarizeBlockEntity(level, be));
+                } else {
+                    change.add("blockEntity", com.google.gson.JsonNull.INSTANCE);
+                }
+                changes.add(change);
+            }
+
+            revision++;
+            JsonObject delta = new JsonObject();
+            delta.addProperty("dimension", level.dimension().location().toString());
+            delta.addProperty("revision", revision);
+            delta.add("changes", changes);
+            broadcaster.accept("world.delta", delta);
+        }
+    }
+
+    private void emitNeighborhoodDelta(ServerLevel level, Map<BlockPos, String> before) {
+        JsonArray changes = new JsonArray();
+        for (Map.Entry<BlockPos, String> entry : before.entrySet()) {
+            BlockPos p = entry.getKey();
+            BlockState afterState = level.getBlockState(p);
+            String afterKey = canonicalKey(afterState);
+            if (!afterKey.equals(entry.getValue())) {
+                updateSyncCache(p, afterState);
+                JsonObject change = new JsonObject();
+                change.addProperty("x", p.getX());
+                change.addProperty("y", p.getY());
+                change.addProperty("z", p.getZ());
+                change.add("state", serializeBlockState(afterState));
+                BlockEntity be = level.getBlockEntity(p);
+                if (be != null) {
+                    try {
+                        change.add("blockEntity", summarizeBlockEntity(level, be));
+                    } catch (Throwable t) {
+                        WebModpacksBridgeMod.LOGGER.warn("[Delta] summarizeBlockEntity failed at {}: {}", p, t.toString());
+                        change.add("blockEntity", com.google.gson.JsonNull.INSTANCE);
+                    }
+                } else {
+                    change.add("blockEntity", com.google.gson.JsonNull.INSTANCE);
+                }
+                changes.add(change);
+            }
+        }
+        if (changes.isEmpty()) return;
+        revision++;
+        if (broadcaster == null) return;
+        JsonObject delta = new JsonObject();
+        delta.addProperty("dimension", level.dimension().location().toString());
+        delta.addProperty("revision", revision);
+        delta.add("changes", changes);
+        broadcaster.accept("world.delta", delta);
+    }
+
+    private void emitDelta(ServerLevel level, BlockPos pos) {
+        BlockState st = level.getBlockState(pos);
+        updateSyncCache(pos, st);
+        revision++;
+        if (broadcaster == null) return;
+        JsonObject change = new JsonObject();
+        change.addProperty("x", pos.getX());
+        change.addProperty("y", pos.getY());
+        change.addProperty("z", pos.getZ());
+        change.add("state", serializeBlockState(st));
+        BlockEntity be = level.getBlockEntity(pos);
+        if (be != null) {
+            try {
+                change.add("blockEntity", summarizeBlockEntity(level, be));
+            } catch (Throwable t) {
+                WebModpacksBridgeMod.LOGGER.warn("[Delta] summarizeBlockEntity failed at {}: {}", pos, t.toString());
+            }
+        }
+        JsonArray changes = new JsonArray();
+        changes.add(change);
+
+        JsonObject delta = new JsonObject();
+        delta.addProperty("dimension", level.dimension().location().toString());
+        delta.addProperty("revision", revision);
+        delta.add("changes", changes);
+        broadcaster.accept("world.delta", delta);
+    }
+
+    private String canonicalKey(BlockState state) {
+        StringBuilder sb = new StringBuilder(BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString()).append('|');
+        for (Property<?> prop : state.getProperties()) {
+            sb.append(prop.getName()).append('=').append(state.getValue(prop)).append(',');
+        }
+        return sb.toString();
+    }
+
+    private JsonObject serializeBlockState(BlockState state) {
+        Block block = state.getBlock();
+        String id = BuiltInRegistries.BLOCK.getKey(block).toString();
+        JsonObject obj = new JsonObject();
+        obj.addProperty("id", id);
+
+        if (!state.getProperties().isEmpty()) {
+            JsonObject props = new JsonObject();
+            for (Property<?> prop : state.getProperties()) {
+                props.addProperty(prop.getName(), state.getValue(prop).toString());
+            }
+            obj.add("props", props);
+        }
+
+        boolean waterlogged = state.hasProperty(BlockStateProperties.WATERLOGGED)
+            && state.getValue(BlockStateProperties.WATERLOGGED);
+        if (waterlogged) obj.addProperty("waterlogged", true);
+
+        obj.addProperty("shape", classifyShape(state, id));
+        int light = state.getLightEmission();
+        if (light > 0) obj.addProperty("lightLevel", light);
+        return obj;
+    }
+
+    private String classifyShape(BlockState state, String id) {
+        Block block = state.getBlock();
+        if (!state.getFluidState().isEmpty() && state.canBeReplaced()) return "fluid";
+        if (block instanceof SlabBlock) {
+            SlabType type = state.getValue(SlabBlock.TYPE);
+            return type == SlabType.TOP ? "slab_top" : (type == SlabType.DOUBLE ? "cube" : "slab_bottom");
+        }
+        if (block instanceof StairBlock) return "stairs";
+        if (block instanceof TorchBlock) return "torch";
+        if (id.contains("cable") || id.contains("pipe") || id.contains("conduit")) return "cable";
+        if (id.contains("sapling") || id.contains("flower") || id.contains("grass") && !id.contains("block")) return "cross";
+        return "cube";
+    }
+
+    private boolean isOritechEntity(BlockEntity be) {
+        return be != null && be.getClass().getName().startsWith("rearth.oritech.");
+    }
+
+    private boolean isAe2Inscriber(BlockEntity be) {
+        return be != null && be.getClass().getName().endsWith(".InscriberBlockEntity");
+    }
+
+    private JsonObject buildInscriberExtra(BlockState state, BlockEntity be) {
+        JsonObject extra = new JsonObject();
+        boolean smash = false;
+        int prog = 0;
+        try {
+            Object sm = be.getClass().getMethod("isSmash").invoke(be);
+            if (sm instanceof Boolean b) smash = b;
+        } catch (Throwable ignored) {}
+        try {
+            Object pr = be.getClass().getMethod("getProcessingTime").invoke(be);
+            if (pr instanceof Number n) prog = n.intValue();
+        } catch (Throwable ignored) {}
+        extra.addProperty("inscriberSmash", smash);
+        extra.addProperty("inscriberProgress", prog);
+
+        try {
+            Object top = be.getClass().getMethod("getTop").invoke(be);
+            if (top != null) extra.addProperty("inscriberUp", top.toString().toLowerCase());
+        } catch (Throwable ignored) {}
+        try {
+            Object front = be.getClass().getMethod("getFront").invoke(be);
+            if (front != null) extra.addProperty("inscriberFacing", front.toString().toLowerCase());
+        } catch (Throwable ignored) {}
+
+        try {
+            Object inv = be.getClass().getMethod("getInternalInventory").invoke(be);
+            if (inv != null) {
+                Method getStack = inv.getClass().getMethod("getStackInSlot", int.class);
+                String[] keys = { "inscriberTop", "inscriberBottom", "inscriberMiddle", "inscriberOutput" };
+                for (int i = 0; i < 4; i++) {
+                    Object stObj = getStack.invoke(inv, i);
+                    if (stObj instanceof ItemStack st && !st.isEmpty()) {
+                        extra.addProperty(keys[i], BuiltInRegistries.ITEM.getKey(st.getItem()).toString());
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return extra;
+    }
+
+    private static final java.util.Map<Class<?>, Boolean> CREATE_KINETIC_CLASS_CACHE =
+        new java.util.concurrent.ConcurrentHashMap<>();
+
+    private boolean isCreateKineticEntity(BlockEntity be) {
+        if (be == null) return false;
+        return CREATE_KINETIC_CLASS_CACHE.computeIfAbsent(be.getClass(), cls -> {
+            // Walk superclass chain so Create addons (createaddition, create_enchantment_industry, etc.)
+            // subclassing KineticBlockEntity are detected automatically alongside Create itself.
+            boolean isCreateHierarchy = false;
+            for (Class<?> cur = cls; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+                if (cur.getName().startsWith("com.simibubi.create.")) {
+                    isCreateHierarchy = true;
+                    break;
+                }
+            }
+            if (!isCreateHierarchy) return false;
+            try {
+                cls.getMethod("getSpeed");
+                return true;
+            } catch (Throwable ignored) {
+                return false;
+            }
+        });
+    }
+
+    private String readAxisOrInfer(BlockState state) {
+        for (Property<?> prop : state.getProperties()) {
+            if (prop.getName().equals("axis")) {
+                return state.getValue(prop).toString().toLowerCase();
+            }
+        }
+        String dir = readDirProp(state);
+        if (dir != null) {
+            if ("east".equals(dir) || "west".equals(dir)) return "x";
+            if ("up".equals(dir) || "down".equals(dir)) return "y";
+            if ("north".equals(dir) || "south".equals(dir)) return "z";
+        }
+        return "y";
+    }
+
+    private JsonObject buildCreateExtra(BlockState state, BlockEntity be) {
+        JsonObject extra = new JsonObject();
+        double speed = 0;
+        try {
+            Method m = be.getClass().getMethod("getSpeed");
+            Object res = m.invoke(be);
+            if (res instanceof Number n && Double.isFinite(n.doubleValue())) {
+                speed = Math.round(n.doubleValue() * 10.0) / 10.0;
+            }
+        } catch (Throwable ignored) {}
+        if (speed == 0) {
+            // Multi-block kinetic BEs (e.g. non-controller belt segments) may only report speed on
+            // their controller; fall back to it so every segment animates consistently.
+            try {
+                Object ctrl = be.getClass().getMethod("getControllerBE").invoke(be);
+                if (ctrl != null && ctrl != be) {
+                    Object cs = ctrl.getClass().getMethod("getSpeed").invoke(ctrl);
+                    if (cs instanceof Number n && Double.isFinite(n.doubleValue())) {
+                        speed = Math.round(n.doubleValue() * 10.0) / 10.0;
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        extra.addProperty("createSpeed", speed);
+        extra.addProperty("createAxis", readAxisOrInfer(state));
+        try {
+            Method m = be.getClass().getMethod("isOverStressed");
+            Object res = m.invoke(be);
+            if (res instanceof Boolean b) extra.addProperty("overStressed", b);
+        } catch (Throwable ignored) {}
+
+        // Side of the network a directional shaft block receives rotation from (gearbox / clutch /
+        // gearshift). Flywheel flips per-side spin direction / disengages sides based on it.
+        try {
+            Object res = be.getClass().getMethod("getSourceFacing").invoke(be);
+            if (res instanceof Direction dir) extra.addProperty("createSource", dir.getName());
+        } catch (Throwable ignored) {}
+
+        // Mechanical Press working animation: PressingBehaviour running/runningTicks + head mode.
+        try {
+            Object pb = be.getClass().getMethod("getPressingBehaviour").invoke(be);
+            if (pb != null) {
+                boolean running = readFieldBool(pb, "running");
+                int runningTicks = readFieldInt(pb, "runningTicks");
+                int prevTicks = readFieldInt(pb, "prevRunningTicks");
+                int tickSpeed = 1;
+                try {
+                    Object ts = pb.getClass().getMethod("getRunningTickSpeed").invoke(pb);
+                    if (ts instanceof Number n && n.intValue() > 0) tickSpeed = n.intValue();
+                } catch (Throwable ignored2) {}
+                float modeOffset = 1f;
+                try {
+                    Object mode = pb.getClass().getField("mode").get(pb);
+                    if (mode != null) {
+                        Object ho = mode.getClass().getField("headOffset").get(mode);
+                        if (ho instanceof Number n && Float.isFinite(n.floatValue())) modeOffset = n.floatValue();
+                    }
+                } catch (Throwable ignored2) {}
+                float rendered = 0f;
+                try {
+                    Object ro = pb.getClass().getMethod("getRenderedHeadOffset", float.class).invoke(pb, 0f);
+                    if (ro instanceof Number n && Float.isFinite(n.floatValue())) rendered = n.floatValue() * modeOffset;
+                } catch (Throwable ignored2) {}
+                extra.addProperty("createRunning", running);
+                extra.addProperty("createRunningTicks", runningTicks);
+                extra.addProperty("createPrevTicks", prevTicks);
+                extra.addProperty("createTickSpeed", tickSpeed);
+                extra.addProperty("createHeadMode", round3(modeOffset));
+                extra.addProperty("createHeadOffset", round3(rendered));
+            }
+        } catch (Throwable ignored) {}
+
+        // Mechanical Mixer working animation: head bob offset + head rotation speed.
+        try {
+            Method offsetM = be.getClass().getMethod("getRenderedHeadOffset", float.class);
+            Method spinM = be.getClass().getMethod("getRenderedHeadRotationSpeed", float.class);
+            Object offObj = offsetM.invoke(be, 0f);
+            Object spdObj = spinM.invoke(be, 0f);
+            if (offObj instanceof Number off && spdObj instanceof Number spin) {
+                extra.addProperty("createRunning", readFieldBool(be, "running"));
+                extra.addProperty("createRunningTicks", readFieldInt(be, "runningTicks"));
+                extra.addProperty("createHeadOffset", round3(off.floatValue()));
+                extra.addProperty("createHeadSpeed", round3(spin.floatValue()));
+            }
+        } catch (Throwable ignored) {}
+        return extra;
+    }
+
+    private static boolean readFieldBool(Object obj, String name) {
+        try {
+            Object v = obj.getClass().getField(name).get(obj);
+            return v instanceof Boolean b && b;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static int readFieldInt(Object obj, String name) {
+        try {
+            Object v = obj.getClass().getField(name).get(obj);
+            return v instanceof Number n ? n.intValue() : 0;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static double round3(double v) {
+        return Math.round(v * 1000.0) / 1000.0;
+    }
+
+    private boolean isAe2CableBus(BlockEntity be) {
+        return be != null && be.getClass().getName().endsWith(".CableBusBlockEntity");
+    }
+
+    private String classifyCableBusPartKind(String partCls, String itemId) {
+        String s = (partCls + " " + itemId).toLowerCase();
+        if (s.contains("terminal") || s.contains("monitor")) return "panel";
+        if (s.contains("pattern_provider") || s.contains("interface") || s.contains("plane")) return "plate";
+        if (s.contains("bus")) return "bus";
+        if (s.contains("p2p")) return "p2p";
+        if (s.contains("fiber") || s.contains("anchor")) return "fiber";
+        return "panel";
+    }
+
+    private JsonObject buildCableBusExtra(BlockEntity be) {
+        JsonObject cb = new JsonObject();
+        try {
+            Method getPart = be.getClass().getMethod("getPart", Direction.class);
+            Object center = getPart.invoke(be, new Object[] { null });
+            if (center != null) {
+                try {
+                    Object pi = center.getClass().getMethod("getPartItem").invoke(center);
+                    if (pi != null) {
+                        Object itemObj = pi.getClass().getMethod("asItem").invoke(pi);
+                        if (itemObj instanceof Item it) {
+                            cb.addProperty("cableItem", BuiltInRegistries.ITEM.getKey(it).toString());
+                        }
+                    }
+                } catch (Throwable ignored) {}
+                try {
+                    Object ct = center.getClass().getMethod("getCableConnectionType").invoke(center);
+                    if (ct != null) cb.addProperty("cableType", ct.toString());
+                } catch (Throwable ignored) {}
+                JsonArray conns = new JsonArray();
+                try {
+                    Method isConn = center.getClass().getMethod("isConnected", Direction.class);
+                    for (Direction d : Direction.values()) {
+                        if (Boolean.TRUE.equals(isConn.invoke(center, d))) {
+                            conns.add(d.getName());
+                        }
+                    }
+                } catch (Throwable ignored) {}
+                cb.add("connections", conns);
+            }
+            try {
+                Object color = be.getClass().getMethod("getColor").invoke(be);
+                if (color != null) {
+                    int medium = color.getClass().getField("mediumVariant").getInt(color);
+                    cb.addProperty("colorHex", String.format("#%06x", medium & 0xFFFFFF));
+                    cb.addProperty("colorName", color.toString());
+                }
+            } catch (Throwable ignored) {}
+
+            JsonObject partsObj = new JsonObject();
+            for (Direction d : Direction.values()) {
+                Object part = getPart.invoke(be, d);
+                if (part == null) continue;
+                JsonObject po = new JsonObject();
+                String itemId = "";
+                try {
+                    Object pi = part.getClass().getMethod("getPartItem").invoke(part);
+                    if (pi != null) {
+                        Object itemObj = pi.getClass().getMethod("asItem").invoke(pi);
+                        if (itemObj instanceof Item it) {
+                            itemId = BuiltInRegistries.ITEM.getKey(it).toString();
+                        }
+                    }
+                } catch (Throwable ignored) {}
+                po.addProperty("itemId", itemId);
+                po.addProperty("kind", classifyCableBusPartKind(part.getClass().getName(), itemId));
+                boolean online = false;
+                try {
+                    Object act = part.getClass().getMethod("isActive").invoke(part);
+                    if (Boolean.TRUE.equals(act)) online = true;
+                } catch (Throwable ignored) {
+                    try {
+                        Object pow = part.getClass().getMethod("isPowered").invoke(part);
+                        if (Boolean.TRUE.equals(pow)) online = true;
+                    } catch (Throwable ignored2) {}
+                }
+                po.addProperty("online", online);
+                int spin = 0;
+                try {
+                    Object sp = part.getClass().getMethod("getSpin").invoke(part);
+                    if (sp instanceof Number n) spin = n.intValue();
+                } catch (Throwable ignored) {}
+                po.addProperty("spin", spin);
+                partsObj.add(d.getName(), po);
+            }
+            cb.add("parts", partsObj);
+        } catch (Throwable ignored) {}
+        JsonObject extra = new JsonObject();
+        extra.add("cableBus", cb);
+        return extra;
+    }
+
+    private String computeTrackedAnimKey(BlockState state, BlockEntity be) {
+        if (isOritechEntity(be)) {
+            return "ori|" + computeOritechAnimKey(state, be);
+        }
+        if (isCreateKineticEntity(be)) {
+            JsonObject extra = buildCreateExtra(state, be);
+            double spd = extra.has("createSpeed") ? extra.get("createSpeed").getAsDouble() : 0;
+            String ax = extra.has("createAxis") ? extra.get("createAxis").getAsString() : "y";
+            String ov = extra.has("overStressed") ? String.valueOf(extra.get("overStressed").getAsBoolean()) : "false";
+            String src = extra.has("createSource") ? extra.get("createSource").getAsString() : "";
+            String run = extra.has("createRunning") ? String.valueOf(extra.get("createRunning").getAsBoolean()) : "";
+            String rt = extra.has("createRunningTicks") ? String.valueOf(extra.get("createRunningTicks").getAsInt()) : "";
+            String pt = extra.has("createPrevTicks") ? String.valueOf(extra.get("createPrevTicks").getAsInt()) : "";
+            String ho = extra.has("createHeadOffset") ? String.valueOf(extra.get("createHeadOffset").getAsDouble()) : "";
+            String hs = extra.has("createHeadSpeed") ? String.valueOf(extra.get("createHeadSpeed").getAsDouble()) : "";
+            String ts = extra.has("createTickSpeed") ? String.valueOf(extra.get("createTickSpeed").getAsInt()) : "";
+            String hm = extra.has("createHeadMode") ? String.valueOf(extra.get("createHeadMode").getAsDouble()) : "";
+            return "crt|" + spd + "|" + ax + "|" + ov + "|" + src + "|" + run + "|" + rt + "|" + pt + "|" + ho + "|" + hs + "|" + ts + "|" + hm;
+        }
+        if (isAe2Inscriber(be)) {
+            JsonObject extra = buildInscriberExtra(state, be);
+            return "ins|"
+                + (extra.has("inscriberSmash") ? extra.get("inscriberSmash").getAsBoolean() : false) + "|"
+                + (extra.has("inscriberTop") ? extra.get("inscriberTop").getAsString() : "") + "|"
+                + (extra.has("inscriberBottom") ? extra.get("inscriberBottom").getAsString() : "") + "|"
+                + (extra.has("inscriberMiddle") ? extra.get("inscriberMiddle").getAsString() : "") + "|"
+                + (extra.has("inscriberOutput") ? extra.get("inscriberOutput").getAsString() : "");
+        }
+        if (isAe2CableBus(be)) {
+            return "cb|" + buildCableBusExtra(be).toString();
+        }
+        return "";
+    }
+
+    private Boolean readBoolProp(BlockState state, String name) {
+        for (Property<?> prop : state.getProperties()) {
+            if (prop.getName().equals(name)) {
+                Object val = state.getValue(prop);
+                if (val instanceof Boolean b) return b;
+                String s = val.toString().toLowerCase();
+                if ("true".equals(s)) return true;
+                if ("false".equals(s)) return false;
+            }
+        }
+        return null;
+    }
+
+    private String readDirProp(BlockState state) {
+        for (String target : List.of("facing", "horizontal_facing", "target_direction")) {
+            for (Property<?> prop : state.getProperties()) {
+                if (prop.getName().equals(target)) {
+                    return state.getValue(prop).toString().toLowerCase();
+                }
+            }
+        }
+        return null;
+    }
+
+    private JsonObject buildOritechExtra(BlockState state, BlockEntity be) {
+        JsonObject extra = new JsonObject();
+        Boolean assembled = readBoolProp(state, "assembled");
+        if (assembled != null) extra.addProperty("assembled", assembled);
+        Boolean open = readBoolProp(state, "open");
+        if (open != null) extra.addProperty("open", open);
+
+        String facing = null;
+        for (String mName : List.of("getFacingForMultiblock", "getFacing")) {
+            try {
+                Method m = be.getClass().getMethod(mName);
+                Object res = m.invoke(be);
+                if (res != null) {
+                    facing = res.toString().toLowerCase();
+                    break;
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (facing == null) facing = readDirProp(state);
+        if (facing != null && !facing.isBlank()) extra.addProperty("facing", facing);
+
+        boolean working = false;
+        try {
+            Method m = be.getClass().getMethod("isActivelyWorking");
+            Object res = m.invoke(be);
+            if (res instanceof Boolean b) working = b;
+        } catch (Throwable ignored) {}
+        if (!working) {
+            try {
+                Method m = be.getClass().getMethod("getProgress");
+                Object res = m.invoke(be);
+                if (res instanceof Number n && n.doubleValue() > 0) working = true;
+            } catch (Throwable ignored) {}
+        }
+        extra.addProperty("working", working);
+
+        double animSpeed = 1.0;
+        try {
+            Method m = be.getClass().getMethod("getAnimationSpeed");
+            Object res = m.invoke(be);
+            if (res instanceof Number n && Double.isFinite(n.doubleValue()) && n.doubleValue() > 0) {
+                animSpeed = n.doubleValue();
+            }
+        } catch (Throwable ignored) {}
+        extra.addProperty("animSpeed", animSpeed);
+
+        return extra;
+    }
+
+    private String computeOritechAnimKey(BlockState state, BlockEntity be) {
+        JsonObject extra = buildOritechExtra(state, be);
+        String a = extra.has("assembled") ? String.valueOf(extra.get("assembled").getAsBoolean()) : "";
+        String w = extra.has("working") ? String.valueOf(extra.get("working").getAsBoolean()) : "";
+        String o = extra.has("open") ? String.valueOf(extra.get("open").getAsBoolean()) : "";
+        String f = extra.has("facing") ? extra.get("facing").getAsString() : "";
+        return a + "|" + w + "|" + o + "|" + f;
+    }
+
+    private JsonObject summarizeBlockEntity(ServerLevel level, BlockEntity be) {
+        JsonObject out = new JsonObject();
+        ResourceLocation typeKey = BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(be.getType());
+        out.addProperty("type", typeKey != null ? typeKey.toString() : be.getClass().getSimpleName());
+        try {
+            CompoundTag tag = be.saveWithoutMetadata(level.registryAccess());
+            if (tag.contains("CustomName")) {
+                out.addProperty("customName", tag.getString("CustomName"));
+            }
+            if (tag.contains("Energy")) {
+                JsonObject energy = new JsonObject();
+                energy.addProperty("stored", tag.getInt("Energy"));
+                energy.addProperty("capacity", tag.contains("MaxEnergy") ? tag.getInt("MaxEnergy") : 100000);
+                energy.addProperty("unit", "FE");
+                out.add("energy", energy);
+            }
+        } catch (Exception ignored) {}
+        if (containerService != null && containerService.isItemDisplayHost(level, be)) {
+            ItemStack stack = containerService.readDisplayedStack(level, be);
+            if (stack != null && !stack.isEmpty()) {
+                out.addProperty("heldItem", BuiltInRegistries.ITEM.getKey(stack.getItem()).toString());
+                out.addProperty("heldCount", stack.getCount());
+            }
+        }
+        addCreateFilter(be, out);
+        if (isOritechEntity(be)) {
+            BlockPos pos = be.getBlockPos();
+            BlockState st = level.getBlockState(pos);
+            JsonObject extra = buildOritechExtra(st, be);
+            if (!extra.isEmpty()) {
+                out.add("extra", extra);
+            }
+            ViewportState vp = currentViewport(false);
+            if (vp != null && vp.trackedAnimBeStates.size() < 512) {
+                vp.trackedAnimBeStates.put(pos.immutable(), computeTrackedAnimKey(st, be));
+            }
+        } else if (isCreateKineticEntity(be)) {
+            BlockPos pos = be.getBlockPos();
+            BlockState st = level.getBlockState(pos);
+            JsonObject extra = buildCreateExtra(st, be);
+            if (!extra.isEmpty()) {
+                out.add("extra", extra);
+            }
+            ViewportState vp = currentViewport(false);
+            if (vp != null && vp.trackedAnimBeStates.size() < 512) {
+                vp.trackedAnimBeStates.put(pos.immutable(), computeTrackedAnimKey(st, be));
+            }
+        } else if (isAe2Inscriber(be)) {
+            BlockPos pos = be.getBlockPos();
+            BlockState st = level.getBlockState(pos);
+            JsonObject extra = buildInscriberExtra(st, be);
+            if (!extra.isEmpty()) {
+                out.add("extra", extra);
+            }
+            ViewportState vp = currentViewport(false);
+            if (vp != null && vp.trackedAnimBeStates.size() < 512) {
+                vp.trackedAnimBeStates.put(pos.immutable(), computeTrackedAnimKey(st, be));
+            }
+        } else if (isAe2CableBus(be)) {
+            BlockPos pos = be.getBlockPos();
+            BlockState st = level.getBlockState(pos);
+            JsonObject extra = buildCableBusExtra(be);
+            if (!extra.isEmpty()) {
+                out.add("extra", extra);
+            }
+            ViewportState vp = currentViewport(false);
+            if (vp != null && vp.trackedAnimBeStates.size() < 512) {
+                vp.trackedAnimBeStates.put(pos.immutable(), computeTrackedAnimKey(st, be));
+            }
+        }
+        return out;
+    }
+}

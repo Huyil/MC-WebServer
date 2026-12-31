@@ -1,0 +1,24 @@
+{
+  "name": "@wmp/assets",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "extract": "tsx src/extract.ts",
+    "extract:sounds": "tsx src/extract-sounds.ts",
+    "extract:gecko": "tsx src/extract-gecko.ts",
+    "extract:obj": "tsx src/extract-obj.ts",
+    "extract:entities": "tsx src/extract-entities.ts",
+    "extract:quests": "tsx src/extract-quests.ts",
+    "extract:gui": "tsx src/extract-gui.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "sharp": "^0.34.3",
+    "yauzl": "^3.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/yauzl": "^2.10.3"
+  }
+}

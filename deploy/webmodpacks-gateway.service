@@ -1,0 +1,23 @@
+[Unit]
+Description=Web Modpacks Cloud Gateway (mc.huyil.cn)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=wmp
+Group=wmp
+WorkingDirectory=/opt/web-modpacks
+EnvironmentFile=/opt/web-modpacks/deploy/.env.production
+ExecStart=/usr/bin/node --import tsx apps/gateway/src/index.ts
+Restart=always
+RestartSec=3
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/opt/web-modpacks
+
+[Install]
+WantedBy=multi-user.target
