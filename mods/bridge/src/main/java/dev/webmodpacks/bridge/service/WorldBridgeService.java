@@ -1753,13 +1753,55 @@ public class WorldBridgeService {
             }
             // Clicking any other face opens the ME Chest cell bay slot GUI!
         }
+        Direction menuFace = hitFace;
+        boolean clickedCenterCable = false;
         if (blockId.equals("ae2:cable_bus")) {
             BlockEntity busBe = level.getBlockEntity(pos);
             if (busBe != null) {
                 try {
                     Method getPart = busBe.getClass().getMethod("getPart", Direction.class);
-                    Object part = getPart.invoke(busBe, hitFace);
-                    if (part != null) {
+                    Object part = null;
+                    Direction resolvedSide = null;
+                    if (params.has("partSide") && !params.get("partSide").isJsonNull()) {
+                        Direction reqSide = Direction.byName(params.get("partSide").getAsString());
+                        if (reqSide != null) {
+                            Object p = getPart.invoke(busBe, reqSide);
+                            if (p != null) {
+                                part = p;
+                                resolvedSide = reqSide;
+                            }
+                        }
+                    }
+                    if (part == null) {
+                        try {
+                            Vec3 localHit = earlyHit.getLocation().subtract(pos.getX(), pos.getY(), pos.getZ());
+                            Object selected = busBe.getClass().getMethod("selectPartLocal", Vec3.class).invoke(busBe, localHit);
+                            if (selected != null) {
+                                Object sp = selected.getClass().getField("part").get(selected);
+                                Object ss = selected.getClass().getField("side").get(selected);
+                                if (sp != null) {
+                                    part = sp;
+                                    resolvedSide = (ss instanceof Direction d) ? d : null;
+                                    if (resolvedSide == null) {
+                                        clickedCenterCable = true;
+                                    }
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                    if (part == null && !clickedCenterCable && hitFace != null) {
+                        Object p = getPart.invoke(busBe, hitFace);
+                        if (p != null) {
+                            part = p;
+                            resolvedSide = hitFace;
+                        }
+                    }
+                    if (resolvedSide != null) {
+                        menuFace = resolvedSide;
+                    } else if (clickedCenterCable) {
+                        menuFace = null;
+                    }
+                    if (part != null && resolvedSide != null) {
                         String pCls = part.getClass().getName();
                         if (pCls.contains("PatternAccess")) {
                             sctx.hasAe2Pos = true;
@@ -1769,7 +1811,7 @@ public class WorldBridgeService {
                             sctx.ae2Dimension = level.dimension().location().toString();
                             sctx.ae2DirectTerminal = true;
                             out.addProperty("action", "open_ae2_pattern_access");
-                            out.addProperty("message", "Opened AE2 Pattern Access Terminal (" + hitFace.getName() + ")");
+                            out.addProperty("message", "Opened AE2 Pattern Access Terminal (" + resolvedSide.getName() + ")");
                             return out;
                         }
                         if (pCls.contains("PatternEncoding")) {
@@ -1782,7 +1824,7 @@ public class WorldBridgeService {
                             out.addProperty("action", "open_ae2");
                             out.addProperty("hasCraftingGrid", true);
                             out.addProperty("initialMode", "crafting_pattern");
-                            out.addProperty("message", "Opened AE2 Pattern Encoding Terminal (" + hitFace.getName() + ")");
+                            out.addProperty("message", "Opened AE2 Pattern Encoding Terminal (" + resolvedSide.getName() + ")");
                             return out;
                         }
                         if (pCls.contains("Terminal")) {
@@ -1795,7 +1837,7 @@ public class WorldBridgeService {
                             out.addProperty("action", "open_ae2");
                             out.addProperty("hasCraftingGrid", true);
                             out.addProperty("initialMode", "craft");
-                            out.addProperty("message", "Opened AE2 " + part.getClass().getSimpleName() + " (" + hitFace.getName() + ")");
+                            out.addProperty("message", "Opened AE2 " + part.getClass().getSimpleName() + " (" + resolvedSide.getName() + ")");
                             return out;
                         }
                     }
@@ -1930,19 +1972,21 @@ public class WorldBridgeService {
 
         boolean isProxyMode = "proxy".equals(sctx.executionMode);
         boolean openMenu = false;
-        if (containerService != null) {
+        if (containerService != null && !clickedCenterCable) {
             if (menuOpenedByBlock) {
-                openMenu = containerService.canBuildMenu(level, pos, hitFace);
-            } else if (isProxyMode && !shiftDown && containerService.hasRealGui(level, pos, hitFace)) {
+                openMenu = containerService.canBuildMenu(level, pos, menuFace);
+            } else if (isProxyMode && !shiftDown && containerService.hasRealGui(level, pos, menuFace)) {
                 openMenu = true;
-            } else if (!consumed && !shiftDown && containerService.isExplicitWebGui(level, pos, hitFace)) {
+            } else if (!shiftDown && blockId.equals("ae2:cable_bus") && menuFace != null && containerService.isExplicitWebGui(level, pos, menuFace)) {
+                openMenu = true;
+            } else if (!consumed && !shiftDown && containerService.isExplicitWebGui(level, pos, menuFace)) {
                 openMenu = true;
             }
         }
         if (openMenu) {
             out.addProperty("action", "open_menu");
             out.addProperty("message", "Opened machine GUI: " + blockId);
-            out.add("menu", containerService.buildMenuState(level, pos, hitFace));
+            out.add("menu", containerService.buildMenuState(level, pos, menuFace));
         } else {
             out.addProperty("action", (consumed || itemDisplay || menuOpenedByBlock) ? "interacted" : "none");
             out.addProperty("message", "Interacted with " + blockId + " (" + resultName + ")");
@@ -2805,6 +2849,9 @@ public class WorldBridgeService {
         if ("fluid".equals(shape)) return obj;
         String id = obj.has("id") ? obj.get("id").getAsString() : "";
         if ("minecraft:air".equals(id) || "minecraft:cave_air".equals(id) || "minecraft:void_air".equals(id)) return obj;
+        // AE2 cable_bus shares one BlockState across all cables/buses while its VoxelShape depends
+        // entirely on per-position BlockEntity parts; never bake one position's boxes into the palette.
+        if ("ae2:cable_bus".equals(id)) return obj;
         try {
             VoxelShape vs = state.getShape(level, pos, CollisionContext.empty());
             if (vs == null) return obj;

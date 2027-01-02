@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { MachineMenuState, MachineSlot } from '@wmp/protocol';
+import type { BlockFace, MachineMenuState, MachineSlot } from '@wmp/protocol';
 import { useGameStore, type OpenMachineWindow } from '../store/gameStore';
 import { getLocalizedNameFromMap } from '../lib/i18n';
 import { clientAssets } from '../lib/assets';
@@ -35,14 +35,64 @@ const ROLE_LABEL: Record<NonNullable<MachineSlot['role']>, string> = {
   energy: '充放电',
   extra: '辅料',
   cell: '硬盘槽',
+  filter: '过滤',
+};
+
+const AE2_FACE_ZH: Record<string, string> = {
+  north: '北面',
+  south: '南面',
+  east: '东面',
+  west: '西面',
+  up: '顶面',
+  down: '底面',
+};
+
+const AE2_SETTING_LABELS: Record<string, string> = {
+  redstone_controlled: '红石控制',
+  fuzzy_mode: '模糊匹配',
+  craft_only: '合成模式',
+  scheduling_mode: '调度模式',
+  access: '存取权限',
+  storage_filter: '过滤模式',
+  filter_on_extract: '提取过滤',
+  blocking_mode: '阻挡模式',
+  lock_crafting_mode: '锁定合成',
+  operation_mode: '工作模式',
+  fullness_mode: '满载模式',
+};
+
+const AE2_VALUE_LABELS: Record<string, string> = {
+  IGNORE: '始终工作',
+  HIGH_SIGNAL: '高电平激活',
+  LOW_SIGNAL: '低电平激活',
+  SIGNAL_PULSE: '红石脉冲',
+  IGNORE_ALL: '忽略耐久/NBT',
+  PERCENT_99: '99% 匹配',
+  PERCENT_75: '75% 匹配',
+  PERCENT_50: '50% 匹配',
+  PERCENT_25: '25% 匹配',
+  SHARE: '严格匹配',
+  YES: '开启',
+  NO: '关闭',
+  DEFAULT: '顺序轮询',
+  ROUNDROBIN: '均匀轮询',
+  RANDOM: '随机',
+  READ_WRITE: '读写',
+  READ: '只读',
+  WRITE: '只写',
+  NO_ACCESS: '禁用',
+  EXTRACTABLE_ONLY: '仅可提取',
+  NONE: '全部',
 };
 
 function Ae2PriorityControl({
   pos,
+  face,
   width,
   scale,
 }: {
   pos: { x: number; y: number; z: number };
+  face?: BlockFace;
   width: number;
   scale: number;
 }) {
@@ -57,7 +107,7 @@ function Ae2PriorityControl({
 
   const load = async () => {
     try {
-      const res = await getAe2Priority({ x, y, z });
+      const res = await getAe2Priority({ x, y, z, ...(face ? { face } : {}) });
       if (res.ok) {
         setCurrent(res.priority);
         setValue(String(res.priority));
@@ -78,7 +128,7 @@ function Ae2PriorityControl({
     }
     setBusy(true);
     try {
-      const res = await setAe2Priority({ x, y, z }, parsed);
+      const res = await setAe2Priority({ x, y, z, ...(face ? { face } : {}) }, parsed);
       if (res.ok) {
         const next = res.priority ?? parsed;
         setCurrent(next);
@@ -218,6 +268,17 @@ function MachineFloatingItem({ win }: { win: OpenMachineWindow }) {
   }, [win.id, machine.pos.x, machine.pos.y, machine.pos.z, machine.face, updateMachineMenu]);
 
   const applySlotDrop = (payload: DragItemPayload, slotIndex?: number) => {
+    const targetSlot = slotIndex !== undefined ? machine.slots.find((s) => s.index === slotIndex) : undefined;
+    if (targetSlot?.role === 'filter') {
+      if (targetSlot.locked || !payload.itemId) return;
+      void machineAction({
+        machineId: win.id,
+        action: 'ae2_config_set',
+        slotIndex: targetSlot.index,
+        itemId: payload.itemId,
+      });
+      return;
+    }
     const curPlayer = useGameStore.getState().player;
     if (!curPlayer) return;
     if ((payload.source === 'inventory' || payload.source === 'hotbar') && payload.itemId) {
@@ -447,6 +508,265 @@ function MachineFloatingItem({ win }: { win: OpenMachineWindow }) {
   };
 
   const emptyCount = machine.slots.filter((s) => !s.item).length;
+
+  // Dedicated AE2 Cable Bus Part GUI (Export Bus, Import Bus, Storage Bus, Interface Part, etc.)
+  if (machine.ae2Part) {
+    const ae2Part = machine.ae2Part;
+    const filterSlots = machine.slots.filter((s) => s.role === 'filter');
+    const storageSlots = machine.slots.filter((s) => s.role === 'storage');
+    const upgradeSlots = machine.slots.filter((s) => s.role === 'upgrade');
+    const partIconId = ae2Part.partItemId || machine.blockId;
+    const sideLabel = ae2Part.side ? (AE2_FACE_ZH[ae2Part.side] ?? ae2Part.side) : '';
+    const filledFilterCount = filterSlots.filter((s) => !s.locked && s.item).length;
+
+    return (
+      <FloatingWindow
+        windowId={win.id}
+        x={win.x}
+        y={win.y}
+        zIndex={win.zIndex}
+        width={540}
+        onClose={() => closeMachine(win.id)}
+        title={
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+            <ItemBadge id={partIconId} size={22} disableTooltip />
+            <span>{labelOf(partIconId, machine.title)}</span>
+            {sideLabel && <span className="tag-chip">{sideLabel}</span>}
+          </span>
+        }
+        subtitle={`(${machine.pos.x}, ${machine.pos.y}, ${machine.pos.z}) · 拖入物品或从 JEI 拖入配置过滤，点击已设过滤清空`}
+      >
+        <div className="ae2-bus-panel">
+          {(ae2Part.settings && ae2Part.settings.length > 0) || ae2Part.hasPriority ? (
+            <div className="ae2-bus-settings-bar">
+              {(ae2Part.settings ?? []).map((st) => {
+                const keyZh = AE2_SETTING_LABELS[st.key] ?? st.key;
+                const valZh = AE2_VALUE_LABELS[st.value] ?? st.value;
+                return (
+                  <button
+                    key={st.key}
+                    type="button"
+                    className="ae2-bus-setting-btn"
+                    title={`点击切换「${keyZh}」(${st.options.map((o) => AE2_VALUE_LABELS[o] ?? o).join(' / ')})`}
+                    onClick={() => {
+                      void machineAction({ machineId: win.id, action: 'ae2_setting_cycle', settingKey: st.key });
+                    }}
+                  >
+                    <span className="ae2-bus-setting-k">{keyZh}</span>
+                    <span className="ae2-bus-setting-v">{valZh}</span>
+                  </button>
+                );
+              })}
+              {ae2Part.hasPriority && (
+                <div className="ae2-bus-prio-wrap">
+                  <Ae2PriorityControl pos={machine.pos} face={ae2Part.side ?? machine.face} width={172} scale={1.35} />
+                </div>
+              )}
+            </div>
+          ) : null}
+
+          <div className="ae2-bus-body">
+            <div className="ae2-bus-main">
+              {filterSlots.length > 0 && (
+                <>
+                  <div className="ae2-bus-sec-head">
+                    <span>
+                      过滤配置（已解锁 {ae2Part.availableConfigSlots} / {ae2Part.totalConfigSlots}）
+                    </span>
+                    <button
+                      type="button"
+                      className="mini-btn"
+                      disabled={filledFilterCount === 0}
+                      onClick={() => void machineAction({ machineId: win.id, action: 'ae2_config_clear_all' })}
+                    >
+                      清空过滤
+                    </button>
+                  </div>
+                  <div className="ae2-bus-filter-grid">
+                    {filterSlots.map((slot) => {
+                      const zoneId = `machine-slot:${win.id}:${slot.index}`;
+                      const isOver = dragOverSlot === slot.index || hoveredZone === zoneId;
+                      const locked = Boolean(slot.locked);
+                      return (
+                        <button
+                          key={slot.index}
+                          type="button"
+                          data-drop-zone={locked ? undefined : zoneId}
+                          className={`inv-slot ae2-bus-slot ${locked ? 'is-locked' : ''} ${isOver ? 'drag-over' : ''}`}
+                          onDragOver={(e) => {
+                            if (locked) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            e.dataTransfer.dropEffect = 'copy';
+                            if (dragOverSlot !== slot.index) setDragOverSlot(slot.index);
+                          }}
+                          onDragLeave={() => {
+                            if (dragOverSlot === slot.index) setDragOverSlot(null);
+                          }}
+                          onDrop={(e) => {
+                            if (locked) return;
+                            handleDropOnMachineSlot(e, slot.index);
+                          }}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            if (locked || !slot.item) return;
+                            void machineAction({ machineId: win.id, action: 'ae2_config_set', slotIndex: slot.index, itemId: null });
+                          }}
+                          onClick={() => {
+                            if (locked) return;
+                            if (slot.item) {
+                              void machineAction({ machineId: win.id, action: 'ae2_config_set', slotIndex: slot.index, itemId: null });
+                            } else {
+                              const heldId = player.hotbar[player.selectedHotbar];
+                              if (heldId) {
+                                void machineAction({ machineId: win.id, action: 'ae2_config_set', slotIndex: slot.index, itemId: heldId });
+                              }
+                            }
+                          }}
+                          onMouseEnter={(e) => {
+                            if (locked) {
+                              showTextTooltip({
+                                title: `未解锁过滤槽 #${slot.index + 1}`,
+                                lines: ['在右侧升级槽安装「容量卡」可额外解锁 9 个过滤槽'],
+                                x: e.clientX,
+                                y: e.clientY,
+                              });
+                            } else if (slot.item) {
+                              showItemTooltip({
+                                itemId: slot.item.id,
+                                hint: `[过滤槽 #${slot.index + 1}] 点击或右键清除 · 拖入新物品可替换（不消耗物品）`,
+                                x: e.clientX,
+                                y: e.clientY,
+                              });
+                            } else {
+                              showTextTooltip({
+                                title: `空过滤槽 #${slot.index + 1}`,
+                                lines: ['从背包、JEI 或 AE 终端拖入物品，或点击填入当前快捷栏物品'],
+                                x: e.clientX,
+                                y: e.clientY,
+                              });
+                            }
+                          }}
+                          onMouseMove={(e) => moveItemTooltip(e.clientX, e.clientY)}
+                          onMouseLeave={hideItemTooltip}
+                        >
+                          {locked ? (
+                            <span className="ae2-bus-lock" aria-label="未解锁">🔒</span>
+                          ) : slot.item ? (
+                            <ItemBadge id={slot.item.id} stack={slot.item} size={28} disableTooltip />
+                          ) : (
+                            <span className="muted" style={{ fontSize: 9 }}>#{slot.index + 1}</span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+
+              {storageSlots.length > 0 && (
+                <>
+                  <div className="ae2-bus-sec-head" style={{ marginTop: 8 }}>
+                    <span>部件存储 / 样板槽</span>
+                  </div>
+                  <div className="ae2-bus-filter-grid">
+                    {storageSlots.map((slot) => renderSlotBtn(slot, false))}
+                  </div>
+                </>
+              )}
+            </div>
+
+            {upgradeSlots.length > 0 && (
+              <div className="ae2-bus-upgrades">
+                <div className="ae2-bus-sec-head">
+                  <span>升级卡</span>
+                </div>
+                <div className="ae2-bus-upgrade-col">
+                  {upgradeSlots.map((slot, uIdx) => {
+                    const zoneId = `machine-slot:${win.id}:${slot.index}`;
+                    const isOver = dragOverSlot === slot.index || hoveredZone === zoneId;
+                    const slotPayload: DragItemPayload | null = slot.item
+                      ? {
+                          source: 'machine',
+                          slotIndex: slot.index,
+                          itemId: slot.item.id,
+                          machineId: win.id,
+                          srcPos: machine.pos,
+                        }
+                      : null;
+                    return (
+                      <button
+                        key={slot.index}
+                        type="button"
+                        data-drop-zone={zoneId}
+                        className={`inv-slot mek-slot role-upgrade ${isOver ? 'drag-over' : ''}`}
+                        onPointerDown={(e) => {
+                          if (slotPayload) beginItemPointerDrag(e, slotPayload);
+                        }}
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          e.dataTransfer.dropEffect = 'move';
+                          if (dragOverSlot !== slot.index) setDragOverSlot(slot.index);
+                        }}
+                        onDragLeave={() => {
+                          if (dragOverSlot === slot.index) setDragOverSlot(null);
+                        }}
+                        onDrop={(e) => handleDropOnMachineSlot(e, slot.index)}
+                        onClick={() => {
+                          if (slot.item) {
+                            void transferMachine({ machineId: win.id, direction: 'to_player', slotIndex: slot.index, amount: 1 });
+                          } else {
+                            const heldId = player.hotbar[player.selectedHotbar];
+                            if (heldId && (player.inventory[heldId] ?? 0) > 0) {
+                              void transferMachine({
+                                machineId: win.id,
+                                direction: 'to_machine',
+                                itemId: heldId,
+                                amount: 1,
+                                playerSlot: player.selectedHotbar,
+                                slotIndex: slot.index,
+                              });
+                            }
+                          }
+                        }}
+                        onMouseEnter={(e) => {
+                          if (slot.item) {
+                            showItemTooltip({
+                              itemId: slot.item.id,
+                              count: slot.item.count,
+                              hint: `[升级槽 #${uIdx + 1}] 点击或拖回背包卸载升级卡`,
+                              x: e.clientX,
+                              y: e.clientY,
+                            });
+                          } else {
+                            showTextTooltip({
+                              title: `AE2 升级槽 #${uIdx + 1}`,
+                              lines: ['拖入升级卡（容量卡/加速卡/合成卡/红石卡/模糊卡）或点击放入当前快捷栏升级卡'],
+                              x: e.clientX,
+                              y: e.clientY,
+                            });
+                          }
+                        }}
+                        onMouseMove={(e) => moveItemTooltip(e.clientX, e.clientY)}
+                        onMouseLeave={hideItemTooltip}
+                      >
+                        {slot.item ? (
+                          <ItemBadge id={slot.item.id} stack={slot.item} size={28} disableTooltip />
+                        ) : (
+                          <span className="muted" style={{ fontSize: 9 }}>升级</span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </FloatingWindow>
+    );
+  }
 
   const vanillaLayout = (() => {
     if (uiRenderMode !== 'vanilla') return null;

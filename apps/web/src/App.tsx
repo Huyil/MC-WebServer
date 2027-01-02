@@ -39,6 +39,7 @@ export function App() {
   const activeServer = useGameStore((s) => s.activeServer);
   const player = useGameStore((s) => s.player);
   const jade = useGameStore((s) => s.jade);
+  const hoverPart = useGameStore((s) => s.hoverPart);
   const itemMap = useGameStore((s) => s.itemMap);
   const ui = useGameStore((s) => s.ui);
   const enteredWorld = useGameStore((s) => s.enteredWorld);
@@ -330,38 +331,104 @@ export function App() {
             <StatusHud />
             <PlayerControlHud />
 
-            {jade && (
-              <div className="jade-hud">
-                <ItemBadge id={jade.state.id} size={32} />
-                <div className="jade-body">
-                  <div className="jade-title">
-                    {jade.nameZh || getLocalizedNameFromMap(jade.state.id, itemMap, jade.name)} <span className="jade-mod">[{jade.modName}]</span>
-                  </div>
-                  <div className="jade-sub">
-                    {jade.state.id} · ({jade.pos.x}, {jade.pos.y}, {jade.pos.z})
-                    {jade.state.waterlogged ? ' · 含水' : ''}
-                  </div>
-                  {jade.blockEntity && (
-                    <div className="jade-nbt">
-                      {jade.blockEntity.customName ? <span>「{jade.blockEntity.customName}」 </span> : null}
-                      {jade.blockEntity.energy ? (
-                        <span>
-                          能量 {formatCount(jade.blockEntity.energy.stored)}/{formatCount(jade.blockEntity.energy.capacity)}{' '}
-                          {jade.blockEntity.energy.unit ?? 'FE'}{' '}
-                        </span>
-                      ) : null}
-                      {jade.blockEntity.extra
-                        ? Object.entries(jade.blockEntity.extra).map(([k, v]) => (
-                            <span key={k} className="jade-kv">
-                              {k}: {String(v)}
-                            </span>
-                          ))
-                        : null}
+            {jade && (() => {
+              const isCableBus = jade.state.id === 'ae2:cable_bus';
+              const cb = isCableBus
+                ? (jade.blockEntity?.extra?.cableBus as
+                    | {
+                        cableItem?: string;
+                        cableType?: string;
+                        usedChannels?: number;
+                        powered?: boolean;
+                        parts?: Record<string, { itemId?: string; online?: boolean; powered?: boolean; hasChannel?: boolean }>;
+                      }
+                    | undefined)
+                : undefined;
+              const matchedHover =
+                isCableBus &&
+                hoverPart &&
+                hoverPart.x === jade.pos.x &&
+                hoverPart.y === jade.pos.y &&
+                hoverPart.z === jade.pos.z
+                  ? hoverPart
+                  : null;
+              const partOnSide = matchedHover?.side ? cb?.parts?.[matchedHover.side] : undefined;
+              const fallbackPartEntry = !cb?.cableItem && cb?.parts ? Object.entries(cb.parts)[0] : undefined;
+              const displayId = isCableBus
+                ? (matchedHover?.itemId || partOnSide?.itemId || cb?.cableItem || fallbackPartEntry?.[1]?.itemId || jade.state.id)
+                : jade.state.id;
+              const displayTitle = isCableBus && displayId !== 'ae2:cable_bus'
+                ? getLocalizedNameFromMap(displayId, itemMap, jade.name)
+                : (jade.nameZh || getLocalizedNameFromMap(jade.state.id, itemMap, jade.name));
+              const maxChannels = (cb?.cableType ?? '').toUpperCase().includes('DENSE') ? 32 : 8;
+              const faceZhMap: Record<string, string> = {
+                north: '北',
+                south: '南',
+                east: '东',
+                west: '西',
+                up: '上',
+                down: '下',
+              };
+              const scalarExtras = jade.blockEntity?.extra
+                ? Object.entries(jade.blockEntity.extra).filter(([, v]) => v !== null && v !== undefined && typeof v !== 'object')
+                : [];
+              return (
+                <div className="jade-hud">
+                  <ItemBadge id={displayId} size={32} />
+                  <div className="jade-body">
+                    <div className="jade-title">
+                      {displayTitle} <span className="jade-mod">[{jade.modName}]</span>
                     </div>
-                  )}
+                    <div className="jade-sub">
+                      {displayId} · ({jade.pos.x}, {jade.pos.y}, {jade.pos.z})
+                      {matchedHover?.side ? ` · ${faceZhMap[matchedHover.side] ?? matchedHover.side}面` : ''}
+                      {jade.state.waterlogged ? ' · 含水' : ''}
+                    </div>
+                    {jade.blockEntity && (
+                      <div className="jade-nbt">
+                        {jade.blockEntity.customName ? <span>「{jade.blockEntity.customName}」 </span> : null}
+                        {jade.blockEntity.energy ? (
+                          <span>
+                            能量 {formatCount(jade.blockEntity.energy.stored)}/{formatCount(jade.blockEntity.energy.capacity)}{' '}
+                            {jade.blockEntity.energy.unit ?? 'FE'}{' '}
+                          </span>
+                        ) : null}
+                        {isCableBus && cb && (
+                          <>
+                            {partOnSide ? (
+                              <span className="jade-kv">
+                                状态: {partOnSide.hasChannel ? '设备在线' : partOnSide.powered ? '已供电（缺频道）' : '未供电'}
+                              </span>
+                            ) : (
+                              <>
+                                {cb.usedChannels !== undefined && (
+                                  <span className="jade-kv">
+                                    频道: {cb.usedChannels}/{maxChannels}
+                                  </span>
+                                )}
+                                <span className="jade-kv">{cb.powered ? '已供电' : '未供电'}</span>
+                              </>
+                            )}
+                            {cb.parts && Object.keys(cb.parts).length > 0 && !matchedHover?.side && (
+                              <span className="jade-kv">
+                                部件: {Object.entries(cb.parts)
+                                  .map(([side, p]) => `${faceZhMap[side] ?? side}:${getLocalizedNameFromMap(p.itemId ?? '', itemMap)}`)
+                                  .join(' / ')}
+                              </span>
+                            )}
+                          </>
+                        )}
+                        {scalarExtras.map(([k, v]) => (
+                          <span key={k} className="jade-kv">
+                            {k}: {String(v)}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
             <DropsWidget />
 

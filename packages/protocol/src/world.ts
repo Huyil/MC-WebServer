@@ -92,7 +92,30 @@ export interface MachineSlot {
   x: number;
   y: number;
   item: { id: string; count: number; pattern?: import('./player.ts').EncodedPatternInfo } | null;
-  role?: 'input' | 'output' | 'fuel' | 'upgrade' | 'storage' | 'energy' | 'extra' | 'cell';
+  role?: 'input' | 'output' | 'fuel' | 'upgrade' | 'storage' | 'energy' | 'extra' | 'cell' | 'filter';
+  /** True when a config/filter slot is locked (e.g. AE2 bus slot requiring a Capacity Card). */
+  locked?: boolean;
+}
+
+export interface Ae2PartSetting {
+  key: string;
+  value: string;
+  options: string[];
+}
+
+export interface Ae2PartGuiInfo {
+  /** Exact part item id (e.g. ae2:export_bus, ae2:import_bus, ae2:storage_bus). */
+  partItemId: string;
+  /** Part category (export_bus, import_bus, storage_bus, interface, pattern_provider, generic). */
+  partKind: string;
+  side?: BlockFace;
+  availableConfigSlots: number;
+  totalConfigSlots: number;
+  upgradeSlots: number;
+  hasPriority?: boolean;
+  /** True when config slots are ghost/filter slots (do not consume player items). */
+  configIsFilter?: boolean;
+  settings?: Ae2PartSetting[];
 }
 
 export interface MachineUpgradeInfo {
@@ -172,6 +195,8 @@ export interface MachineMenuState {
   mekRedstone?: MekRedstoneState;
   /** Mekanism multiblock structure state, stats, and controls */
   mekMultiblock?: MekMultiblockState;
+  /** AE2 cable-bus part metadata (Export/Import/Storage Bus, Interface, etc.) */
+  ae2Part?: Ae2PartGuiInfo;
 }
 
 export interface WorldSnapshot {

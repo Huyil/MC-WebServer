@@ -15,7 +15,7 @@ import { isMobileBrowser, type MobileTouchControlBridge, type MobileTouchMode } 
 import { canEditWorldAt, worldEditDeniedMessage } from '../lib/guest-build';
 import { clientAssets } from '../lib/assets';
 import { heldItemIdOf } from '../lib/createFilter';
-import { isEmptyBucketItem, raycastBlockWorld } from '../lib/blockRaycast';
+import { isEmptyBucketItem, raycastBlockWorld, type LocalBox } from '../lib/blockRaycast';
 import {
   DEFAULT_MINING_ESTIMATE_MS,
   getBlockIdAt,
@@ -476,13 +476,71 @@ export function WorldCanvas() {
     scene.add(mobsGroup);
     scene.add(playersGroup);
 
-    const hoverGeo = new THREE.EdgesGeometry(new THREE.BoxGeometry(1.015, 1.015, 1.015));
+    const buildHoverOutlineGeo = (boxes: readonly LocalBox[] | undefined): THREE.BufferGeometry => {
+      const list: readonly LocalBox[] = boxes && boxes.length > 0 ? boxes : [[0, 0, 0, 1, 1, 1]];
+      const pad = 0.004;
+      const verts = new Float32Array(list.length * 24 * 3);
+      let o = 0;
+      const seg = (ax: number, ay: number, az: number, bx: number, by: number, bz: number) => {
+        verts[o++] = ax; verts[o++] = ay; verts[o++] = az;
+        verts[o++] = bx; verts[o++] = by; verts[o++] = bz;
+      };
+      for (const b of list) {
+        const x0 = b[0] - 0.5 - pad;
+        const y0 = b[1] - 0.5 - pad;
+        const z0 = b[2] - 0.5 - pad;
+        const x1 = b[3] - 0.5 + pad;
+        const y1 = b[4] - 0.5 + pad;
+        const z1 = b[5] - 0.5 + pad;
+        // bottom loop
+        seg(x0, y0, z0, x1, y0, z0);
+        seg(x1, y0, z0, x1, y0, z1);
+        seg(x1, y0, z1, x0, y0, z1);
+        seg(x0, y0, z1, x0, y0, z0);
+        // top loop
+        seg(x0, y1, z0, x1, y1, z0);
+        seg(x1, y1, z0, x1, y1, z1);
+        seg(x1, y1, z1, x0, y1, z1);
+        seg(x0, y1, z1, x0, y1, z0);
+        // vertical pillars
+        seg(x0, y0, z0, x0, y1, z0);
+        seg(x1, y0, z0, x1, y1, z0);
+        seg(x1, y0, z1, x1, y1, z1);
+        seg(x0, y0, z1, x0, y1, z1);
+      }
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(verts, 3));
+      return g;
+    };
+
+    let lastHoverBoxSig = 'full';
+    const hoverGeo = buildHoverOutlineGeo(undefined);
     const hoverBox = new THREE.LineSegments(
       hoverGeo,
-      new THREE.LineBasicMaterial({ color: '#64d9ff', transparent: true, opacity: 0.95 }),
+      new THREE.LineBasicMaterial({ color: '#64d9ff', transparent: true, opacity: 0.96 }),
     );
+    hoverBox.renderOrder = 2;
     hoverBox.visible = false;
     scene.add(hoverBox);
+
+    const updateHoverBoxForHit = (
+      hit: { x: number; y: number; z: number; boxes?: LocalBox[]; partSide?: BlockFace },
+      color: string,
+    ) => {
+      const boxes = hit.boxes && hit.boxes.length > 0 ? hit.boxes : undefined;
+      const sig = boxes
+        ? boxes.map((b) => `${Math.round(b[0] * 1000)},${Math.round(b[1] * 1000)},${Math.round(b[2] * 1000)},${Math.round(b[3] * 1000)},${Math.round(b[4] * 1000)},${Math.round(b[5] * 1000)}`).join(';')
+        : 'full';
+      if (sig !== lastHoverBoxSig) {
+        lastHoverBoxSig = sig;
+        const oldGeo = hoverBox.geometry;
+        hoverBox.geometry = buildHoverOutlineGeo(boxes);
+        oldGeo.dispose();
+      }
+      hoverBox.position.set(hit.x + 0.5, hit.y + 0.5, hit.z + 0.5);
+      (hoverBox.material as THREE.LineBasicMaterial).color.set(color);
+      hoverBox.visible = true;
+    };
 
     // Touch target highlight: a translucent face fill plus crisp edges, tinted by the active
     // mobile action so the finger-targeted block stays obvious without a mouse cursor.
@@ -767,7 +825,16 @@ export function WorldCanvas() {
     let lastInspectKey = '';
     let lastInspectTs = 0;
     let lastHoverKey = '';
-    let lastHoverVoxel: { x: number; y: number; z: number; face?: BlockFace; hit?: { x: number; y: number; z: number } } | null = null;
+    let lastHoverPartKey = '';
+    let lastHoverVoxel: {
+      x: number;
+      y: number;
+      z: number;
+      face?: BlockFace;
+      hit?: { x: number; y: number; z: number };
+      partSide?: BlockFace;
+      partItemId?: string;
+    } | null = null;
     let lastUltimineKey = '';
     let ultimineReqSeq = 0;
 
@@ -1320,8 +1387,13 @@ export function WorldCanvas() {
           lastHoverVoxel.x,
           lastHoverVoxel.y,
           lastHoverVoxel.z,
-          lastHoverVoxel.face || lastHoverVoxel.hit
-            ? { face: lastHoverVoxel.face, hit: lastHoverVoxel.hit }
+          lastHoverVoxel.face || lastHoverVoxel.hit || lastHoverVoxel.partSide || lastHoverVoxel.partItemId
+            ? {
+                face: lastHoverVoxel.face,
+                hit: lastHoverVoxel.hit,
+                ...(lastHoverVoxel.partSide ? { partSide: lastHoverVoxel.partSide } : {}),
+                ...(lastHoverVoxel.partItemId ? { partItemId: lastHoverVoxel.partItemId } : {}),
+              }
             : undefined,
         );
       }
@@ -1514,10 +1586,12 @@ export function WorldCanvas() {
         lastInspectKey = '';
         useGameStore.getState().clearJade();
       }
-      if (lastHoverKey) {
+      if (lastHoverKey || lastHoverPartKey) {
         lastHoverKey = '';
+        lastHoverPartKey = '';
         lastHoverVoxel = null;
         useGameStore.getState().setHoverPos(null);
+        useGameStore.getState().setHoverPart(null);
       }
     };
 
@@ -2000,23 +2074,32 @@ export function WorldCanvas() {
         return;
       }
 
-      hoverBox.visible = true;
       lastHoverVoxel = {
         x: hit.x,
         y: hit.y,
         z: hit.z,
         face: hit.face,
         hit: hit.point ? { x: hit.point.x - hit.x, y: hit.point.y - hit.y, z: hit.point.z - hit.z } : undefined,
+        ...(hit.partSide ? { partSide: hit.partSide } : {}),
+        ...(hit.partItemId ? { partItemId: hit.partItemId } : {}),
       };
-      hoverBox.position.set(hit.x + 0.5, hit.y + 0.5, hit.z + 0.5);
-      (hoverBox.material as THREE.LineBasicMaterial).color.set('#64d9ff');
+      updateHoverBoxForHit(hit, hit.partSide ? '#7ce8ff' : '#64d9ff');
 
       setGhostFromHit(hit);
 
       const key = `${hit.x},${hit.y},${hit.z}`;
+      const partKey = `${key}|${hit.partSide ?? ''}|${hit.partItemId ?? ''}`;
       if (key !== lastHoverKey) {
         lastHoverKey = key;
         useGameStore.getState().setHoverPos({ x: hit.x + 0.5, y: hit.y + 1, z: hit.z + 0.5 });
+      }
+      if (partKey !== lastHoverPartKey) {
+        lastHoverPartKey = partKey;
+        useGameStore.getState().setHoverPart(
+          hit.partItemId || hit.partSide
+            ? { x: hit.x, y: hit.y, z: hit.z, ...(hit.partSide ? { side: hit.partSide } : {}), ...(hit.partItemId ? { itemId: hit.partItemId } : {}) }
+            : null,
+        );
       }
       if (mining && (mining.x !== hit.x || mining.y !== hit.y || mining.z !== hit.z)) {
         // Cursor moved onto another block: reset progress there (vanilla behaviour) and keep
@@ -2071,7 +2154,12 @@ export function WorldCanvas() {
           const hit = raycastVoxel(e.clientX, e.clientY);
           if (hit && `${hit.x},${hit.y},${hit.z}` === downKey) {
             const hitLocal = hit.point ? { x: hit.point.x - hit.x, y: hit.point.y - hit.y, z: hit.point.z - hit.z } : undefined;
-            void store.pickBlockAt(hit.x, hit.y, hit.z, { face: hit.face, ...(hitLocal ? { hit: hitLocal } : {}) });
+            void store.pickBlockAt(hit.x, hit.y, hit.z, {
+              face: hit.face,
+              ...(hitLocal ? { hit: hitLocal } : {}),
+              ...(hit.partSide ? { partSide: hit.partSide } : {}),
+              ...(hit.partItemId ? { partItemId: hit.partItemId } : {}),
+            });
           }
         } else if (wasClick && e.target === dom && matchesMouseBinding(e, mb.mouseUseOrPlace)) {
           const hit = raycastVoxel(e.clientX, e.clientY);
@@ -2082,6 +2170,7 @@ export function WorldCanvas() {
             const hitLocal = hit.point ? { x: hit.point.x - hit.x, y: hit.point.y - hit.y, z: hit.point.z - hit.z } : undefined;
             void store.smartRightClick(hit.x, hit.y, hit.z, hit.nx, hit.ny, hit.nz, hit.face, facing, {
               ...(hitLocal ? { hit: hitLocal } : {}),
+              ...(hit.partSide ? { partSide: hit.partSide } : {}),
               ...(e.shiftKey ? { shift: true } : {}),
               look: { x: raycaster.ray.direction.x, y: raycaster.ray.direction.y, z: raycaster.ray.direction.z },
             });
@@ -2114,7 +2203,12 @@ export function WorldCanvas() {
               : raycastVoxel(e.clientX, e.clientY);
           if (hit && `${hit.x},${hit.y},${hit.z}` === sp.hitKey) {
             const hitLocal = hit.point ? { x: hit.point.x - hit.x, y: hit.point.y - hit.y, z: hit.point.z - hit.z } : undefined;
-            void store.pickBlockAt(hit.x, hit.y, hit.z, { face: hit.face, ...(hitLocal ? { hit: hitLocal } : {}) });
+            void store.pickBlockAt(hit.x, hit.y, hit.z, {
+              face: hit.face,
+              ...(hitLocal ? { hit: hitLocal } : {}),
+              ...(hit.partSide ? { partSide: hit.partSide } : {}),
+              ...(hit.partItemId ? { partItemId: hit.partItemId } : {}),
+            });
           }
         }
         return;
@@ -2167,6 +2261,7 @@ export function WorldCanvas() {
           const hitLocal = hit.point ? { x: hit.point.x - hit.x, y: hit.point.y - hit.y, z: hit.point.z - hit.z } : undefined;
           void store.smartRightClick(hit.x, hit.y, hit.z, hit.nx, hit.ny, hit.nz, hit.face, facing, {
             ...(hitLocal ? { hit: hitLocal } : {}),
+            ...(hit.partSide ? { partSide: hit.partSide } : {}),
             ...(e.shiftKey ? { shift: true } : {}),
             look: { x: raycaster.ray.direction.x, y: raycaster.ray.direction.y, z: raycaster.ray.direction.z },
           });
@@ -2297,10 +2392,12 @@ export function WorldCanvas() {
         lastInspectKey = '';
         useGameStore.getState().clearJade();
       }
-      if (lastHoverKey) {
+      if (lastHoverKey || lastHoverPartKey) {
         lastHoverKey = '';
+        lastHoverPartKey = '';
         lastHoverVoxel = null;
         useGameStore.getState().setHoverPos(null);
+        useGameStore.getState().setHoverPart(null);
       }
     };
 
@@ -2317,20 +2414,29 @@ export function WorldCanvas() {
         clearTouchHover();
         return null;
       }
-      hoverBox.visible = true;
       lastHoverVoxel = {
         x: hit.x,
         y: hit.y,
         z: hit.z,
         face: hit.face,
         hit: hit.point ? { x: hit.point.x - hit.x, y: hit.point.y - hit.y, z: hit.point.z - hit.z } : undefined,
+        ...(hit.partSide ? { partSide: hit.partSide } : {}),
+        ...(hit.partItemId ? { partItemId: hit.partItemId } : {}),
       };
-      hoverBox.position.set(hit.x + 0.5, hit.y + 0.5, hit.z + 0.5);
-      (hoverBox.material as THREE.LineBasicMaterial).color.set(TOUCH_HIGHLIGHT_COLORS[tone]);
+      updateHoverBoxForHit(hit, TOUCH_HIGHLIGHT_COLORS[tone]);
       const key = `${hit.x},${hit.y},${hit.z}`;
+      const partKey = `${key}|${hit.partSide ?? ''}|${hit.partItemId ?? ''}`;
       if (key !== lastHoverKey) {
         lastHoverKey = key;
         useGameStore.getState().setHoverPos({ x: hit.x + 0.5, y: hit.y + 1, z: hit.z + 0.5 });
+      }
+      if (partKey !== lastHoverPartKey) {
+        lastHoverPartKey = partKey;
+        useGameStore.getState().setHoverPart(
+          hit.partItemId || hit.partSide
+            ? { x: hit.x, y: hit.y, z: hit.z, ...(hit.partSide ? { side: hit.partSide } : {}), ...(hit.partItemId ? { itemId: hit.partItemId } : {}) }
+            : null,
+        );
       }
       const now = performance.now();
       if (key !== lastInspectKey && now - lastInspectTs > 60) {
@@ -2341,17 +2447,35 @@ export function WorldCanvas() {
       return hit;
     };
 
-    const showTouchHighlight = (hit: { x: number; y: number; z: number } | null, tone: TouchHighlightTone) => {
+    const showTouchHighlight = (hit: { x: number; y: number; z: number; boxes?: LocalBox[] } | null, tone: TouchHighlightTone) => {
       if (!hit) {
         hideTouchHighlight();
         return;
       }
       const color = TOUCH_HIGHLIGHT_COLORS[tone];
-      const px = hit.x + 0.5;
-      const py = hit.y + 0.5;
-      const pz = hit.z + 0.5;
+      let minX = 0, minY = 0, minZ = 0, maxX = 1, maxY = 1, maxZ = 1;
+      if (hit.boxes && hit.boxes.length > 0) {
+        minX = Infinity; minY = Infinity; minZ = Infinity;
+        maxX = -Infinity; maxY = -Infinity; maxZ = -Infinity;
+        for (const b of hit.boxes) {
+          if (b[0] < minX) minX = b[0];
+          if (b[1] < minY) minY = b[1];
+          if (b[2] < minZ) minZ = b[2];
+          if (b[3] > maxX) maxX = b[3];
+          if (b[4] > maxY) maxY = b[4];
+          if (b[5] > maxZ) maxZ = b[5];
+        }
+      }
+      const sx = Math.max(0.05, maxX - minX);
+      const sy = Math.max(0.05, maxY - minY);
+      const sz = Math.max(0.05, maxZ - minZ);
+      const px = hit.x + (minX + maxX) * 0.5;
+      const py = hit.y + (minY + maxY) * 0.5;
+      const pz = hit.z + (minZ + maxZ) * 0.5;
       touchHighlightFill.position.set(px, py, pz);
+      touchHighlightFill.scale.set(sx, sy, sz);
       touchHighlightEdges.position.set(px, py, pz);
+      touchHighlightEdges.scale.set(sx, sy, sz);
       const fillMat = touchHighlightFill.material as THREE.MeshBasicMaterial;
       fillMat.color.set(color);
       fillMat.opacity = tone === 'default' ? 0.2 : 0.26;
@@ -2462,6 +2586,7 @@ export function WorldCanvas() {
       const hitLocal = hit.point ? { x: hit.point.x - hit.x, y: hit.point.y - hit.y, z: hit.point.z - hit.z } : undefined;
       void st.useBlock(hit.x, hit.y, hit.z, hit.face, false, {
         ...(hitLocal ? { hit: hitLocal } : {}),
+        ...(hit.partSide ? { partSide: hit.partSide } : {}),
         look: { x: raycaster.ray.direction.x, y: raycaster.ray.direction.y, z: raycaster.ray.direction.z },
       });
     };
@@ -2504,6 +2629,7 @@ export function WorldCanvas() {
       const hitLocal = hit.point ? { x: hit.point.x - hit.x, y: hit.point.y - hit.y, z: hit.point.z - hit.z } : undefined;
       void st.smartRightClick(hit.x, hit.y, hit.z, hit.nx, hit.ny, hit.nz, hit.face, facing, {
         ...(hitLocal ? { hit: hitLocal } : {}),
+        ...(hit.partSide ? { partSide: hit.partSide } : {}),
         look: { x: raycaster.ray.direction.x, y: raycaster.ray.direction.y, z: raycaster.ray.direction.z },
       });
     };
@@ -3005,28 +3131,39 @@ export function WorldCanvas() {
           lastInspectKey = '';
           useGameStore.getState().clearJade();
         }
-        if (lastHoverKey) {
+        if (lastHoverKey || lastHoverPartKey) {
           lastHoverKey = '';
+          lastHoverPartKey = '';
           lastHoverVoxel = null;
           useGameStore.getState().setHoverPos(null);
+          useGameStore.getState().setHoverPart(null);
         }
         return;
       }
-      hoverBox.visible = true;
       lastHoverVoxel = {
         x: hit.x,
         y: hit.y,
         z: hit.z,
         face: hit.face,
         hit: hit.point ? { x: hit.point.x - hit.x, y: hit.point.y - hit.y, z: hit.point.z - hit.z } : undefined,
+        ...(hit.partSide ? { partSide: hit.partSide } : {}),
+        ...(hit.partItemId ? { partItemId: hit.partItemId } : {}),
       };
-      hoverBox.position.set(hit.x + 0.5, hit.y + 0.5, hit.z + 0.5);
-      (hoverBox.material as THREE.LineBasicMaterial).color.set('#64d9ff');
+      updateHoverBoxForHit(hit, hit.partSide ? '#7ce8ff' : '#64d9ff');
       setGhostFromHit(hit);
       const key = `${hit.x},${hit.y},${hit.z}`;
+      const partKey = `${key}|${hit.partSide ?? ''}|${hit.partItemId ?? ''}`;
       if (key !== lastHoverKey) {
         lastHoverKey = key;
         useGameStore.getState().setHoverPos({ x: hit.x + 0.5, y: hit.y + 1, z: hit.z + 0.5 });
+      }
+      if (partKey !== lastHoverPartKey) {
+        lastHoverPartKey = partKey;
+        useGameStore.getState().setHoverPart(
+          hit.partItemId || hit.partSide
+            ? { x: hit.x, y: hit.y, z: hit.z, ...(hit.partSide ? { side: hit.partSide } : {}), ...(hit.partItemId ? { itemId: hit.partItemId } : {}) }
+            : null,
+        );
       }
       if (mining && (mining.x !== hit.x || mining.y !== hit.y || mining.z !== hit.z)) {
         cancelMining();

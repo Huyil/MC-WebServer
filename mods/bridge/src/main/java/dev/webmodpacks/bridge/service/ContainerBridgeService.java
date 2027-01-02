@@ -700,7 +700,7 @@ public class ContainerBridgeService {
         }
     }
 
-    /** Returns true for explicit Web-side container UIs (e.g. Create Basin, AE2 internal tiles, Flux, known block IDs). */
+    /** Returns true for explicit Web-side container UIs (e.g. Create Basin, AE2 internal tiles, AE2 cable-bus parts, Flux, known block IDs). */
     public boolean isExplicitWebGui(ServerLevel level, BlockPos pos, Direction face) {
         pos = resolveMainPos(level, pos);
         BlockState state = level.getBlockState(pos);
@@ -710,6 +710,10 @@ public class ContainerBridgeService {
         BlockEntity be = level.getBlockEntity(pos);
         if (be == null) return false;
         if (isAe2InternalGuiTile(be)) return true;
+        if (isAe2CableBus(be)) {
+            Object part = face != null ? resolveAe2CablePartStrict(be, face) : null;
+            return isAe2GuiPart(part);
+        }
         String cn = be.getClass().getName();
         if (cn.startsWith("sonar.fluxnetworks.")) return true;
         return KNOWN_GUI_CLASSES.contains(cn);
@@ -1080,13 +1084,21 @@ public class ContainerBridgeService {
         return be != null && be.getClass().getName().endsWith(".CableBusBlockEntity");
     }
 
+    private Object resolveAe2CablePartStrict(BlockEntity be, Direction face) {
+        if (!isAe2CableBus(be) || face == null) return null;
+        try {
+            return be.getClass().getMethod("getPart", Direction.class).invoke(be, face);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     private Object resolveAe2CablePart(BlockEntity be, Direction face) {
         if (!isAe2CableBus(be)) return null;
         try {
             Method getPart = be.getClass().getMethod("getPart", Direction.class);
             if (face != null) {
-                Object p = getPart.invoke(be, face);
-                if (p != null) return p;
+                return getPart.invoke(be, face);
             }
             for (Direction d : Direction.values()) {
                 Object p = getPart.invoke(be, d);
@@ -1094,6 +1106,255 @@ public class ContainerBridgeService {
             }
         } catch (Throwable ignored) {}
         return null;
+    }
+
+    private String getAe2PartItemId(Object part) {
+        if (part == null) return "";
+        try {
+            Object pi = part.getClass().getMethod("getPartItem").invoke(part);
+            if (pi != null) {
+                Object itemObj = pi.getClass().getMethod("asItem").invoke(pi);
+                if (itemObj instanceof Item it) {
+                    return BuiltInRegistries.ITEM.getKey(it).toString();
+                }
+            }
+        } catch (Throwable ignored) {}
+        return "";
+    }
+
+    private String getAe2PartDisplayName(Object part) {
+        if (part == null) return "AE2 Part";
+        try {
+            Object pi = part.getClass().getMethod("getPartItem").invoke(part);
+            if (pi != null) {
+                Object itemObj = pi.getClass().getMethod("asItem").invoke(pi);
+                if (itemObj instanceof Item it) {
+                    return it.getDescription().getString();
+                }
+            }
+        } catch (Throwable ignored) {}
+        return "AE2 " + part.getClass().getSimpleName().replace("Part", "");
+    }
+
+    private Object getAe2ConfigInventory(Object part) {
+        if (part == null) return null;
+        try {
+            Object cfg = part.getClass().getMethod("getConfig").invoke(part);
+            if (cfg != null) return cfg;
+        } catch (Throwable ignored) {}
+        try {
+            Object logic = part.getClass().getMethod("getInterfaceLogic").invoke(part);
+            if (logic != null) {
+                Object cfg = logic.getClass().getMethod("getConfig").invoke(logic);
+                if (cfg != null) return cfg;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private Object getAe2UpgradeInventory(Object part) {
+        if (part == null) return null;
+        try {
+            Object upg = part.getClass().getMethod("getUpgrades").invoke(part);
+            if (upg != null) {
+                int sz = ((Number) upg.getClass().getMethod("size").invoke(upg)).intValue();
+                if (sz > 0) return upg;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Object logic = part.getClass().getMethod("getInterfaceLogic").invoke(part);
+            if (logic != null) {
+                Object upg = logic.getClass().getMethod("getUpgrades").invoke(logic);
+                if (upg != null) {
+                    int sz = ((Number) upg.getClass().getMethod("size").invoke(upg)).intValue();
+                    if (sz > 0) return upg;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private Object getAe2ConfigManager(Object part) {
+        if (part == null) return null;
+        try {
+            Object cm = part.getClass().getMethod("getConfigManager").invoke(part);
+            if (cm != null) return cm;
+        } catch (Throwable ignored) {}
+        try {
+            Object logic = part.getClass().getMethod("getInterfaceLogic").invoke(part);
+            if (logic != null) {
+                Object cm = logic.getClass().getMethod("getConfigManager").invoke(logic);
+                if (cm != null) return cm;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private boolean isAe2GuiPart(Object part) {
+        if (part == null) return false;
+        String cn = part.getClass().getName();
+        if (cn.contains("CablePart") || cn.contains("QuartzFiber") || cn.contains("CableAnchor")) return false;
+        return getAe2ConfigInventory(part) != null
+            || getAe2UpgradeInventory(part) != null
+            || unwrapAe2Inventory(part) != null;
+    }
+
+    private int getAe2ConfigSize(Object configInv) {
+        if (configInv == null) return 0;
+        try {
+            Object sz = configInv.getClass().getMethod("size").invoke(configInv);
+            return sz instanceof Number n ? Math.max(0, n.intValue()) : 0;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private int getAe2AvailableConfigSlots(Object part, Object configInv, int total) {
+        if (total <= 0) return 0;
+        for (Class<?> cur = part.getClass(); cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            try {
+                Method m = cur.getDeclaredMethod("availableSlots");
+                m.setAccessible(true);
+                Object res = m.invoke(part);
+                if (res instanceof Number n) {
+                    return Math.max(1, Math.min(total, n.intValue()));
+                }
+            } catch (NoSuchMethodException ignored) {
+            } catch (Throwable ignored) {
+                break;
+            }
+        }
+        // StorageBusPart / addon buses with Capacity Cards when availableSlots() isn't declared
+        if (total > 18) {
+            Object upg = getAe2UpgradeInventory(part);
+            if (upg != null) {
+                try {
+                    Class<?> aeItems = Class.forName("appeng.core.definitions.AEItems");
+                    Object capDef = aeItems.getField("CAPACITY_CARD").get(null);
+                    int capCards = ((Number) upg.getClass().getMethod("getInstalledUpgrades", net.minecraft.world.level.ItemLike.class).invoke(upg, capDef)).intValue();
+                    return Math.max(18, Math.min(total, 18 + capCards * 9));
+                } catch (Throwable ignored) {}
+            }
+        }
+        return total;
+    }
+
+    private String classifyAe2PartKind(Object part, String itemId) {
+        String s = (part.getClass().getSimpleName() + " " + itemId).toLowerCase();
+        if (s.contains("export_bus") || s.contains("exportbus")) return "export_bus";
+        if (s.contains("import_bus") || s.contains("importbus")) return "import_bus";
+        if (s.contains("storage_bus") || s.contains("storagebus")) return "storage_bus";
+        if (s.contains("pattern_provider") || s.contains("patternprovider")) return "pattern_provider";
+        if (s.contains("interface")) return "interface";
+        if (s.contains("level_emitter") || s.contains("levelemitter")) return "level_emitter";
+        if (s.contains("formation_plane") || s.contains("formationplane")) return "formation_plane";
+        return "generic";
+    }
+
+    private boolean ae2PartHasPriority(Object part) {
+        if (part == null) return false;
+        try {
+            part.getClass().getMethod("getPriority");
+            part.getClass().getMethod("setPriority", int.class);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private JsonObject readAe2ConfigSlotItem(Object configInv, int index) {
+        if (configInv == null) return null;
+        try {
+            Object gs = configInv.getClass().getMethod("getStack", int.class).invoke(configInv, index);
+            if (gs == null) return null;
+            Object what = gs.getClass().getMethod("what").invoke(gs);
+            if (what == null) return null;
+            Object idObj = what.getClass().getMethod("getId").invoke(what);
+            if (idObj == null) return null;
+            long amt = 1L;
+            try {
+                Object a = gs.getClass().getMethod("amount").invoke(gs);
+                if (a instanceof Number n) amt = Math.max(1L, n.longValue());
+            } catch (Throwable ignored) {}
+            JsonObject it = new JsonObject();
+            it.addProperty("id", idObj.toString());
+            it.addProperty("count", (int) Math.min(Integer.MAX_VALUE, amt));
+            return it;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private void setAe2ConfigSlot(Object configInv, int slotIndex, String itemId) {
+        if (configInv == null) throw new IllegalStateException("该部件不支持过滤配置");
+        int size = getAe2ConfigSize(configInv);
+        if (slotIndex < 0 || slotIndex >= size) throw new IllegalArgumentException("无效的过滤槽位 #" + slotIndex);
+        try {
+            Class<?> gsCls = Class.forName("appeng.api.stacks.GenericStack");
+            Method setStack = configInv.getClass().getMethod("setStack", int.class, gsCls);
+            if (itemId == null || itemId.isBlank()) {
+                setStack.invoke(configInv, slotIndex, (Object) null);
+                return;
+            }
+            ResourceLocation rl = ResourceLocation.tryParse(itemId);
+            if (rl == null) throw new IllegalArgumentException("无效的物品/流体 ID：" + itemId);
+            Object gs = null;
+            var itemOpt = BuiltInRegistries.ITEM.getOptional(rl);
+            if (itemOpt.isPresent() && itemOpt.get() != Items.AIR) {
+                ItemStack sample = new ItemStack(itemOpt.get(), 1);
+                gs = gsCls.getMethod("fromItemStack", ItemStack.class).invoke(null, sample);
+            } else {
+                var fluidOpt = BuiltInRegistries.FLUID.getOptional(rl);
+                if (fluidOpt.isPresent()) {
+                    Class<?> fluidKeyCls = Class.forName("appeng.api.stacks.AEFluidKey");
+                    Object fk = fluidKeyCls.getMethod("of", net.minecraft.world.level.material.Fluid.class).invoke(null, fluidOpt.get());
+                    if (fk != null) {
+                        Class<?> aeKeyCls = Class.forName("appeng.api.stacks.AEKey");
+                        gs = gsCls.getConstructor(aeKeyCls, long.class).newInstance(fk, 1000L);
+                    }
+                }
+            }
+            if (gs == null) throw new IllegalArgumentException("找不到物品或流体：" + itemId);
+            setStack.invoke(configInv, slotIndex, gs);
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            throw e;
+        } catch (Throwable t) {
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            throw new IllegalStateException("设置过滤槽失败：" + (cause.getMessage() != null ? cause.getMessage() : cause.getClass().getSimpleName()));
+        }
+    }
+
+    private JsonArray readAe2Settings(Object part) {
+        JsonArray arr = new JsonArray();
+        Object cm = getAe2ConfigManager(part);
+        if (cm == null) return arr;
+        try {
+            Object settingsObj = cm.getClass().getMethod("getSettings").invoke(cm);
+            if (!(settingsObj instanceof java.util.Collection<?> settings)) return arr;
+            Class<?> settingCls = Class.forName("appeng.api.config.Setting");
+            Method getSetting = cm.getClass().getMethod("getSetting", settingCls);
+            Method getName = settingCls.getMethod("getName");
+            Method getValues = settingCls.getMethod("getValues");
+            for (Object s : settings) {
+                if (s == null) continue;
+                String key = String.valueOf(getName.invoke(s));
+                Object cur = getSetting.invoke(cm, s);
+                if (cur == null) continue;
+                JsonObject so = new JsonObject();
+                so.addProperty("key", key);
+                so.addProperty("value", cur.toString());
+                JsonArray opts = new JsonArray();
+                Object valsObj = getValues.invoke(s);
+                if (valsObj instanceof java.util.Collection<?> vals) {
+                    for (Object v : vals) {
+                        if (v != null) opts.add(v.toString());
+                    }
+                }
+                so.add("options", opts);
+                arr.add(so);
+            }
+        } catch (Throwable ignored) {}
+        return arr;
     }
 
     private IItemHandler wrapInternalInventoryReflectively(final Object internalInv) {
@@ -1254,11 +1515,16 @@ public class ContainerBridgeService {
         if (be instanceof Nameable nameable && nameable.hasCustomName()) {
             title = nameable.getDisplayName().getString();
         }
+        Object ae2PartObj = null;
+        String ae2PartItemId = "";
         if (isAe2CableBus(be)) {
-            Object part = resolveAe2CablePart(be, face);
-            if (part != null) {
-                String pName = part.getClass().getSimpleName().replace("Part", "");
-                title = "AE2 " + pName + (face != null ? " (" + face.getName() + ")" : "");
+            ae2PartObj = resolveAe2CablePart(be, face);
+            if (ae2PartObj != null) {
+                ae2PartItemId = getAe2PartItemId(ae2PartObj);
+                if (!ae2PartItemId.isBlank()) {
+                    blockId = ae2PartItemId;
+                }
+                title = getAe2PartDisplayName(ae2PartObj);
             }
         }
 
@@ -1439,7 +1705,85 @@ public class ContainerBridgeService {
 
         JsonArray slotsArr = new JsonArray();
         List<Object> mekSlots = isMek ? getMekInventorySlots(be) : null;
-        if (mekSlots != null && !mekSlots.isEmpty()) {
+        if (ae2PartObj != null && isAe2GuiPart(ae2PartObj)) {
+            Object cfgInv = getAe2ConfigInventory(ae2PartObj);
+            Object upgInv = getAe2UpgradeInventory(ae2PartObj);
+            IItemHandler partStorage = unwrapAe2Inventory(ae2PartObj);
+            int cfgTotal = getAe2ConfigSize(cfgInv);
+            int cfgAvail = getAe2AvailableConfigSlots(ae2PartObj, cfgInv, cfgTotal);
+            int cfgDisplay = cfgTotal > 0
+                ? Math.min(cfgTotal, Math.min(63, cfgAvail + (cfgAvail < cfgTotal ? 9 : 0)))
+                : 0;
+            for (int i = 0; i < cfgDisplay; i++) {
+                JsonObject sObj = new JsonObject();
+                sObj.addProperty("index", i);
+                sObj.addProperty("x", (i % 9) * 18);
+                sObj.addProperty("y", (i / 9) * 18);
+                JsonObject it = readAe2ConfigSlotItem(cfgInv, i);
+                if (it == null) sObj.add("item", JsonNull.INSTANCE);
+                else sObj.add("item", it);
+                sObj.addProperty("role", "filter");
+                if (i >= cfgAvail) sObj.addProperty("locked", true);
+                slotsArr.add(sObj);
+            }
+            int storageCount = partStorage != null ? Math.min(partStorage.getSlots(), 36) : 0;
+            for (int j = 0; j < storageCount; j++) {
+                ItemStack stack = partStorage.getStackInSlot(j);
+                JsonObject sObj = new JsonObject();
+                sObj.addProperty("index", cfgTotal + j);
+                sObj.addProperty("x", (j % 9) * 18);
+                sObj.addProperty("y", (j / 9) * 18);
+                if (stack.isEmpty()) {
+                    sObj.add("item", JsonNull.INSTANCE);
+                } else {
+                    JsonObject it = new JsonObject();
+                    it.addProperty("id", BuiltInRegistries.ITEM.getKey(stack.getItem()).toString());
+                    it.addProperty("count", stack.getCount());
+                    JsonObject pat = dev.webmodpacks.bridge.adapter.Ae2PatternMetadata.describe(stack, level);
+                    if (pat != null) it.add("pattern", pat);
+                    sObj.add("item", it);
+                }
+                sObj.addProperty("role", "storage");
+                slotsArr.add(sObj);
+            }
+            int upgradeBase = cfgTotal + storageCount;
+            int upgradeCount = 0;
+            if (upgInv != null) {
+                IItemHandler upgHandler = internalInvToHandler(upgInv);
+                if (upgHandler != null) {
+                    upgradeCount = Math.min(upgHandler.getSlots(), 8);
+                    for (int u = 0; u < upgradeCount; u++) {
+                        ItemStack stack = upgHandler.getStackInSlot(u);
+                        JsonObject sObj = new JsonObject();
+                        sObj.addProperty("index", upgradeBase + u);
+                        sObj.addProperty("x", 0);
+                        sObj.addProperty("y", u * 18);
+                        if (stack.isEmpty()) {
+                            sObj.add("item", JsonNull.INSTANCE);
+                        } else {
+                            JsonObject it = new JsonObject();
+                            it.addProperty("id", BuiltInRegistries.ITEM.getKey(stack.getItem()).toString());
+                            it.addProperty("count", stack.getCount());
+                            sObj.add("item", it);
+                        }
+                        sObj.addProperty("role", "upgrade");
+                        slotsArr.add(sObj);
+                    }
+                }
+            }
+            JsonObject ae2PartInfo = new JsonObject();
+            ae2PartInfo.addProperty("partItemId", !ae2PartItemId.isBlank() ? ae2PartItemId : blockId);
+            ae2PartInfo.addProperty("partKind", classifyAe2PartKind(ae2PartObj, ae2PartItemId));
+            if (face != null) ae2PartInfo.addProperty("side", face.getName());
+            ae2PartInfo.addProperty("availableConfigSlots", cfgAvail);
+            ae2PartInfo.addProperty("totalConfigSlots", cfgTotal);
+            ae2PartInfo.addProperty("upgradeSlots", upgradeCount);
+            ae2PartInfo.addProperty("hasPriority", ae2PartHasPriority(ae2PartObj));
+            ae2PartInfo.addProperty("configIsFilter", true);
+            JsonArray settingsArr = readAe2Settings(ae2PartObj);
+            if (!settingsArr.isEmpty()) ae2PartInfo.add("settings", settingsArr);
+            out.add("ae2Part", ae2PartInfo);
+        } else if (mekSlots != null && !mekSlots.isEmpty()) {
             int count = Math.min(mekSlots.size(), 108);
             for (int i = 0; i < count; i++) {
                 Object mekSlot = mekSlots.get(i);
@@ -1987,6 +2331,68 @@ public class ContainerBridgeService {
                     Object next = vals[(idx + 1) % vals.length];
                     mb.getClass().getMethod("setContainerEditMode", modeCls).invoke(mb, next);
                 }
+                case "ae2_config_set" -> {
+                    Object part = resolveAe2CablePart(be, face);
+                    Object cfgInv = getAe2ConfigInventory(part);
+                    if (cfgInv == null) throw new IllegalStateException("该 AE2 部件没有过滤配置槽");
+                    int slotIndex = params.has("slotIndex") ? params.get("slotIndex").getAsInt() : -1;
+                    int cfgTotal = getAe2ConfigSize(cfgInv);
+                    int cfgAvail = getAe2AvailableConfigSlots(part, cfgInv, cfgTotal);
+                    if (slotIndex < 0 || slotIndex >= cfgAvail) {
+                        throw new IllegalStateException("该过滤槽位尚未解锁（需安装容量卡）");
+                    }
+                    String itemId = params.has("itemId") && !params.get("itemId").isJsonNull()
+                        ? params.get("itemId").getAsString() : null;
+                    setAe2ConfigSlot(cfgInv, slotIndex, itemId);
+                }
+                case "ae2_config_clear_all" -> {
+                    Object part = resolveAe2CablePart(be, face);
+                    Object cfgInv = getAe2ConfigInventory(part);
+                    if (cfgInv == null) throw new IllegalStateException("该 AE2 部件没有过滤配置槽");
+                    cfgInv.getClass().getMethod("clear").invoke(cfgInv);
+                }
+                case "ae2_setting_cycle" -> {
+                    Object part = resolveAe2CablePart(be, face);
+                    Object cm = getAe2ConfigManager(part);
+                    if (cm == null) throw new IllegalStateException("该 AE2 部件不支持参数配置");
+                    String key = params.has("settingKey") ? params.get("settingKey").getAsString() : "";
+                    String explicitVal = params.has("value") && !params.get("value").isJsonNull()
+                        ? params.get("value").getAsString() : null;
+                    Class<?> settingCls = Class.forName("appeng.api.config.Setting");
+                    Object settingsObj = cm.getClass().getMethod("getSettings").invoke(cm);
+                    if (!(settingsObj instanceof java.util.Collection<?> settings)) {
+                        throw new IllegalStateException("无法读取 AE2 部件配置项");
+                    }
+                    Object targetSetting = null;
+                    Method getName = settingCls.getMethod("getName");
+                    for (Object s : settings) {
+                        if (s != null && key.equalsIgnoreCase(String.valueOf(getName.invoke(s)))) {
+                            targetSetting = s;
+                            break;
+                        }
+                    }
+                    if (targetSetting == null) throw new IllegalArgumentException("不支持的配置项：" + key);
+                    Class<?> cmIface = Class.forName("appeng.api.util.IConfigManager");
+                    Method setFromString = settingCls.getMethod("setFromString", cmIface, String.class);
+                    if (explicitVal != null && !explicitVal.isBlank()) {
+                        setFromString.invoke(targetSetting, cm, explicitVal);
+                    } else {
+                        Object cur = cm.getClass().getMethod("getSetting", settingCls).invoke(cm, targetSetting);
+                        Object valsObj = settingCls.getMethod("getValues").invoke(targetSetting);
+                        if (valsObj instanceof java.util.Collection<?> vals && !vals.isEmpty()) {
+                            java.util.List<Object> list = new java.util.ArrayList<>(vals);
+                            int curIdx = 0;
+                            for (int i = 0; i < list.size(); i++) {
+                                if (list.get(i) == cur || String.valueOf(list.get(i)).equals(String.valueOf(cur))) {
+                                    curIdx = i;
+                                    break;
+                                }
+                            }
+                            Object nextVal = list.get((curIdx + 1) % list.size());
+                            setFromString.invoke(targetSetting, cm, nextVal.toString());
+                        }
+                    }
+                }
                 default -> throw new IllegalArgumentException("不支持的机器动作：" + action);
             }
         } catch (IllegalStateException | IllegalArgumentException e) {
@@ -1997,6 +2403,164 @@ public class ContainerBridgeService {
         }
 
         be.setChanged();
+        BlockState st = level.getBlockState(pos);
+        level.sendBlockUpdated(pos, st, st, 3);
+        JsonObject out = new JsonObject();
+        out.add("menu", buildMenuState(level, pos, face));
+        out.add("player", playerService.getPlayerStateJson());
+        return out;
+    }
+
+    private JsonObject transferAe2CableBusPart(
+        ServerLevel level,
+        ServerPlayer player,
+        BlockPos pos,
+        Direction face,
+        BlockEntity be,
+        Object part,
+        JsonObject params,
+        String direction,
+        int amount
+    ) {
+        Object cfgInv = getAe2ConfigInventory(part);
+        Object upgInv = getAe2UpgradeInventory(part);
+        IItemHandler partStorage = unwrapAe2Inventory(part);
+        IItemHandler upgHandler = upgInv != null ? internalInvToHandler(upgInv) : null;
+
+        int cfgTotal = getAe2ConfigSize(cfgInv);
+        int cfgAvail = getAe2AvailableConfigSlots(part, cfgInv, cfgTotal);
+        int storageCount = partStorage != null ? Math.min(partStorage.getSlots(), 36) : 0;
+        int upgradeBase = cfgTotal + storageCount;
+        int upgradeCount = upgHandler != null ? Math.min(upgHandler.getSlots(), 8) : 0;
+
+        int slotIndex = params.has("slotIndex") && !params.get("slotIndex").isJsonNull()
+            ? params.get("slotIndex").getAsInt() : -1;
+
+        if ("to_player".equals(direction)) {
+            if (slotIndex >= 0 && slotIndex < cfgTotal && cfgInv != null) {
+                // Filter/config slot: clearing a ghost filter never gives free items
+                setAe2ConfigSlot(cfgInv, slotIndex, null);
+            } else if (slotIndex >= cfgTotal && slotIndex < upgradeBase && partStorage != null) {
+                ItemStack extracted = partStorage.extractItem(slotIndex - cfgTotal, amount, false);
+                if (!extracted.isEmpty()) {
+                    playerService.insertNoDrop(player.getInventory(), extracted, true);
+                }
+            } else if (slotIndex >= upgradeBase && slotIndex < upgradeBase + upgradeCount && upgHandler != null) {
+                ItemStack extracted = upgHandler.extractItem(slotIndex - upgradeBase, amount, false);
+                if (!extracted.isEmpty()) {
+                    playerService.insertNoDrop(player.getInventory(), extracted, true);
+                }
+            }
+        } else if ("to_machine".equals(direction)) {
+            String itemId = params.has("itemId") && !params.get("itemId").isJsonNull()
+                ? params.get("itemId").getAsString() : "";
+            int prefPlayerSlot = params.has("playerSlot") && !params.get("playerSlot").isJsonNull()
+                ? params.get("playerSlot").getAsInt() : -1;
+
+            // Filter/config slot: ghost set directly (does not consume player items)
+            if (slotIndex >= 0 && slotIndex < cfgTotal && cfgInv != null) {
+                if (slotIndex >= cfgAvail) {
+                    throw new IllegalStateException("该过滤槽位尚未解锁（需安装容量卡）");
+                }
+                setAe2ConfigSlot(cfgInv, slotIndex, itemId);
+            } else {
+                // Real inventory slot (upgrade card or part storage)
+                int foundSlot = -1;
+                if (prefPlayerSlot >= 0 && prefPlayerSlot < PlayerContextService.TOTAL_INVENTORY_SLOTS) {
+                    ItemStack cand = playerService.getInventoryItem(player, prefPlayerSlot);
+                    if (!cand.isEmpty() && BuiltInRegistries.ITEM.getKey(cand.getItem()).toString().equals(itemId)) {
+                        foundSlot = prefPlayerSlot;
+                    }
+                }
+                if (foundSlot < 0) {
+                    for (int i = 0; i < PlayerContextService.TOTAL_INVENTORY_SLOTS; i++) {
+                        ItemStack cand = playerService.getInventoryItem(player, i);
+                        if (!cand.isEmpty() && BuiltInRegistries.ITEM.getKey(cand.getItem()).toString().equals(itemId)) {
+                            foundSlot = i;
+                            break;
+                        }
+                    }
+                }
+
+                if (slotIndex >= upgradeBase && slotIndex < upgradeBase + upgradeCount && upgHandler != null) {
+                    if (foundSlot < 0) throw new IllegalStateException("背包中没有 " + itemId);
+                    ItemStack src = playerService.getInventoryItem(player, foundSlot);
+                    ItemStack single = src.copyWithCount(1);
+                    int uIdx = slotIndex - upgradeBase;
+                    ItemStack rem = upgHandler.insertItem(uIdx, single, false);
+                    if (rem.getCount() >= single.getCount()) {
+                        throw new IllegalStateException("该升级槽不支持此物品或已达升级上限");
+                    }
+                    src.shrink(1);
+                    if (src.isEmpty()) playerService.setInventoryItem(player, foundSlot, ItemStack.EMPTY);
+                } else if (slotIndex >= cfgTotal && slotIndex < upgradeBase && partStorage != null) {
+                    if (foundSlot < 0) throw new IllegalStateException("背包中没有 " + itemId);
+                    ItemStack src = playerService.getInventoryItem(player, foundSlot);
+                    int toMove = Math.min(amount, src.getCount());
+                    ItemStack rem = partStorage.insertItem(slotIndex - cfgTotal, src.copyWithCount(toMove), false);
+                    int moved = toMove - rem.getCount();
+                    if (moved > 0) {
+                        src.shrink(moved);
+                        if (src.isEmpty()) playerService.setInventoryItem(player, foundSlot, ItemStack.EMPTY);
+                    }
+                } else if (slotIndex < 0) {
+                    // Generic drop: try upgrade card first, then storage, then first empty filter slot
+                    boolean handled = false;
+                    if (upgHandler != null && foundSlot >= 0) {
+                        ItemStack src = playerService.getInventoryItem(player, foundSlot);
+                        ItemStack single = src.copyWithCount(1);
+                        for (int u = 0; u < upgradeCount; u++) {
+                            if (upgHandler.getStackInSlot(u).isEmpty() && upgHandler.isItemValid(u, single)) {
+                                ItemStack rem = upgHandler.insertItem(u, single, false);
+                                if (rem.isEmpty()) {
+                                    src.shrink(1);
+                                    if (src.isEmpty()) playerService.setInventoryItem(player, foundSlot, ItemStack.EMPTY);
+                                    handled = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!handled && partStorage != null && foundSlot >= 0) {
+                        ItemStack src = playerService.getInventoryItem(player, foundSlot);
+                        int toMove = Math.min(amount, src.getCount());
+                        ItemStack rem = insertIntoBlock(be, null, partStorage, src.copyWithCount(toMove), -1);
+                        int moved = toMove - rem.getCount();
+                        if (moved > 0) {
+                            src.shrink(moved);
+                            if (src.isEmpty()) playerService.setInventoryItem(player, foundSlot, ItemStack.EMPTY);
+                            handled = true;
+                        }
+                    }
+                    if (!handled && cfgInv != null && !itemId.isBlank()) {
+                        for (int i = 0; i < cfgAvail; i++) {
+                            if (readAe2ConfigSlotItem(cfgInv, i) == null) {
+                                setAe2ConfigSlot(cfgInv, i, itemId);
+                                handled = true;
+                                break;
+                            }
+                        }
+                        if (!handled) {
+                            throw new IllegalStateException("可用过滤槽已满（可安装容量卡扩容）");
+                        }
+                    }
+                }
+            }
+        } else if ("machine_to_machine".equals(direction)) {
+            // Reordering or copying filter slots inside the same bus
+            int srcSlot = params.has("srcSlot") ? params.get("srcSlot").getAsInt() : -1;
+            if (cfgInv != null && srcSlot >= 0 && srcSlot < cfgTotal && slotIndex >= 0 && slotIndex < cfgAvail) {
+                JsonObject srcIt = readAe2ConfigSlotItem(cfgInv, srcSlot);
+                if (srcIt != null && srcIt.has("id")) {
+                    setAe2ConfigSlot(cfgInv, slotIndex, srcIt.get("id").getAsString());
+                }
+            }
+        }
+
+        be.setChanged();
+        try {
+            be.getClass().getMethod("markForUpdate").invoke(be);
+        } catch (Throwable ignored) {}
         BlockState st = level.getBlockState(pos);
         level.sendBlockUpdated(pos, st, st, 3);
         JsonObject out = new JsonObject();
@@ -2019,6 +2583,12 @@ public class ContainerBridgeService {
         int amount = params.has("amount") ? Math.max(1, Math.min(64, params.get("amount").getAsInt())) : 64;
 
         BlockEntity be = level.getBlockEntity(pos);
+        if (isAe2CableBus(be)) {
+            Object part = resolveAe2CablePart(be, face);
+            if (part != null && isAe2GuiPart(part)) {
+                return transferAe2CableBusPart(level, player, pos, face, be, part, params, direction, amount);
+            }
+        }
         List<Object> mekSlots = isMekanismTile(be) ? getMekInventorySlots(be) : null;
         IItemHandler handler = resolveItemHandler(level, pos, face);
 

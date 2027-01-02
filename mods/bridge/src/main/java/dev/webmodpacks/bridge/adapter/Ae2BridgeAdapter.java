@@ -2291,15 +2291,30 @@ public class Ae2BridgeAdapter {
         }
     }
 
+    private Object resolvePriorityTarget(BlockEntity be, JsonObject params) {
+        if (be == null) return null;
+        if (be.getClass().getName().endsWith(".CableBusBlockEntity") && params != null && params.has("face") && !params.get("face").isJsonNull()) {
+            net.minecraft.core.Direction d = net.minecraft.core.Direction.byName(params.get("face").getAsString());
+            if (d != null) {
+                try {
+                    Object part = be.getClass().getMethod("getPart", net.minecraft.core.Direction.class).invoke(be, d);
+                    if (part != null) return part;
+                } catch (Throwable ignored) {}
+            }
+        }
+        return be;
+    }
+
     public JsonObject priorityGet(JsonObject params) {
         BlockPos pos = readPriorityPos(params);
         if (pos == null) return priorityFailure("坐标参数无效");
         authorizePriorityAccess(activeLevel(), pos, false);
         BlockEntity be = activeLevel().getBlockEntity(pos);
         if (be == null) return priorityFailure("该位置没有方块实体");
+        Object target = resolvePriorityTarget(be, params);
         try {
-            Method getter = be.getClass().getMethod("getPriority");
-            Object value = getter.invoke(be);
+            Method getter = target.getClass().getMethod("getPriority");
+            Object value = getter.invoke(target);
             JsonObject out = new JsonObject();
             out.addProperty("ok", true);
             out.addProperty("priority", value instanceof Number n ? n.intValue() : 0);
@@ -2333,9 +2348,10 @@ public class Ae2BridgeAdapter {
         authorizePriorityAccess(activeLevel(), pos, true);
         BlockEntity be = activeLevel().getBlockEntity(pos);
         if (be == null) return priorityFailure("该位置没有方块实体");
+        Object target = resolvePriorityTarget(be, params);
         try {
-            Method setter = be.getClass().getMethod("setPriority", int.class);
-            setter.invoke(be, clamped);
+            Method setter = target.getClass().getMethod("setPriority", int.class);
+            setter.invoke(target, clamped);
         } catch (NoSuchMethodException e) {
             return priorityFailure("该方块不支持优先级设置");
         } catch (Throwable e) {
@@ -2351,7 +2367,7 @@ public class Ae2BridgeAdapter {
 
         int actual = clamped;
         try {
-            Object value = be.getClass().getMethod("getPriority").invoke(be);
+            Object value = target.getClass().getMethod("getPriority").invoke(target);
             if (value instanceof Number n) actual = n.intValue();
         } catch (Throwable ignored) {}
 

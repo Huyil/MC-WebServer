@@ -357,6 +357,7 @@ interface GameStore {
   worldVersion: number;
   worldRadius: number;
   hoverPos: { x: number; y: number; z: number } | null;
+  hoverPart: { x: number; y: number; z: number; side?: BlockFace; itemId?: string } | null;
   droppedItems: DroppedItem[];
   mobs: WorldMobEntity[];
   showMobs: boolean;
@@ -555,11 +556,12 @@ interface GameStore {
   creativeGive: (itemId: string, opts?: number | { count?: number; bindHotbar?: boolean; dropOnGround?: boolean }, legacyBindHotbar?: boolean) => Promise<void>;
   setWorldRadius: (radius: number) => Promise<void>;
   setHoverPos: (pos: { x: number; y: number; z: number } | null) => void;
+  setHoverPart: (part: { x: number; y: number; z: number; side?: BlockFace; itemId?: string } | null) => void;
   pickBlockAt: (
     x: number,
     y: number,
     z: number,
-    hitInfo?: { face?: BlockFace; hit?: { x: number; y: number; z: number } },
+    hitInfo?: { face?: BlockFace; hit?: { x: number; y: number; z: number }; partSide?: BlockFace; partItemId?: string },
   ) => Promise<void>;
   selectHotbar: (slot: number) => Promise<void>;
   setHotbarSlot: (slot: number, itemId: string | null) => Promise<void>;
@@ -579,7 +581,7 @@ interface GameStore {
     z: number,
     opts?: { face?: BlockFace; ultimine?: boolean; optimisticPositions?: Vec3[] },
   ) => Promise<Vec3[]>;
-  useBlock: (x: number, y: number, z: number, face?: BlockFace, shift?: boolean, opts?: { hit?: Vec3; look?: Vec3 }) => Promise<boolean>;
+  useBlock: (x: number, y: number, z: number, face?: BlockFace, shift?: boolean, opts?: { hit?: Vec3; look?: Vec3; partSide?: BlockFace }) => Promise<boolean>;
   getCreateScroll: (x: number, y: number, z: number) => Promise<CreateScrollItem[]>;
   setCreateScroll: (x: number, y: number, z: number, index: number, value: number) => Promise<CreateScrollItem | null>;
   createFilterOpenBlock: (x: number, y: number, z: number, face?: BlockFace) => Promise<boolean>;
@@ -608,7 +610,7 @@ interface GameStore {
     nz: number,
     face: BlockFace,
     facing?: BlockFace,
-    opts?: { hit?: Vec3; shift?: boolean; look?: Vec3 },
+    opts?: { hit?: Vec3; shift?: boolean; look?: Vec3; partSide?: BlockFace },
   ) => Promise<void>;
   useHeldItem: (opts?: { shift?: boolean; look?: Vec3 }) => Promise<void>;
   inspectBlock: (x: number, y: number, z: number) => Promise<void>;
@@ -647,8 +649,8 @@ interface GameStore {
   dismissRecentAeCraft: (itemId: string) => void;
   clearRecentAeCrafts: () => void;
   refreshAe2Status: () => Promise<void>;
-  getAe2Priority: (pos: AePriorityPos) => Promise<AePriorityGetResult>;
-  setAe2Priority: (pos: AePriorityPos, priority: number) => Promise<AePrioritySetResult>;
+  getAe2Priority: (pos: AePriorityPos & { face?: BlockFace }) => Promise<AePriorityGetResult>;
+  setAe2Priority: (pos: AePriorityPos & { face?: BlockFace }, priority: number) => Promise<AePrioritySetResult>;
   openAe2CraftReq: (itemId: string, defaultQty?: number) => void;
   closeAe2CraftReq: () => void;
   toggleAe2CpuWindow: (force?: boolean) => void;
@@ -1196,6 +1198,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
   worldVersion: 0,
   worldRadius: WORLD_RADIUS_DEFAULT,
   hoverPos: null,
+  hoverPart: null,
   droppedItems: [],
   mobs: [],
   showMobs: loadShowMobs(),
@@ -3466,6 +3469,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
   },
 
   setHoverPos: (pos) => set({ hoverPos: pos }),
+  setHoverPart: (part) => set({ hoverPart: part }),
 
   pickBlockAt: async (x, y, z, hitInfo) => {
     const { world, player, itemMap } = get();
@@ -3480,38 +3484,42 @@ export const useGameStore = create<GameStore>((set, get) => ({
     let itemId = st.id;
     // Resolve AE2 cable_bus multipart to the exact clicked part or center cable item (never raw ae2:cable_bus).
     if (st.id === 'ae2:cable_bus') {
-      const cb = world.blockEntities?.[`${x},${y},${z}`]?.extra?.cableBus as
-        | { cableItem?: string; parts?: Record<string, { itemId?: string }> }
-        | undefined;
-      if (cb) {
-        const parts = cb.parts ?? {};
-        let pickedPart: string | undefined;
-        const h = hitInfo?.hit;
-        if (h) {
-          const edgeDist: Array<[BlockFace, number]> = [
-            ['west', h.x],
-            ['east', 1 - h.x],
-            ['down', h.y],
-            ['up', 1 - h.y],
-            ['north', h.z],
-            ['south', 1 - h.z],
-          ];
-          edgeDist.sort((a, b) => a[1] - b[1]);
-          for (const [f, d] of edgeDist) {
-            if (d <= 0.30 && parts[f]?.itemId) {
-              pickedPart = parts[f].itemId;
-              break;
+      if (hitInfo?.partItemId) {
+        itemId = hitInfo.partItemId;
+      } else {
+        const cb = world.blockEntities?.[`${x},${y},${z}`]?.extra?.cableBus as
+          | { cableItem?: string; parts?: Record<string, { itemId?: string }> }
+          | undefined;
+        if (cb) {
+          const parts = cb.parts ?? {};
+          let pickedPart: string | undefined = hitInfo?.partSide ? parts[hitInfo.partSide]?.itemId : undefined;
+          const h = hitInfo?.hit;
+          if (!pickedPart && h) {
+            const edgeDist: Array<[BlockFace, number]> = [
+              ['west', h.x],
+              ['east', 1 - h.x],
+              ['down', h.y],
+              ['up', 1 - h.y],
+              ['north', h.z],
+              ['south', 1 - h.z],
+            ];
+            edgeDist.sort((a, b) => a[1] - b[1]);
+            for (const [f, d] of edgeDist) {
+              if (d <= 0.30 && parts[f]?.itemId) {
+                pickedPart = parts[f].itemId;
+                break;
+              }
             }
           }
-        }
-        if (!pickedPart && !cb.cableItem && hitInfo?.face && parts[hitInfo.face]?.itemId) {
-          pickedPart = parts[hitInfo.face].itemId;
-        }
-        if (pickedPart) itemId = pickedPart;
-        else if (cb.cableItem) itemId = cb.cableItem;
-        else {
-          const firstPart = Object.values(parts).find((p) => p?.itemId)?.itemId;
-          if (firstPart) itemId = firstPart;
+          if (!pickedPart && !cb.cableItem && hitInfo?.face && parts[hitInfo.face]?.itemId) {
+            pickedPart = parts[hitInfo.face].itemId;
+          }
+          if (pickedPart) itemId = pickedPart;
+          else if (cb.cableItem) itemId = cb.cableItem;
+          else {
+            const firstPart = Object.values(parts).find((p) => p?.itemId)?.itemId;
+            if (firstPart) itemId = firstPart;
+          }
         }
       }
     }
@@ -3709,6 +3717,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
         ...(shift ? { shift: true } : {}),
         ...(opts?.hit ? { hit: opts.hit } : {}),
         ...(opts?.look ? { look: opts.look } : {}),
+        ...(opts?.partSide ? { partSide: opts.partSide } : {}),
       });
       if (res.player) set({ player: res.player });
       if (res.blockEntity) {
@@ -4132,7 +4141,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
         }
       }
     }
-    const used = await get().useBlock(x, y, z, face, opts?.shift, { hit: opts?.hit, look: opts?.look });
+    const used = await get().useBlock(x, y, z, face, opts?.shift, { hit: opts?.hit, look: opts?.look, partSide: opts?.partSide });
     if (!used) {
       await get().placeBlock(tx, ty, tz, face, facing, undefined, preApplied ? { preApplied } : undefined);
     } else if (preApplied) {
@@ -4212,7 +4221,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
 
   clearJade: () => {
     jadeInspectSeq++;
-    set({ jade: null });
+    set({ jade: null, hoverPart: null });
   },
 
   pickupItem: async (entityId) => {
@@ -4621,6 +4630,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
         x: pos.x,
         y: pos.y,
         z: pos.z,
+        ...(pos.face ? { face: pos.face } : {}),
       });
     } catch (err) {
       return { ok: false, priority: 0, error: err instanceof Error ? err.message : String(err) };
@@ -4633,6 +4643,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
         x: pos.x,
         y: pos.y,
         z: pos.z,
+        ...(pos.face ? { face: pos.face } : {}),
         priority,
       });
     } catch (err) {

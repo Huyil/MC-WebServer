@@ -1,4 +1,5 @@
 import type { BlockFace, BlockStateInfo, WorldSnapshot } from '@wmp/protocol';
+import type { CableBusExtraData, CableBusPartData } from '../engine/Ae2CableBus3D';
 
 /** [minX, minY, minZ, maxX, maxY, maxZ] in block-local 0..1 units. */
 export type LocalBox = [number, number, number, number, number, number];
@@ -14,6 +15,12 @@ export interface VoxelRaycastHit {
   point: { x: number; y: number; z: number };
   /** True when the target is a source fluid cell (only while holding an empty bucket). */
   fluid?: boolean;
+  /** Block-local outline boxes for the exact targeted block or multipart sub-part. */
+  boxes?: LocalBox[];
+  /** For AE2 cable_bus multiparts: attached face of the targeted sub-part (undefined for center cable). */
+  partSide?: BlockFace;
+  /** For AE2 cable_bus multiparts: exact item id of the targeted sub-part or center cable. */
+  partItemId?: string;
 }
 
 export interface VoxelRaycastOptions {
@@ -117,6 +124,211 @@ function boxesForState(st: BlockStateInfo): readonly LocalBox[] {
   if (Array.isArray(st.boxes)) return st.boxes;
   if (st.shape === 'fluid') return [];
   return fallbackBoxes(st);
+}
+
+const VALID_FACES = new Set<BlockFace>(['north', 'south', 'east', 'west', 'up', 'down']);
+const OPPOSITE_FACE: Record<BlockFace, BlockFace> = {
+  north: 'south',
+  south: 'north',
+  east: 'west',
+  west: 'east',
+  up: 'down',
+  down: 'up',
+};
+
+function asBlockFace(dir: string): BlockFace | null {
+  return VALID_FACES.has(dir as BlockFace) ? (dir as BlockFace) : null;
+}
+
+/** Transforms a pixel-space [0..16] box authored on the north face (z=0 outer) onto `face` in [0..1] units. */
+function orientNorthPxBox(b: [number, number, number, number, number, number], face: BlockFace): LocalBox {
+  const [x1, y1, z1, x2, y2, z2] = b;
+  let r: [number, number, number, number, number, number];
+  switch (face) {
+    case 'north': r = [x1, y1, z1, x2, y2, z2]; break;
+    case 'south': r = [16 - x2, y1, 16 - z2, 16 - x1, y2, 16 - z1]; break;
+    case 'east': r = [16 - z2, y1, x1, 16 - z1, y2, x2]; break;
+    case 'west': r = [z1, y1, 16 - x2, z2, y2, 16 - x1]; break;
+    case 'up': r = [x1, 16 - z2, y1, x2, 16 - z1, y2]; break;
+    case 'down': r = [x1, z1, 16 - y2, x2, z2, 16 - y1]; break;
+  }
+  return [r[0] / 16, r[1] / 16, r[2] / 16, r[3] / 16, r[4] / 16, r[5] / 16];
+}
+
+function pxBoxToLocal(b: [number, number, number, number, number, number]): LocalBox {
+  return [b[0] / 16, b[1] / 16, b[2] / 16, b[3] / 16, b[4] / 16, b[5] / 16];
+}
+
+function armPxBox(face: BlockFace, minCross: number, maxCross: number, startEdge: number, endInner: number): LocalBox {
+  let r: [number, number, number, number, number, number];
+  switch (face) {
+    case 'down': r = [minCross, startEdge, minCross, maxCross, endInner, maxCross]; break;
+    case 'up': r = [minCross, 16 - endInner, minCross, maxCross, 16 - startEdge, maxCross]; break;
+    case 'north': r = [minCross, minCross, startEdge, maxCross, maxCross, endInner]; break;
+    case 'south': r = [minCross, minCross, 16 - endInner, maxCross, maxCross, 16 - startEdge]; break;
+    case 'west': r = [startEdge, minCross, minCross, endInner, maxCross, maxCross]; break;
+    case 'east': r = [16 - endInner, minCross, minCross, 16 - startEdge, maxCross, maxCross]; break;
+  }
+  return pxBoxToLocal(r);
+}
+
+function straightCableLocalBox(face: BlockFace, minCross: number, maxCross: number): LocalBox {
+  switch (face) {
+    case 'up':
+    case 'down': return pxBoxToLocal([minCross, 0, minCross, maxCross, 16, maxCross]);
+    case 'east':
+    case 'west': return pxBoxToLocal([0, minCross, minCross, 16, maxCross, maxCross]);
+    case 'north':
+    case 'south': return pxBoxToLocal([minCross, minCross, 0, maxCross, maxCross, 16]);
+  }
+}
+
+function partLocalBoxes(face: BlockFace, part: CableBusPartData): LocalBox[] {
+  const id = (part.itemId ?? '').toLowerCase();
+  if (part.kind === 'panel') {
+    return [
+      orientNorthPxBox([2, 2, 0, 14, 14, 2], face),
+      orientNorthPxBox([4, 4, 2, 12, 12, 3], face),
+    ];
+  }
+  if (part.kind === 'plate') {
+    return [
+      orientNorthPxBox([2, 2, 0, 14, 14, 2], face),
+      orientNorthPxBox([5, 5, 2, 11, 11, 4], face),
+    ];
+  }
+  if (part.kind === 'bus') {
+    if (id.includes('storage_bus')) {
+      return [
+        orientNorthPxBox([2, 2, 0, 14, 14, 2], face),
+        orientNorthPxBox([5, 5, 2, 11, 11, 4], face),
+      ];
+    }
+    if (id.includes('export_bus')) {
+      return [
+        orientNorthPxBox([6, 6, 0, 10, 10, 1], face),
+        orientNorthPxBox([5, 5, 1, 11, 11, 2], face),
+        orientNorthPxBox([4, 4, 2, 12, 12, 4], face),
+        orientNorthPxBox([6, 6, 4, 10, 10, 5], face),
+      ];
+    }
+    return [
+      orientNorthPxBox([4, 4, 0, 12, 12, 2], face),
+      orientNorthPxBox([5, 5, 2, 11, 11, 3], face),
+      orientNorthPxBox([6, 6, 3, 10, 10, 5], face),
+    ];
+  }
+  if (part.kind === 'p2p') {
+    return [
+      orientNorthPxBox([2, 2, 0, 14, 14, 3], face),
+      orientNorthPxBox([5, 5, 3, 11, 11, 4], face),
+    ];
+  }
+  if (id.includes('anchor')) {
+    return [orientNorthPxBox([7, 7, 0, 9, 9, 6], face)];
+  }
+  return [orientNorthPxBox([6, 6, 0, 10, 10, 6], face)];
+}
+
+interface CableBusTarget {
+  boxes: LocalBox[];
+  partSide?: BlockFace;
+  partItemId?: string;
+}
+
+/** Builds per-sub-part selection boxes for an `ae2:cable_bus` matching Ae2CableBus3D & AE2 getBoxes(). */
+export function getCableBusTargets(cb: CableBusExtraData | undefined): CableBusTarget[] {
+  if (!cb) {
+    return [{ boxes: [[0.3125, 0.3125, 0.3125, 0.6875, 0.6875, 0.6875]] }];
+  }
+  const targets: CableBusTarget[] = [];
+  const parts = cb.parts ?? {};
+  const partEntries: Array<[BlockFace, CableBusPartData]> = [];
+  for (const [rawFace, part] of Object.entries(parts)) {
+    const f = asBlockFace(rawFace);
+    if (f && part) partEntries.push([f, part]);
+  }
+
+  // Center ME cable (core + arms)
+  const hasCenterCable = Boolean(cb.cableItem || cb.cableType || (cb.connections?.length ?? 0) > 0);
+  if (hasCenterCable) {
+    const ct = (cb.cableType ?? '').toUpperCase();
+    const itemLower = (cb.cableItem ?? '').toLowerCase();
+    const isDense = ct.includes('DENSE') || itemLower.includes('dense_');
+    const isGlass = !isDense && !ct.includes('COVERED') && !ct.includes('SMART') && !itemLower.includes('covered_') && !itemLower.includes('smart_');
+    const rawCore = cb.coreType?.toUpperCase();
+    const coreType = rawCore === 'GLASS' || rawCore === 'COVERED' || rawCore === 'DENSE'
+      ? rawCore
+      : isGlass ? 'GLASS' : isDense ? 'DENSE' : 'COVERED';
+
+    const conns: BlockFace[] = [];
+    for (const raw of cb.connections ?? []) {
+      const f = asBlockFace(raw);
+      if (f && !conns.includes(f)) conns.push(f);
+    }
+
+    const cableBoxes: LocalBox[] = [];
+    const ownType = ct || (isDense ? 'DENSE_COVERED' : isGlass ? 'GLASS' : 'COVERED');
+    const straight =
+      partEntries.length === 0 &&
+      conns.length === 2 &&
+      OPPOSITE_FACE[conns[0]] === conns[1] &&
+      (!cb.connectionTypes ||
+        ((cb.connectionTypes[conns[0]] ?? ownType).toUpperCase() === ownType &&
+          (cb.connectionTypes[conns[1]] ?? ownType).toUpperCase() === ownType));
+
+    if (straight) {
+      const lo = coreType === 'GLASS' ? 6 : coreType === 'DENSE' ? 3 : 5;
+      const hi = coreType === 'GLASS' ? 10 : coreType === 'DENSE' ? 13 : 11;
+      cableBoxes.push(straightCableLocalBox(conns[0], lo, hi));
+    } else {
+      const lo = coreType === 'GLASS' ? 6 : coreType === 'DENSE' ? 3 : 5;
+      const hi = coreType === 'GLASS' ? 10 : coreType === 'DENSE' ? 13 : 11;
+      cableBoxes.push(pxBoxToLocal([lo, lo, lo, hi, hi, hi]));
+
+      for (const f of conns) {
+        const cType = (cb.connectionTypes?.[f] ?? ownType).toUpperCase();
+        if (isDense && (cType === 'DENSE_COVERED' || cType === 'DENSE_SMART')) {
+          cableBoxes.push(armPxBox(f, 4, 12, 0, 5));
+        } else if (isGlass) {
+          cableBoxes.push(armPxBox(f, 6, 10, 0, 6));
+        } else {
+          cableBoxes.push(armPxBox(f, 6, 10, 0, 5));
+        }
+      }
+
+      if (!isDense) {
+        const inner = coreType === 'GLASS' ? 6 : 5;
+        for (const [f] of partEntries) {
+          const dist = cb.attachmentConnections?.[f] ?? 3;
+          if (typeof dist === 'number' && dist > 0 && dist < inner) {
+            cableBoxes.push(armPxBox(f, 6, 10, dist, inner));
+          }
+        }
+      }
+    }
+
+    if (cableBoxes.length > 0) {
+      targets.push({
+        boxes: cableBoxes,
+        partItemId: cb.cableItem,
+      });
+    }
+  }
+
+  // Attached face parts (Export Bus, Import Bus, Storage Bus, Terminals, Interfaces, P2P, etc.)
+  for (const [face, part] of partEntries) {
+    targets.push({
+      boxes: partLocalBoxes(face, part),
+      partSide: face,
+      partItemId: part.itemId,
+    });
+  }
+
+  if (targets.length === 0) {
+    return [{ boxes: [[0.3125, 0.3125, 0.3125, 0.6875, 0.6875, 0.6875]] }];
+  }
+  return targets;
 }
 
 interface BoxHit {
@@ -316,7 +528,16 @@ export function raycastBlockWorld(
     return idx > 0 ? palette[idx] ?? null : null;
   };
 
-  const makeHit = (cellX: number, cellY: number, cellZ: number, hit: BoxHit, fluid: boolean): VoxelRaycastHit => ({
+  const makeHit = (
+    cellX: number,
+    cellY: number,
+    cellZ: number,
+    hit: BoxHit,
+    fluid: boolean,
+    boxes?: LocalBox[],
+    partSide?: BlockFace,
+    partItemId?: string,
+  ): VoxelRaycastHit => ({
     x: cellX,
     y: cellY,
     z: cellZ,
@@ -326,6 +547,9 @@ export function raycastBlockWorld(
     face: faceFromNormal(hit.nx, hit.ny, hit.nz),
     point: { x: ox + dx * hit.t, y: oy + dy * hit.t, z: oz + dz * hit.t },
     ...(fluid ? { fluid: true } : {}),
+    ...(boxes && boxes.length > 0 ? { boxes } : {}),
+    ...(partSide ? { partSide } : {}),
+    ...(partItemId ? { partItemId } : {}),
   });
 
   const maxSteps = sx + sy + sz + 8;
@@ -342,9 +566,30 @@ export function raycastBlockWorld(
             const above = stateAt(x, y + 1, z);
             const h = fluidSurfaceHeight(st, above);
             const hit = intersectRayBox(ox, oy, oz, dx, dy, dz, x, y, z, x + 1, y + h, z + 1, true);
-            if (hit) return makeHit(x, y, z, hit, true);
+            if (hit) return makeHit(x, y, z, hit, true, [[0, 0, 0, 1, h, 1]]);
           }
           // Regular selection ignores fluids and lets the ray pass through to blocks behind.
+        } else if (st.id === 'ae2:cable_bus') {
+          const cb = world.blockEntities?.[`${x},${y},${z}`]?.extra?.cableBus as CableBusExtraData | undefined;
+          const targets = getCableBusTargets(cb);
+          let bestHit: BoxHit | null = null;
+          let bestTarget: CableBusTarget | null = null;
+          for (const target of targets) {
+            for (const b of target.boxes) {
+              const hit = intersectRayBox(
+                ox, oy, oz, dx, dy, dz,
+                x + b[0], y + b[1], z + b[2],
+                x + b[3], y + b[4], z + b[5],
+              );
+              if (hit && (!bestHit || hit.t < bestHit.t)) {
+                bestHit = hit;
+                bestTarget = target;
+              }
+            }
+          }
+          if (bestHit && bestTarget) {
+            return makeHit(x, y, z, bestHit, false, bestTarget.boxes, bestTarget.partSide, bestTarget.partItemId);
+          }
         } else {
           const boxes = boxesForState(st);
           let best: BoxHit | null = null;
@@ -356,7 +601,7 @@ export function raycastBlockWorld(
             );
             if (hit && (!best || hit.t < best.t)) best = hit;
           }
-          if (best) return makeHit(x, y, z, best, false);
+          if (best) return makeHit(x, y, z, best, false, boxes as LocalBox[]);
         }
       }
     } else if (i > 0) {

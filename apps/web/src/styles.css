@@ -10020,3 +10020,109 @@ input[type='range'].music-volume:focus-visible {
 .mek-mb-stat.tone-good b { color: #4ade80; }
 .mek-mb-stat.tone-warn b { color: #fbbf24; }
 .mek-mb-stat.tone-danger b { color: #f87171; }
+
+/* AE2 Cable Bus Part GUI (Export / Import / Storage Bus, Interface Part) */
+.ae2-bus-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ae2-bus-settings-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.58);
+  border: 1px solid rgba(100, 148, 237, 0.22);
+}
+.ae2-bus-setting-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(96, 165, 250, 0.32);
+  background: rgba(30, 41, 59, 0.85);
+  color: #e2e8f0;
+  font-size: 11px;
+  cursor: pointer;
+}
+.ae2-bus-setting-btn:hover {
+  border-color: rgba(125, 211, 252, 0.72);
+  background: rgba(30, 58, 138, 0.5);
+}
+.ae2-bus-setting-k {
+  color: #94a3b8;
+  font-size: 10.5px;
+}
+.ae2-bus-setting-v {
+  color: #7dd3fc;
+  font-weight: 600;
+}
+.ae2-bus-prio-wrap {
+  position: relative;
+  margin-left: auto;
+  width: 28px;
+  height: 24px;
+}
+.ae2-bus-prio-wrap .vg-priority-open {
+  left: 0 !important;
+  top: 0 !important;
+  width: 26px !important;
+  height: 24px !important;
+  font-size: 11px !important;
+}
+.ae2-bus-prio-wrap .vg-priority-panel {
+  left: auto !important;
+  right: 0 !important;
+  top: 28px !important;
+  width: 150px !important;
+  padding: 8px !important;
+  z-index: 30;
+}
+.ae2-bus-body {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+}
+.ae2-bus-main {
+  flex: 1;
+  min-width: 0;
+}
+.ae2-bus-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 11.5px;
+  color: #cbd5e1;
+}
+.ae2-bus-filter-grid {
+  display: grid;
+  grid-template-columns: repeat(9, minmax(0, 1fr));
+  gap: 4px;
+}
+.ae2-bus-slot.is-locked {
+  opacity: 0.36;
+  cursor: not-allowed;
+  background: rgba(15, 23, 42, 0.65);
+  border-style: dashed;
+}
+.ae2-bus-lock {
+  font-size: 11px;
+  opacity: 0.85;
+}
+.ae2-bus-upgrades {
+  flex: 0 0 56px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+.ae2-bus-upgrade-col {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
