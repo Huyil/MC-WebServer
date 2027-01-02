@@ -372,6 +372,14 @@ export function App() {
               const scalarExtras = jade.blockEntity?.extra
                 ? Object.entries(jade.blockEntity.extra).filter(([, v]) => v !== null && v !== undefined && typeof v !== 'object')
                 : [];
+              const drawerExtra = jade.blockEntity?.extra?.drawer as
+                | {
+                    locked?: boolean;
+                    voidUpgrade?: boolean;
+                    creative?: boolean;
+                    slots?: Array<{ index: number; itemId: string; count: number; limit: number; fluid?: boolean }>;
+                  }
+                | undefined;
               return (
                 <div className="jade-hud">
                   <ItemBadge id={displayId} size={32} />
@@ -393,6 +401,20 @@ export function App() {
                             {jade.blockEntity.energy.unit ?? 'FE'}{' '}
                           </span>
                         ) : null}
+                        {drawerExtra && (
+                          <>
+                            {(drawerExtra.slots ?? []).map((ds) => (
+                              <span key={`dr-${ds.index}`} className="jade-kv">
+                                {ds.itemId ? getLocalizedNameFromMap(ds.itemId, itemMap) : `空槽#${ds.index + 1}`}:{' '}
+                                {ds.count.toLocaleString()}/{ds.limit > 0 ? ds.limit.toLocaleString() : '∞'}
+                                {ds.fluid ? ' mB' : ''}
+                              </span>
+                            ))}
+                            {drawerExtra.locked && <span className="jade-kv">🔒已锁定</span>}
+                            {drawerExtra.voidUpgrade && <span className="jade-kv">🕳虚空</span>}
+                            {drawerExtra.creative && <span className="jade-kv">★创造</span>}
+                          </>
+                        )}
                         {isCableBus && cb && (
                           <>
                             {partOnSide ? (

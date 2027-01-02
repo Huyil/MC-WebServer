@@ -22,6 +22,7 @@ type Listener = (state: HoveredItemTooltip | null) => void;
 
 let currentTooltip: HoveredItemTooltip | null = null;
 let currentHoveredItemId: string | null = null;
+let currentHoveredStack: ItemStack | null = null;
 const listeners = new Set<Listener>();
 
 function emitTooltip() {
@@ -32,9 +33,14 @@ export function getHoveredItemId(): string | null {
   return currentHoveredItemId;
 }
 
+export function getHoveredItemStack(): ItemStack | null {
+  return currentHoveredStack;
+}
+
 export function showItemTooltip(payload: HoveredItemTooltip): void {
   currentTooltip = payload;
   currentHoveredItemId = payload.itemId || null;
+  currentHoveredStack = payload.stack ?? null;
   emitTooltip();
 }
 
@@ -42,6 +48,7 @@ export function showItemTooltip(payload: HoveredItemTooltip): void {
 export function showTextTooltip(payload: { title: string; lines?: string[]; x: number; y: number }): void {
   currentTooltip = { itemId: '', textTitle: payload.title, textLines: payload.lines, x: payload.x, y: payload.y };
   currentHoveredItemId = null;
+  currentHoveredStack = null;
   emitTooltip();
 }
 
@@ -54,6 +61,7 @@ export function moveItemTooltip(x: number, y: number): void {
 
 export function hideItemTooltip(): void {
   currentHoveredItemId = null;
+  currentHoveredStack = null;
   if (!currentTooltip) return;
   currentTooltip = null;
   emitTooltip();
@@ -240,6 +248,9 @@ export function ItemTooltipOverlay() {
               输出：{tip.stack.pattern.outputs.map((o) => `${getLocalizedName(o.id, { def: itemMap.get(o.id) })}×${o.count}`).join('、')}
             </div>
           )}
+          <div className="mc-tooltip-line" style={{ fontSize: 10, color: '#7dd3fc', marginTop: 2 }}>
+            按 R 键打开样板详情（输入 / 输出物品栏）
+          </div>
         </div>
       )}
 

@@ -921,9 +921,11 @@ function Ae2TerminalReal() {
                     if (it.craftable) openAe2CraftReq(it.id, 4);
                   }}
                   onMouseEnter={(e) => {
+                    const patStack = it.pattern ? { id: it.id, count: it.amount, pattern: it.pattern } : undefined;
                     showItemTooltip({
                       itemId: it.id,
                       count: it.amount,
+                      ...(patStack ? { stack: patStack } : {}),
                       hint: kind !== 'item'
                         ? `${kind === 'fluid' ? '流体' : kind === 'chemical' ? '化学品' : kind === 'energy' ? '能量' : kind === 'source' ? '源力' : '其他类型'} · 存储量 ${formatCount(it.amount)} ${kind === 'energy' || kind === 'source' ? '单位' : kind === 'other' ? '' : 'mB'}`
                         : it.craftable
@@ -936,8 +938,13 @@ function Ae2TerminalReal() {
                   onMouseMove={(e) => moveItemTooltip(e.clientX, e.clientY)}
                   onMouseLeave={hideItemTooltip}
                 >
-                  <ItemBadge id={it.id} size={30} disableTooltip />
-                  {it.amount > 0 && <span className="slot-count">{formatCount(it.amount)}</span>}
+                  <ItemBadge
+                    id={it.id}
+                    stack={it.pattern ? { id: it.id, count: it.amount, pattern: it.pattern } : undefined}
+                    size={30}
+                    disableTooltip
+                  />
+                  {it.amount > 0 && !it.pattern && <span className="slot-count">{formatCount(it.amount)}</span>}
                   {it.craftable && (
                     <button
                       className="craft-tag-btn"

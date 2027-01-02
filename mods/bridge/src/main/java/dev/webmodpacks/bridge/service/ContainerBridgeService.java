@@ -700,7 +700,7 @@ public class ContainerBridgeService {
         }
     }
 
-    /** Returns true for explicit Web-side container UIs (e.g. Create Basin, AE2 internal tiles, AE2 cable-bus parts, Flux, known block IDs). */
+    /** Returns true for explicit Web-side container UIs (e.g. Create Basin, AE2 internal tiles, AE2 cable-bus parts, AE2 Interface/PatternProvider, Functional Storage, Flux, known block IDs). */
     public boolean isExplicitWebGui(ServerLevel level, BlockPos pos, Direction face) {
         pos = resolveMainPos(level, pos);
         BlockState state = level.getBlockState(pos);
@@ -710,6 +710,8 @@ public class ContainerBridgeService {
         BlockEntity be = level.getBlockEntity(pos);
         if (be == null) return false;
         if (isAe2InternalGuiTile(be)) return true;
+        if (isAe2ConfigurableBlockEntity(be)) return true;
+        if (isFunctionalDrawer(be)) return true;
         if (isAe2CableBus(be)) {
             Object part = face != null ? resolveAe2CablePartStrict(be, face) : null;
             return isAe2GuiPart(part);
@@ -1136,19 +1138,55 @@ public class ContainerBridgeService {
         return "AE2 " + part.getClass().getSimpleName().replace("Part", "");
     }
 
+    private Object getAe2InterfaceLogic(Object target) {
+        if (target == null) return null;
+        try {
+            return target.getClass().getMethod("getInterfaceLogic").invoke(target);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private Object getAe2PatternProviderLogic(Object target) {
+        if (target == null) return null;
+        try {
+            Object logic = target.getClass().getMethod("getLogic").invoke(target);
+            if (logic != null) {
+                logic.getClass().getMethod("getPatternInv");
+                return logic;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private boolean isAe2ConfigurableBlockEntity(BlockEntity be) {
+        if (be == null) return false;
+        return getAe2InterfaceLogic(be) != null || getAe2PatternProviderLogic(be) != null;
+    }
+
+    private Object resolveAe2GuiHost(BlockEntity be, Direction face) {
+        if (be == null) return null;
+        if (isAe2CableBus(be)) {
+            Object part = resolveAe2CablePart(be, face);
+            return isAe2GuiPart(part) ? part : null;
+        }
+        if (isAe2ConfigurableBlockEntity(be)) return be;
+        return null;
+    }
+
     private Object getAe2ConfigInventory(Object part) {
         if (part == null) return null;
         try {
             Object cfg = part.getClass().getMethod("getConfig").invoke(part);
             if (cfg != null) return cfg;
         } catch (Throwable ignored) {}
-        try {
-            Object logic = part.getClass().getMethod("getInterfaceLogic").invoke(part);
-            if (logic != null) {
-                Object cfg = logic.getClass().getMethod("getConfig").invoke(logic);
+        Object il = getAe2InterfaceLogic(part);
+        if (il != null) {
+            try {
+                Object cfg = il.getClass().getMethod("getConfig").invoke(il);
                 if (cfg != null) return cfg;
-            }
-        } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {}
+        }
         return null;
     }
 
@@ -1161,16 +1199,16 @@ public class ContainerBridgeService {
                 if (sz > 0) return upg;
             }
         } catch (Throwable ignored) {}
-        try {
-            Object logic = part.getClass().getMethod("getInterfaceLogic").invoke(part);
-            if (logic != null) {
-                Object upg = logic.getClass().getMethod("getUpgrades").invoke(logic);
+        Object il = getAe2InterfaceLogic(part);
+        if (il != null) {
+            try {
+                Object upg = il.getClass().getMethod("getUpgrades").invoke(il);
                 if (upg != null) {
                     int sz = ((Number) upg.getClass().getMethod("size").invoke(upg)).intValue();
                     if (sz > 0) return upg;
                 }
-            }
-        } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {}
+        }
         return null;
     }
 
@@ -1180,13 +1218,20 @@ public class ContainerBridgeService {
             Object cm = part.getClass().getMethod("getConfigManager").invoke(part);
             if (cm != null) return cm;
         } catch (Throwable ignored) {}
-        try {
-            Object logic = part.getClass().getMethod("getInterfaceLogic").invoke(part);
-            if (logic != null) {
-                Object cm = logic.getClass().getMethod("getConfigManager").invoke(logic);
+        Object il = getAe2InterfaceLogic(part);
+        if (il != null) {
+            try {
+                Object cm = il.getClass().getMethod("getConfigManager").invoke(il);
                 if (cm != null) return cm;
-            }
-        } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {}
+        }
+        Object ppl = getAe2PatternProviderLogic(part);
+        if (ppl != null) {
+            try {
+                Object cm = ppl.getClass().getMethod("getConfigManager").invoke(ppl);
+                if (cm != null) return cm;
+            } catch (Throwable ignored) {}
+        }
         return null;
     }
 
@@ -1196,6 +1241,8 @@ public class ContainerBridgeService {
         if (cn.contains("CablePart") || cn.contains("QuartzFiber") || cn.contains("CableAnchor")) return false;
         return getAe2ConfigInventory(part) != null
             || getAe2UpgradeInventory(part) != null
+            || getAe2InterfaceLogic(part) != null
+            || getAe2PatternProviderLogic(part) != null
             || unwrapAe2Inventory(part) != null;
     }
 
@@ -1257,9 +1304,11 @@ public class ContainerBridgeService {
             part.getClass().getMethod("getPriority");
             part.getClass().getMethod("setPriority", int.class);
             return true;
-        } catch (Throwable ignored) {
-            return false;
-        }
+        } catch (Throwable ignored) {}
+        Object il = getAe2InterfaceLogic(part);
+        if (il != null) return true;
+        Object ppl = getAe2PatternProviderLogic(part);
+        return ppl != null;
     }
 
     private JsonObject readAe2ConfigSlotItem(Object configInv, int index) {
@@ -1286,11 +1335,17 @@ public class ContainerBridgeService {
     }
 
     private void setAe2ConfigSlot(Object configInv, int slotIndex, String itemId) {
+        setAe2ConfigSlot(configInv, slotIndex, itemId, 1L);
+    }
+
+    private void setAe2ConfigSlot(Object configInv, int slotIndex, String itemId, long amount) {
         if (configInv == null) throw new IllegalStateException("该部件不支持过滤配置");
         int size = getAe2ConfigSize(configInv);
         if (slotIndex < 0 || slotIndex >= size) throw new IllegalArgumentException("无效的过滤槽位 #" + slotIndex);
+        long safeAmt = Math.max(1L, Math.min(64L * 1024L, amount));
         try {
             Class<?> gsCls = Class.forName("appeng.api.stacks.GenericStack");
+            Class<?> aeKeyCls = Class.forName("appeng.api.stacks.AEKey");
             Method setStack = configInv.getClass().getMethod("setStack", int.class, gsCls);
             if (itemId == null || itemId.isBlank()) {
                 setStack.invoke(configInv, slotIndex, (Object) null);
@@ -1301,16 +1356,26 @@ public class ContainerBridgeService {
             Object gs = null;
             var itemOpt = BuiltInRegistries.ITEM.getOptional(rl);
             if (itemOpt.isPresent() && itemOpt.get() != Items.AIR) {
-                ItemStack sample = new ItemStack(itemOpt.get(), 1);
-                gs = gsCls.getMethod("fromItemStack", ItemStack.class).invoke(null, sample);
+                Class<?> itemKeyCls = Class.forName("appeng.api.stacks.AEItemKey");
+                Object ik = itemKeyCls.getMethod("of", ItemStack.class).invoke(null, new ItemStack(itemOpt.get(), 1));
+                if (ik != null) {
+                    long maxAmt = safeAmt;
+                    try {
+                        Object m = configInv.getClass().getMethod("getMaxAmount", aeKeyCls).invoke(configInv, ik);
+                        if (m instanceof Number n && n.longValue() > 0) {
+                            maxAmt = Math.min(safeAmt, n.longValue());
+                        }
+                    } catch (Throwable ignored) {}
+                    gs = gsCls.getConstructor(aeKeyCls, long.class).newInstance(ik, Math.max(1L, maxAmt));
+                }
             } else {
                 var fluidOpt = BuiltInRegistries.FLUID.getOptional(rl);
                 if (fluidOpt.isPresent()) {
                     Class<?> fluidKeyCls = Class.forName("appeng.api.stacks.AEFluidKey");
                     Object fk = fluidKeyCls.getMethod("of", net.minecraft.world.level.material.Fluid.class).invoke(null, fluidOpt.get());
                     if (fk != null) {
-                        Class<?> aeKeyCls = Class.forName("appeng.api.stacks.AEKey");
-                        gs = gsCls.getConstructor(aeKeyCls, long.class).newInstance(fk, 1000L);
+                        long fluidAmt = amount > 1L ? safeAmt : 1000L;
+                        gs = gsCls.getConstructor(aeKeyCls, long.class).newInstance(fk, fluidAmt);
                     }
                 }
             }
@@ -1448,9 +1513,118 @@ public class ContainerBridgeService {
         return wrapInternalInventoryReflectively(internalInv);
     }
 
+    private IItemHandler wrapGenericStackInvAsItemHandler(final Object genericInv) {
+        if (genericInv == null) return null;
+        try {
+            final Method sizeM = genericInv.getClass().getMethod("size");
+            final Method getStackM = genericInv.getClass().getMethod("getStack", int.class);
+            final Class<?> aeKeyCls = Class.forName("appeng.api.stacks.AEKey");
+            final Class<?> aeItemKeyCls = Class.forName("appeng.api.stacks.AEItemKey");
+            final Class<?> actionableCls = Class.forName("appeng.api.config.Actionable");
+            final Object actModulate = actionableCls.getField("MODULATE").get(null);
+            final Object actSimulate = actionableCls.getField("SIMULATE").get(null);
+            final Method itemKeyOf = aeItemKeyCls.getMethod("of", ItemStack.class);
+            final Method itemKeyToStack = aeItemKeyCls.getMethod("toStack", int.class);
+            final Method insertM = genericInv.getClass().getMethod("insert", int.class, aeKeyCls, long.class, actionableCls);
+            final Method extractM = genericInv.getClass().getMethod("extract", int.class, aeKeyCls, long.class, actionableCls);
+            final Method gsWhatM = Class.forName("appeng.api.stacks.GenericStack").getMethod("what");
+            final Method gsAmtM = Class.forName("appeng.api.stacks.GenericStack").getMethod("amount");
+            int slots = ((Number) sizeM.invoke(genericInv)).intValue();
+            if (slots <= 0) return null;
+            return new IItemHandler() {
+                @Override
+                public int getSlots() {
+                    try { return ((Number) sizeM.invoke(genericInv)).intValue(); } catch (Throwable t) { return 0; }
+                }
+
+                @Override
+                public ItemStack getStackInSlot(int slot) {
+                    try {
+                        Object gs = getStackM.invoke(genericInv, slot);
+                        if (gs == null) return ItemStack.EMPTY;
+                        Object what = gsWhatM.invoke(gs);
+                        if (!aeItemKeyCls.isInstance(what)) return ItemStack.EMPTY;
+                        long amt = ((Number) gsAmtM.invoke(gs)).longValue();
+                        if (amt <= 0) return ItemStack.EMPTY;
+                        Object st = itemKeyToStack.invoke(what, (int) Math.min(Integer.MAX_VALUE, amt));
+                        return st instanceof ItemStack is ? is : ItemStack.EMPTY;
+                    } catch (Throwable t) {
+                        return ItemStack.EMPTY;
+                    }
+                }
+
+                @Override
+                public ItemStack insertItem(int slot, ItemStack stack, boolean simulate) {
+                    if (stack.isEmpty()) return ItemStack.EMPTY;
+                    try {
+                        Object key = itemKeyOf.invoke(null, stack);
+                        if (key == null) return stack;
+                        long inserted = ((Number) insertM.invoke(genericInv, slot, key, (long) stack.getCount(), simulate ? actSimulate : actModulate)).longValue();
+                        if (inserted <= 0) return stack;
+                        if (inserted >= stack.getCount()) return ItemStack.EMPTY;
+                        return stack.copyWithCount(stack.getCount() - (int) inserted);
+                    } catch (Throwable t) {
+                        return stack;
+                    }
+                }
+
+                @Override
+                public ItemStack extractItem(int slot, int amount, boolean simulate) {
+                    if (amount <= 0) return ItemStack.EMPTY;
+                    try {
+                        Object gs = getStackM.invoke(genericInv, slot);
+                        if (gs == null) return ItemStack.EMPTY;
+                        Object what = gsWhatM.invoke(gs);
+                        if (!aeItemKeyCls.isInstance(what)) return ItemStack.EMPTY;
+                        long extracted = ((Number) extractM.invoke(genericInv, slot, what, (long) amount, simulate ? actSimulate : actModulate)).longValue();
+                        if (extracted <= 0) return ItemStack.EMPTY;
+                        Object st = itemKeyToStack.invoke(what, (int) Math.min(Integer.MAX_VALUE, extracted));
+                        return st instanceof ItemStack is ? is : ItemStack.EMPTY;
+                    } catch (Throwable t) {
+                        return ItemStack.EMPTY;
+                    }
+                }
+
+                @Override
+                public int getSlotLimit(int slot) {
+                    return 64;
+                }
+
+                @Override
+                public boolean isItemValid(int slot, ItemStack stack) {
+                    return !stack.isEmpty();
+                }
+            };
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     private IItemHandler unwrapAe2Inventory(Object target) {
         if (target == null) return null;
         String cn = target.getClass().getName();
+        // Pattern Providers (AE2, ExtendedAE, AdvancedAE, MEGA Cells): expose logic.getPatternInv()!
+        Object ppLogic = getAe2PatternProviderLogic(target);
+        if (ppLogic != null) {
+            try {
+                Object patInv = ppLogic.getClass().getMethod("getPatternInv").invoke(ppLogic);
+                IItemHandler ih = internalInvToHandler(patInv);
+                if (ih != null) return ih;
+            } catch (Throwable t) {
+                WebModpacksBridgeMod.LOGGER.warn("[WebModpacksBridge] AE2 getPatternInv() failed on {}: {}", cn, t.toString());
+            }
+        }
+        // ME Interfaces (AE2, ExtendedAE, Oversize, MEGA Cells): expose interfaceLogic.getStorage()!
+        Object ifaceLogic = getAe2InterfaceLogic(target);
+        if (ifaceLogic != null) {
+            try {
+                Object storageInv = ifaceLogic.getClass().getMethod("getStorage").invoke(ifaceLogic);
+                IItemHandler ih = wrapGenericStackInvAsItemHandler(storageInv);
+                if (ih != null) return ih;
+            } catch (Throwable t) {
+                WebModpacksBridgeMod.LOGGER.warn("[WebModpacksBridge] AE2 InterfaceLogic.getStorage() failed on {}: {}", cn, t.toString());
+            }
+        }
         // MEChestBlockEntity: getInternalInventory() is CombinedInternalInventory([inputInventory, cellInventory]).
         // Expose ONLY the true cell bay slot (slot 1 / exposed front inventory) as slot 0.
         if (cn.endsWith(".MEChestBlockEntity")) {
@@ -1527,6 +1701,9 @@ public class ContainerBridgeService {
                 title = getAe2PartDisplayName(ae2PartObj);
             }
         }
+        Object ae2GuiHost = (ae2PartObj != null && isAe2GuiPart(ae2PartObj))
+            ? ae2PartObj
+            : (isAe2ConfigurableBlockEntity(be) ? be : null);
 
         JsonObject posObj = new JsonObject();
         posObj.addProperty("x", pos.getX());
@@ -1705,12 +1882,12 @@ public class ContainerBridgeService {
 
         JsonArray slotsArr = new JsonArray();
         List<Object> mekSlots = isMek ? getMekInventorySlots(be) : null;
-        if (ae2PartObj != null && isAe2GuiPart(ae2PartObj)) {
-            Object cfgInv = getAe2ConfigInventory(ae2PartObj);
-            Object upgInv = getAe2UpgradeInventory(ae2PartObj);
-            IItemHandler partStorage = unwrapAe2Inventory(ae2PartObj);
+        if (ae2GuiHost != null) {
+            Object cfgInv = getAe2ConfigInventory(ae2GuiHost);
+            Object upgInv = getAe2UpgradeInventory(ae2GuiHost);
+            IItemHandler partStorage = unwrapAe2Inventory(ae2GuiHost);
             int cfgTotal = getAe2ConfigSize(cfgInv);
-            int cfgAvail = getAe2AvailableConfigSlots(ae2PartObj, cfgInv, cfgTotal);
+            int cfgAvail = getAe2AvailableConfigSlots(ae2GuiHost, cfgInv, cfgTotal);
             int cfgDisplay = cfgTotal > 0
                 ? Math.min(cfgTotal, Math.min(63, cfgAvail + (cfgAvail < cfgTotal ? 9 : 0)))
                 : 0;
@@ -1726,7 +1903,7 @@ public class ContainerBridgeService {
                 if (i >= cfgAvail) sObj.addProperty("locked", true);
                 slotsArr.add(sObj);
             }
-            int storageCount = partStorage != null ? Math.min(partStorage.getSlots(), 36) : 0;
+            int storageCount = partStorage != null ? Math.min(partStorage.getSlots(), 72) : 0;
             for (int j = 0; j < storageCount; j++) {
                 ItemStack stack = partStorage.getStackInSlot(j);
                 JsonObject sObj = new JsonObject();
@@ -1772,17 +1949,82 @@ public class ContainerBridgeService {
                 }
             }
             JsonObject ae2PartInfo = new JsonObject();
-            ae2PartInfo.addProperty("partItemId", !ae2PartItemId.isBlank() ? ae2PartItemId : blockId);
-            ae2PartInfo.addProperty("partKind", classifyAe2PartKind(ae2PartObj, ae2PartItemId));
-            if (face != null) ae2PartInfo.addProperty("side", face.getName());
+            String effectivePartId = !ae2PartItemId.isBlank() ? ae2PartItemId : blockId;
+            ae2PartInfo.addProperty("partItemId", effectivePartId);
+            ae2PartInfo.addProperty("partKind", classifyAe2PartKind(ae2GuiHost, effectivePartId));
+            if (face != null && ae2PartObj != null) ae2PartInfo.addProperty("side", face.getName());
             ae2PartInfo.addProperty("availableConfigSlots", cfgAvail);
             ae2PartInfo.addProperty("totalConfigSlots", cfgTotal);
             ae2PartInfo.addProperty("upgradeSlots", upgradeCount);
-            ae2PartInfo.addProperty("hasPriority", ae2PartHasPriority(ae2PartObj));
+            ae2PartInfo.addProperty("hasPriority", ae2PartHasPriority(ae2GuiHost));
             ae2PartInfo.addProperty("configIsFilter", true);
-            JsonArray settingsArr = readAe2Settings(ae2PartObj);
+            if (getAe2InterfaceLogic(ae2GuiHost) != null) {
+                ae2PartInfo.addProperty("supportsConfigAmount", true);
+            }
+            JsonArray settingsArr = readAe2Settings(ae2GuiHost);
             if (!settingsArr.isEmpty()) ae2PartInfo.add("settings", settingsArr);
             out.add("ae2Part", ae2PartInfo);
+        } else if (isFunctionalDrawer(be)) {
+            JsonObject drawerInfo = buildFunctionalDrawerJson(be);
+            if (drawerInfo != null) out.add("drawer", drawerInfo);
+            IItemHandler storage = getFunctionalDrawerStorage(be);
+            int storageCount = storage != null ? Math.min(storage.getSlots(), 16) : 0;
+            for (int i = 0; i < storageCount; i++) {
+                ItemStack stack = storage.getStackInSlot(i);
+                int limit = 0;
+                try { limit = storage.getSlotLimit(i); } catch (Throwable ignored) {}
+                JsonObject sObj = new JsonObject();
+                sObj.addProperty("index", i);
+                sObj.addProperty("x", (i % 9) * 18);
+                sObj.addProperty("y", (i / 9) * 18);
+                if (limit > 0) sObj.addProperty("limit", limit);
+                if (stack.isEmpty()) {
+                    sObj.add("item", JsonNull.INSTANCE);
+                } else {
+                    JsonObject it = new JsonObject();
+                    it.addProperty("id", BuiltInRegistries.ITEM.getKey(stack.getItem()).toString());
+                    it.addProperty("count", stack.getCount());
+                    sObj.add("item", it);
+                }
+                sObj.addProperty("role", "storage");
+                slotsArr.add(sObj);
+            }
+            IItemHandler storageUpgrades = getFunctionalDrawerUpgrades(be, "getStorageUpgrades");
+            int sUpgCount = storageUpgrades != null ? Math.min(storageUpgrades.getSlots(), 8) : 0;
+            for (int u = 0; u < sUpgCount; u++) {
+                ItemStack stack = storageUpgrades.getStackInSlot(u);
+                JsonObject sObj = new JsonObject();
+                sObj.addProperty("index", storageCount + u);
+                sObj.addProperty("x", u * 18);
+                sObj.addProperty("y", 0);
+                if (stack.isEmpty()) sObj.add("item", JsonNull.INSTANCE);
+                else {
+                    JsonObject it = new JsonObject();
+                    it.addProperty("id", BuiltInRegistries.ITEM.getKey(stack.getItem()).toString());
+                    it.addProperty("count", stack.getCount());
+                    sObj.add("item", it);
+                }
+                sObj.addProperty("role", "upgrade");
+                slotsArr.add(sObj);
+            }
+            IItemHandler utilUpgrades = getFunctionalDrawerUpgrades(be, "getUtilityUpgrades");
+            int uUpgCount = utilUpgrades != null ? Math.min(utilUpgrades.getSlots(), 8) : 0;
+            for (int u = 0; u < uUpgCount; u++) {
+                ItemStack stack = utilUpgrades.getStackInSlot(u);
+                JsonObject sObj = new JsonObject();
+                sObj.addProperty("index", storageCount + sUpgCount + u);
+                sObj.addProperty("x", u * 18);
+                sObj.addProperty("y", 18);
+                if (stack.isEmpty()) sObj.add("item", JsonNull.INSTANCE);
+                else {
+                    JsonObject it = new JsonObject();
+                    it.addProperty("id", BuiltInRegistries.ITEM.getKey(stack.getItem()).toString());
+                    it.addProperty("count", stack.getCount());
+                    sObj.add("item", it);
+                }
+                sObj.addProperty("role", "extra");
+                slotsArr.add(sObj);
+            }
         } else if (mekSlots != null && !mekSlots.isEmpty()) {
             int count = Math.min(mekSlots.size(), 108);
             for (int i = 0; i < count; i++) {
@@ -1822,7 +2064,18 @@ public class ContainerBridgeService {
             }
         } else {
             IItemHandler handler = resolveItemHandler(level, pos, face);
-            if (handler != null) {
+            // Universal AbstractContainerMenu fallback: for modded machines whose real Menu exposes
+            // slots hidden from IItemHandler (e.g. upgrade/catalyst/output slots or custom containers),
+            // read the server's real AbstractContainerMenu non-player slots with real (x, y) coordinates!
+            JsonArray menuSlots = probeRealMenuSlots(level, pos, state, be, blockId);
+            int capSlots = handler != null ? Math.min(handler.getSlots(), 108)
+                : (be instanceof Container cont ? Math.min(cont.getContainerSize(), 108) : 0);
+            boolean useRealMenu = menuSlots != null && !menuSlots.isEmpty()
+                && (capSlots == 0 || (menuSlots.size() > capSlots && !blockId.startsWith("minecraft:")));
+            if (useRealMenu) {
+                slotsArr = menuSlots;
+                out.addProperty("menuBacked", true);
+            } else if (handler != null) {
                 int count = Math.min(handler.getSlots(), 108);
                 for (int i = 0; i < count; i++) {
                     ItemStack stack = handler.getStackInSlot(i);
@@ -2332,36 +2585,38 @@ public class ContainerBridgeService {
                     mb.getClass().getMethod("setContainerEditMode", modeCls).invoke(mb, next);
                 }
                 case "ae2_config_set" -> {
-                    Object part = resolveAe2CablePart(be, face);
-                    Object cfgInv = getAe2ConfigInventory(part);
-                    if (cfgInv == null) throw new IllegalStateException("该 AE2 部件没有过滤配置槽");
+                    Object host = resolveAe2GuiHost(be, face);
+                    Object cfgInv = getAe2ConfigInventory(host);
+                    if (cfgInv == null) throw new IllegalStateException("该 AE2 设备没有过滤配置槽");
                     int slotIndex = params.has("slotIndex") ? params.get("slotIndex").getAsInt() : -1;
                     int cfgTotal = getAe2ConfigSize(cfgInv);
-                    int cfgAvail = getAe2AvailableConfigSlots(part, cfgInv, cfgTotal);
+                    int cfgAvail = getAe2AvailableConfigSlots(host, cfgInv, cfgTotal);
                     if (slotIndex < 0 || slotIndex >= cfgAvail) {
                         throw new IllegalStateException("该过滤槽位尚未解锁（需安装容量卡）");
                     }
                     String itemId = params.has("itemId") && !params.get("itemId").isJsonNull()
                         ? params.get("itemId").getAsString() : null;
-                    setAe2ConfigSlot(cfgInv, slotIndex, itemId);
+                    long reqAmt = params.has("amount") && !params.get("amount").isJsonNull()
+                        ? params.get("amount").getAsLong() : 1L;
+                    setAe2ConfigSlot(cfgInv, slotIndex, itemId, reqAmt);
                 }
                 case "ae2_config_clear_all" -> {
-                    Object part = resolveAe2CablePart(be, face);
-                    Object cfgInv = getAe2ConfigInventory(part);
-                    if (cfgInv == null) throw new IllegalStateException("该 AE2 部件没有过滤配置槽");
+                    Object host = resolveAe2GuiHost(be, face);
+                    Object cfgInv = getAe2ConfigInventory(host);
+                    if (cfgInv == null) throw new IllegalStateException("该 AE2 设备没有过滤配置槽");
                     cfgInv.getClass().getMethod("clear").invoke(cfgInv);
                 }
                 case "ae2_setting_cycle" -> {
-                    Object part = resolveAe2CablePart(be, face);
-                    Object cm = getAe2ConfigManager(part);
-                    if (cm == null) throw new IllegalStateException("该 AE2 部件不支持参数配置");
+                    Object host = resolveAe2GuiHost(be, face);
+                    Object cm = getAe2ConfigManager(host);
+                    if (cm == null) throw new IllegalStateException("该 AE2 设备不支持参数配置");
                     String key = params.has("settingKey") ? params.get("settingKey").getAsString() : "";
                     String explicitVal = params.has("value") && !params.get("value").isJsonNull()
                         ? params.get("value").getAsString() : null;
                     Class<?> settingCls = Class.forName("appeng.api.config.Setting");
                     Object settingsObj = cm.getClass().getMethod("getSettings").invoke(cm);
                     if (!(settingsObj instanceof java.util.Collection<?> settings)) {
-                        throw new IllegalStateException("无法读取 AE2 部件配置项");
+                        throw new IllegalStateException("无法读取 AE2 设备配置项");
                     }
                     Object targetSetting = null;
                     Method getName = settingCls.getMethod("getName");
@@ -2390,6 +2645,36 @@ public class ContainerBridgeService {
                             }
                             Object nextVal = list.get((curIdx + 1) % list.size());
                             setFromString.invoke(targetSetting, cm, nextVal.toString());
+                        }
+                    }
+                }
+                case "drawer_toggle_lock" -> {
+                    if (!isFunctionalDrawer(be)) throw new IllegalStateException("该方块不是 Functional Storage 抽屉");
+                    be.getClass().getMethod("toggleLocking").invoke(be);
+                }
+                case "drawer_insert_all" -> {
+                    if (!isFunctionalDrawer(be)) throw new IllegalStateException("该方块不是 Functional Storage 抽屉");
+                    IItemHandler storage = getFunctionalDrawerStorage(be);
+                    if (storage == null) throw new IllegalStateException("该抽屉没有物品存储槽");
+                    int targetDrawerSlot = params.has("slotIndex") && !params.get("slotIndex").isJsonNull()
+                        ? params.get("slotIndex").getAsInt() : -1;
+                    for (int pi = 0; pi < PlayerContextService.TOTAL_INVENTORY_SLOTS; pi++) {
+                        ItemStack pStack = playerService.getInventoryItem(player, pi);
+                        if (pStack.isEmpty()) continue;
+                        ItemStack rem = pStack.copy();
+                        if (targetDrawerSlot >= 0 && targetDrawerSlot < storage.getSlots()) {
+                            rem = storage.insertItem(targetDrawerSlot, rem, false);
+                        } else {
+                            for (int s = 0; s < storage.getSlots() && !rem.isEmpty(); s++) {
+                                // Only insert into non-empty or matching locked slots during insert-all
+                                ItemStack cur = storage.getStackInSlot(s);
+                                if (!cur.isEmpty() && ItemStack.isSameItemSameComponents(cur, rem)) {
+                                    rem = storage.insertItem(s, rem, false);
+                                }
+                            }
+                        }
+                        if (rem.getCount() != pStack.getCount()) {
+                            playerService.setInventoryItem(player, pi, rem.isEmpty() ? ItemStack.EMPTY : rem);
                         }
                     }
                 }
@@ -2429,7 +2714,7 @@ public class ContainerBridgeService {
 
         int cfgTotal = getAe2ConfigSize(cfgInv);
         int cfgAvail = getAe2AvailableConfigSlots(part, cfgInv, cfgTotal);
-        int storageCount = partStorage != null ? Math.min(partStorage.getSlots(), 36) : 0;
+        int storageCount = partStorage != null ? Math.min(partStorage.getSlots(), 72) : 0;
         int upgradeBase = cfgTotal + storageCount;
         int upgradeCount = upgHandler != null ? Math.min(upgHandler.getSlots(), 8) : 0;
 
@@ -2583,14 +2868,33 @@ public class ContainerBridgeService {
         int amount = params.has("amount") ? Math.max(1, Math.min(64, params.get("amount").getAsInt())) : 64;
 
         BlockEntity be = level.getBlockEntity(pos);
-        if (isAe2CableBus(be)) {
-            Object part = resolveAe2CablePart(be, face);
-            if (part != null && isAe2GuiPart(part)) {
-                return transferAe2CableBusPart(level, player, pos, face, be, part, params, direction, amount);
-            }
+        Object ae2Host = resolveAe2GuiHost(be, face);
+        if (ae2Host != null) {
+            return transferAe2CableBusPart(level, player, pos, face, be, ae2Host, params, direction, amount);
+        }
+        if (isFunctionalDrawer(be)) {
+            return transferFunctionalDrawer(level, player, pos, face, be, params, direction, amount);
         }
         List<Object> mekSlots = isMekanismTile(be) ? getMekInventorySlots(be) : null;
         IItemHandler handler = resolveItemHandler(level, pos, face);
+        if (mekSlots == null && be != null && !isAe2InternalGuiTile(be) && ("to_player".equals(direction) || "to_machine".equals(direction))) {
+            int reqSlot = params.has("slotIndex") && !params.get("slotIndex").isJsonNull()
+                ? params.get("slotIndex").getAsInt() : -1;
+            int capSlots = handler != null ? handler.getSlots() : (be instanceof Container c ? c.getContainerSize() : 0);
+            if (capSlots == 0 || (reqSlot >= capSlots)) {
+                BlockState st = level.getBlockState(pos);
+                String itemId = params.has("itemId") && !params.get("itemId").isJsonNull() ? params.get("itemId").getAsString() : null;
+                int prefPlayerSlot = params.has("playerSlot") && !params.get("playerSlot").isJsonNull() ? params.get("playerSlot").getAsInt() : -1;
+                if (transferViaRealMenu(level, player, pos, st, be, direction, reqSlot, amount, itemId, prefPlayerSlot)) {
+                    be.setChanged();
+                    level.sendBlockUpdated(pos, st, st, 3);
+                    JsonObject out = new JsonObject();
+                    out.add("menu", buildMenuState(level, pos, face));
+                    out.add("player", playerService.getPlayerStateJson());
+                    return out;
+                }
+            }
+        }
 
         if ("fluid_interact".equals(direction)) {
             IFluidHandler fluidHandler = resolveFluids(level, pos);
@@ -2908,6 +3212,440 @@ public class ContainerBridgeService {
         out.add("menu", buildMenuState(level, pos, face));
         out.add("player", playerService.getPlayerStateJson());
         return out;
+    }
+
+    // --- Functional Storage Drawer Bridge ---
+
+    public boolean isFunctionalDrawer(BlockEntity be) {
+        if (be == null) return false;
+        String cn = be.getClass().getName();
+        if (!cn.startsWith("com.buuz135.functionalstorage.block.tile.")) return false;
+        if (cn.contains("Controller") || cn.contains("Armory")) return false;
+        try {
+            be.getClass().getMethod("getStorageUpgrades");
+            return true;
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    public IItemHandler getFunctionalDrawerStorage(BlockEntity be) {
+        if (be == null) return null;
+        try {
+            Object st = be.getClass().getMethod("getStorage").invoke(be);
+            if (st instanceof IItemHandler ih) return ih;
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private IItemHandler getFunctionalDrawerUpgrades(BlockEntity be, String methodName) {
+        if (be == null) return null;
+        try {
+            Object upg = be.getClass().getMethod(methodName).invoke(be);
+            if (upg instanceof IItemHandler ih) return ih;
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    public JsonObject buildFunctionalDrawerJson(BlockEntity be) {
+        if (!isFunctionalDrawer(be)) return null;
+        JsonObject out = new JsonObject();
+        String cn = be.getClass().getSimpleName();
+        String drawerType = "X_1";
+        try {
+            Object dt = be.getClass().getMethod("getDrawerType").invoke(be);
+            if (dt != null) drawerType = dt.toString();
+        } catch (Throwable ignored) {
+            if (cn.contains("SimpleCompacting")) drawerType = "SIMPLE_COMPACTING";
+            else if (cn.contains("Compacting")) drawerType = "COMPACTING";
+            else if (cn.contains("Fluid")) drawerType = "FLUID";
+            else if (cn.contains("Ender")) drawerType = "ENDER";
+        }
+        out.addProperty("drawerType", drawerType);
+        try {
+            Object facing = be.getClass().getMethod("getFacingDirection").invoke(be);
+            if (facing instanceof Direction d) out.addProperty("facing", d.getName());
+        } catch (Throwable ignored) {}
+        boolean locked = false;
+        try { locked = Boolean.TRUE.equals(be.getClass().getMethod("isLocked").invoke(be)); } catch (Throwable ignored) {}
+        boolean voidUpg = false;
+        try { voidUpg = Boolean.TRUE.equals(be.getClass().getMethod("isVoid").invoke(be)); } catch (Throwable ignored) {}
+        boolean creative = false;
+        try { creative = Boolean.TRUE.equals(be.getClass().getMethod("isCreative").invoke(be)); } catch (Throwable ignored) {}
+        float mult = 1.0f;
+        try {
+            Object m = be.getClass().getMethod("getStorageMultiplier").invoke(be);
+            if (m instanceof Number n && Float.isFinite(n.floatValue())) mult = n.floatValue();
+        } catch (Throwable ignored) {}
+        out.addProperty("locked", locked);
+        out.addProperty("voidUpgrade", voidUpg);
+        out.addProperty("creative", creative);
+        out.addProperty("multiplier", mult);
+
+        JsonArray slotList = new JsonArray();
+        IItemHandler storage = getFunctionalDrawerStorage(be);
+        if (storage != null) {
+            List<?> bigStacks = null;
+            List<?> compactResults = null;
+            try {
+                Object bs = storage.getClass().getMethod("getStoredStacks").invoke(storage);
+                if (bs instanceof List<?> list) bigStacks = list;
+            } catch (Throwable ignored) {}
+            try {
+                Object cr = storage.getClass().getMethod("getResultList").invoke(storage);
+                if (cr instanceof List<?> list) compactResults = list;
+            } catch (Throwable ignored) {}
+            int n = Math.min(storage.getSlots(), 8);
+            for (int i = 0; i < n; i++) {
+                ItemStack stack = storage.getStackInSlot(i);
+                int count = stack.isEmpty() ? 0 : stack.getCount();
+                String itemId = stack.isEmpty() ? "" : BuiltInRegistries.ITEM.getKey(stack.getItem()).toString();
+                if (bigStacks != null && i < bigStacks.size()) {
+                    Object bsObj = bigStacks.get(i);
+                    if (bsObj != null) {
+                        try {
+                            Object amtObj = bsObj.getClass().getMethod("getAmount").invoke(bsObj);
+                            if (amtObj instanceof Number num) count = Math.max(0, num.intValue());
+                            if (itemId.isEmpty()) {
+                                Object stObj = bsObj.getClass().getMethod("getStack").invoke(bsObj);
+                                if (stObj instanceof ItemStack is && !is.isEmpty()) {
+                                    itemId = BuiltInRegistries.ITEM.getKey(is.getItem()).toString();
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                } else if (compactResults != null && i < compactResults.size() && itemId.isEmpty()) {
+                    Object crObj = compactResults.get(i);
+                    if (crObj != null) {
+                        try {
+                            Object stObj = crObj.getClass().getMethod("getResult").invoke(crObj);
+                            if (stObj instanceof ItemStack is && !is.isEmpty()) {
+                                itemId = BuiltInRegistries.ITEM.getKey(is.getItem()).toString();
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                }
+                int limit = 0;
+                try { limit = storage.getSlotLimit(i); } catch (Throwable ignored) {}
+                JsonObject so = new JsonObject();
+                so.addProperty("index", i);
+                so.addProperty("itemId", itemId);
+                so.addProperty("count", count);
+                so.addProperty("limit", limit);
+                slotList.add(so);
+            }
+        } else {
+            // Fluid Drawer
+            try {
+                Object fh = be.getClass().getMethod("getFluidHandler").invoke(be);
+                if (fh instanceof IFluidHandler fluids) {
+                    FluidStack[] filters = null;
+                    try {
+                        Object fsObj = fh.getClass().getMethod("getFilterStack").invoke(fh);
+                        if (fsObj instanceof FluidStack[] arr) filters = arr;
+                    } catch (Throwable ignored) {}
+                    int tanks = Math.min(fluids.getTanks(), 8);
+                    for (int i = 0; i < tanks; i++) {
+                        FluidStack fs = fluids.getFluidInTank(i);
+                        int cap = fluids.getTankCapacity(i);
+                        String fid = !fs.isEmpty() ? BuiltInRegistries.FLUID.getKey(fs.getFluid()).toString() : "";
+                        if (fid.isEmpty() && filters != null && i < filters.length && filters[i] != null && !filters[i].isEmpty()) {
+                            fid = BuiltInRegistries.FLUID.getKey(filters[i].getFluid()).toString();
+                        }
+                        JsonObject so = new JsonObject();
+                        so.addProperty("index", i);
+                        so.addProperty("itemId", fid);
+                        so.addProperty("count", fs.getAmount());
+                        so.addProperty("limit", cap);
+                        so.addProperty("fluid", true);
+                        slotList.add(so);
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        out.add("slots", slotList);
+        IItemHandler sUpg = getFunctionalDrawerUpgrades(be, "getStorageUpgrades");
+        IItemHandler uUpg = getFunctionalDrawerUpgrades(be, "getUtilityUpgrades");
+        out.addProperty("storageUpgradeSlots", sUpg != null ? sUpg.getSlots() : 0);
+        out.addProperty("utilityUpgradeSlots", uUpg != null ? uUpg.getSlots() : 0);
+        return out;
+    }
+
+    private JsonObject transferFunctionalDrawer(
+        ServerLevel level,
+        ServerPlayer player,
+        BlockPos pos,
+        Direction face,
+        BlockEntity be,
+        JsonObject params,
+        String direction,
+        int amount
+    ) {
+        IItemHandler storage = getFunctionalDrawerStorage(be);
+        IItemHandler sUpg = getFunctionalDrawerUpgrades(be, "getStorageUpgrades");
+        IItemHandler uUpg = getFunctionalDrawerUpgrades(be, "getUtilityUpgrades");
+        int storageCount = storage != null ? Math.min(storage.getSlots(), 16) : 0;
+        int sUpgCount = sUpg != null ? Math.min(sUpg.getSlots(), 8) : 0;
+        int uUpgBase = storageCount + sUpgCount;
+        int uUpgCount = uUpg != null ? Math.min(uUpg.getSlots(), 8) : 0;
+
+        int slotIndex = params.has("slotIndex") && !params.get("slotIndex").isJsonNull()
+            ? params.get("slotIndex").getAsInt() : -1;
+        boolean upgradeChanged = false;
+
+        if ("to_player".equals(direction)) {
+            if (slotIndex >= 0 && slotIndex < storageCount && storage != null) {
+                ItemStack extracted = storage.extractItem(slotIndex, amount, false);
+                if (!extracted.isEmpty()) {
+                    playerService.insertNoDrop(player.getInventory(), extracted, true);
+                }
+            } else if (slotIndex >= storageCount && slotIndex < uUpgBase && sUpg != null) {
+                ItemStack extracted = sUpg.extractItem(slotIndex - storageCount, amount, false);
+                if (!extracted.isEmpty()) {
+                    playerService.insertNoDrop(player.getInventory(), extracted, true);
+                    upgradeChanged = true;
+                }
+            } else if (slotIndex >= uUpgBase && slotIndex < uUpgBase + uUpgCount && uUpg != null) {
+                ItemStack extracted = uUpg.extractItem(slotIndex - uUpgBase, amount, false);
+                if (!extracted.isEmpty()) {
+                    playerService.insertNoDrop(player.getInventory(), extracted, true);
+                    upgradeChanged = true;
+                }
+            }
+        } else if ("to_machine".equals(direction)) {
+            String itemId = params.has("itemId") && !params.get("itemId").isJsonNull()
+                ? params.get("itemId").getAsString() : "";
+            int prefPlayerSlot = params.has("playerSlot") && !params.get("playerSlot").isJsonNull()
+                ? params.get("playerSlot").getAsInt() : -1;
+            int foundSlot = -1;
+            if (prefPlayerSlot >= 0 && prefPlayerSlot < PlayerContextService.TOTAL_INVENTORY_SLOTS) {
+                ItemStack cand = playerService.getInventoryItem(player, prefPlayerSlot);
+                if (!cand.isEmpty() && BuiltInRegistries.ITEM.getKey(cand.getItem()).toString().equals(itemId)) {
+                    foundSlot = prefPlayerSlot;
+                }
+            }
+            if (foundSlot < 0) {
+                for (int i = 0; i < PlayerContextService.TOTAL_INVENTORY_SLOTS; i++) {
+                    ItemStack cand = playerService.getInventoryItem(player, i);
+                    if (!cand.isEmpty() && BuiltInRegistries.ITEM.getKey(cand.getItem()).toString().equals(itemId)) {
+                        foundSlot = i;
+                        break;
+                    }
+                }
+            }
+            if (foundSlot < 0) throw new IllegalStateException("背包中没有 " + itemId);
+            ItemStack src = playerService.getInventoryItem(player, foundSlot);
+            int toMove = Math.min(amount, src.getCount());
+
+            if (slotIndex >= storageCount && slotIndex < uUpgBase && sUpg != null) {
+                ItemStack rem = sUpg.insertItem(slotIndex - storageCount, src.copyWithCount(1), false);
+                if (rem.getCount() >= 1) throw new IllegalStateException("该槽位仅支持 Functional Storage 存储升级插件");
+                src.shrink(1);
+                if (src.isEmpty()) playerService.setInventoryItem(player, foundSlot, ItemStack.EMPTY);
+                upgradeChanged = true;
+            } else if (slotIndex >= uUpgBase && slotIndex < uUpgBase + uUpgCount && uUpg != null) {
+                ItemStack rem = uUpg.insertItem(slotIndex - uUpgBase, src.copyWithCount(1), false);
+                if (rem.getCount() >= 1) throw new IllegalStateException("该槽位仅支持 Functional Storage 功能插件（虚空/拉取/推送/红石等）");
+                src.shrink(1);
+                if (src.isEmpty()) playerService.setInventoryItem(player, foundSlot, ItemStack.EMPTY);
+                upgradeChanged = true;
+            } else if (slotIndex >= 0 && slotIndex < storageCount && storage != null) {
+                ItemStack rem = storage.insertItem(slotIndex, src.copyWithCount(toMove), false);
+                int moved = toMove - rem.getCount();
+                if (moved > 0) {
+                    src.shrink(moved);
+                    if (src.isEmpty()) playerService.setInventoryItem(player, foundSlot, ItemStack.EMPTY);
+                }
+            } else if (slotIndex < 0 && storage != null) {
+                ItemStack rem = insertIntoBlock(be, null, storage, src.copyWithCount(toMove), -1);
+                int moved = toMove - rem.getCount();
+                if (moved > 0) {
+                    src.shrink(moved);
+                    if (src.isEmpty()) playerService.setInventoryItem(player, foundSlot, ItemStack.EMPTY);
+                }
+            }
+        }
+
+        if (upgradeChanged) {
+            try { be.getClass().getMethod("recalculateUpgrades").invoke(be); } catch (Throwable ignored) {}
+        }
+        be.setChanged();
+        try { be.getClass().getMethod("markForUpdate").invoke(be); } catch (Throwable ignored) {}
+        BlockState st = level.getBlockState(pos);
+        level.sendBlockUpdated(pos, st, st, 3);
+        JsonObject out = new JsonObject();
+        out.add("menu", buildMenuState(level, pos, face));
+        out.add("player", playerService.getPlayerStateJson());
+        return out;
+    }
+
+    // --- Universal AbstractContainerMenu Fallback ---
+
+    private MenuProvider resolveMenuProvider(ServerLevel level, BlockPos pos, BlockState state, BlockEntity be) {
+        if (be instanceof MenuProvider mp) return mp;
+        try {
+            return state.getMenuProvider(level, pos);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private String classifyRealMenuSlotRole(net.minecraft.world.inventory.Slot slot) {
+        String cn = slot.getClass().getSimpleName().toLowerCase();
+        if (cn.contains("result") || cn.contains("output")) return "output";
+        if (cn.contains("fuel")) return "fuel";
+        if (cn.contains("upgrade") || cn.contains("augment")) return "upgrade";
+        if (cn.contains("energy") || cn.contains("battery") || cn.contains("charge")) return "energy";
+        if (cn.contains("fluid") || cn.contains("bucket") || cn.contains("tank") || cn.contains("catalyst")) return "extra";
+        if (cn.contains("filter") || cn.contains("ghost") || cn.contains("fake")) return "filter";
+        if (cn.contains("input")) return "input";
+        try {
+            if (!slot.mayPlace(new ItemStack(Items.STONE))) return "output";
+        } catch (Throwable ignored) {}
+        return "storage";
+    }
+
+    private JsonArray probeRealMenuSlots(ServerLevel level, BlockPos pos, BlockState state, BlockEntity be, String blockId) {
+        MenuProvider provider = resolveMenuProvider(level, pos, state, be);
+        if (provider == null) return null;
+        ServerPlayer player = playerService.resolvePlayer(level);
+        net.minecraft.world.inventory.AbstractContainerMenu menu = null;
+        try {
+            menu = provider.createMenu(0, player.getInventory(), player);
+            if (menu == null || menu.slots == null || menu.slots.isEmpty()) return null;
+            JsonArray arr = new JsonArray();
+            int idx = 0;
+            for (net.minecraft.world.inventory.Slot s : menu.slots) {
+                if (s == null || s.container instanceof net.minecraft.world.entity.player.Inventory) continue;
+                if (idx >= 108) break;
+                ItemStack stack = s.getItem();
+                JsonObject sObj = new JsonObject();
+                sObj.addProperty("index", idx);
+                sObj.addProperty("x", s.x);
+                sObj.addProperty("y", s.y);
+                if (stack == null || stack.isEmpty()) {
+                    sObj.add("item", JsonNull.INSTANCE);
+                } else {
+                    JsonObject it = new JsonObject();
+                    it.addProperty("id", BuiltInRegistries.ITEM.getKey(stack.getItem()).toString());
+                    it.addProperty("count", stack.getCount());
+                    JsonObject pat = dev.webmodpacks.bridge.adapter.Ae2PatternMetadata.describe(stack, level);
+                    if (pat != null) it.add("pattern", pat);
+                    sObj.add("item", it);
+                }
+                sObj.addProperty("role", classifyRealMenuSlotRole(s));
+                arr.add(sObj);
+                idx++;
+            }
+            return arr;
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (menu != null) {
+                try { menu.removed(player); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private boolean transferViaRealMenu(
+        ServerLevel level,
+        ServerPlayer player,
+        BlockPos pos,
+        BlockState state,
+        BlockEntity be,
+        String direction,
+        int slotIndex,
+        int amount,
+        String itemId,
+        int prefPlayerSlot
+    ) {
+        MenuProvider provider = resolveMenuProvider(level, pos, state, be);
+        if (provider == null) return false;
+        net.minecraft.world.inventory.AbstractContainerMenu menu = null;
+        try {
+            menu = provider.createMenu(0, player.getInventory(), player);
+            if (menu == null || menu.slots == null) return false;
+            java.util.List<net.minecraft.world.inventory.Slot> machineSlots = new java.util.ArrayList<>();
+            for (net.minecraft.world.inventory.Slot s : menu.slots) {
+                if (s != null && !(s.container instanceof net.minecraft.world.entity.player.Inventory)) {
+                    machineSlots.add(s);
+                }
+            }
+            if (machineSlots.isEmpty()) return false;
+            if ("to_player".equals(direction)) {
+                if (slotIndex < 0 || slotIndex >= machineSlots.size()) return false;
+                net.minecraft.world.inventory.Slot target = machineSlots.get(slotIndex);
+                if (!target.hasItem() || !target.mayPickup(player)) return false;
+                ItemStack taken = target.safeTake(amount, Integer.MAX_VALUE, player);
+                if (!taken.isEmpty()) {
+                    playerService.insertNoDrop(player.getInventory(), taken, true);
+                    target.setChanged();
+                    menu.broadcastChanges();
+                    return true;
+                }
+                return false;
+            }
+            if ("to_machine".equals(direction) && itemId != null && !itemId.isBlank()) {
+                int foundSlot = -1;
+                if (prefPlayerSlot >= 0 && prefPlayerSlot < PlayerContextService.TOTAL_INVENTORY_SLOTS) {
+                    ItemStack cand = playerService.getInventoryItem(player, prefPlayerSlot);
+                    if (!cand.isEmpty() && BuiltInRegistries.ITEM.getKey(cand.getItem()).toString().equals(itemId)) {
+                        foundSlot = prefPlayerSlot;
+                    }
+                }
+                if (foundSlot < 0) {
+                    for (int i = 0; i < PlayerContextService.TOTAL_INVENTORY_SLOTS; i++) {
+                        ItemStack cand = playerService.getInventoryItem(player, i);
+                        if (!cand.isEmpty() && BuiltInRegistries.ITEM.getKey(cand.getItem()).toString().equals(itemId)) {
+                            foundSlot = i;
+                            break;
+                        }
+                    }
+                }
+                if (foundSlot < 0) return false;
+                ItemStack src = playerService.getInventoryItem(player, foundSlot);
+                int toMove = Math.min(amount, src.getCount());
+                ItemStack moving = src.copyWithCount(toMove);
+                if (slotIndex >= 0 && slotIndex < machineSlots.size()) {
+                    net.minecraft.world.inventory.Slot target = machineSlots.get(slotIndex);
+                    if (!target.mayPlace(moving)) return false;
+                    ItemStack rem = target.safeInsert(moving, toMove);
+                    int moved = toMove - rem.getCount();
+                    if (moved > 0) {
+                        src.shrink(moved);
+                        if (src.isEmpty()) playerService.setInventoryItem(player, foundSlot, ItemStack.EMPTY);
+                        target.setChanged();
+                        menu.broadcastChanges();
+                        return true;
+                    }
+                    return false;
+                }
+                int totalMoved = 0;
+                for (net.minecraft.world.inventory.Slot target : machineSlots) {
+                    if (moving.isEmpty()) break;
+                    if (!target.mayPlace(moving)) continue;
+                    int before = moving.getCount();
+                    moving = target.safeInsert(moving, before);
+                    int moved = before - moving.getCount();
+                    if (moved > 0) {
+                        totalMoved += moved;
+                        target.setChanged();
+                    }
+                }
+                if (totalMoved > 0) {
+                    src.shrink(totalMoved);
+                    if (src.isEmpty()) playerService.setInventoryItem(player, foundSlot, ItemStack.EMPTY);
+                    menu.broadcastChanges();
+                    return true;
+                }
+            }
+            return false;
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            if (menu != null) {
+                try { menu.removed(player); } catch (Throwable ignored) {}
+            }
+        }
     }
 
     private IItemHandler resolveItemHandler(ServerLevel level, BlockPos pos) {

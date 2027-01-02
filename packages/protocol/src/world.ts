@@ -95,6 +95,8 @@ export interface MachineSlot {
   role?: 'input' | 'output' | 'fuel' | 'upgrade' | 'storage' | 'energy' | 'extra' | 'cell' | 'filter';
   /** True when a config/filter slot is locked (e.g. AE2 bus slot requiring a Capacity Card). */
   locked?: boolean;
+  /** Optional per-slot capacity (e.g. Functional Storage drawer slot limit). */
+  limit?: number;
 }
 
 export interface Ae2PartSetting {
@@ -104,7 +106,7 @@ export interface Ae2PartSetting {
 }
 
 export interface Ae2PartGuiInfo {
-  /** Exact part item id (e.g. ae2:export_bus, ae2:import_bus, ae2:storage_bus). */
+  /** Exact part item id (e.g. ae2:export_bus, ae2:import_bus, ae2:storage_bus, ae2:interface, ae2:pattern_provider). */
   partItemId: string;
   /** Part category (export_bus, import_bus, storage_bus, interface, pattern_provider, generic). */
   partKind: string;
@@ -115,7 +117,29 @@ export interface Ae2PartGuiInfo {
   hasPriority?: boolean;
   /** True when config slots are ghost/filter slots (do not consume player items). */
   configIsFilter?: boolean;
+  /** True when config filter slots accept a target amount (e.g. ME Interface stock count). */
+  supportsConfigAmount?: boolean;
   settings?: Ae2PartSetting[];
+}
+
+export interface FunctionalDrawerSlotInfo {
+  index: number;
+  itemId: string;
+  count: number;
+  limit: number;
+  fluid?: boolean;
+}
+
+export interface FunctionalDrawerState {
+  drawerType: string;
+  facing?: BlockFace;
+  locked: boolean;
+  voidUpgrade: boolean;
+  creative: boolean;
+  multiplier: number;
+  slots: FunctionalDrawerSlotInfo[];
+  storageUpgradeSlots: number;
+  utilityUpgradeSlots: number;
 }
 
 export interface MachineUpgradeInfo {
@@ -195,8 +219,12 @@ export interface MachineMenuState {
   mekRedstone?: MekRedstoneState;
   /** Mekanism multiblock structure state, stats, and controls */
   mekMultiblock?: MekMultiblockState;
-  /** AE2 cable-bus part metadata (Export/Import/Storage Bus, Interface, etc.) */
+  /** AE2 cable-bus part / ME Interface / Pattern Provider metadata */
   ae2Part?: Ae2PartGuiInfo;
+  /** Functional Storage drawer metadata (slot counts, capacities, lock/void/upgrades) */
+  drawer?: FunctionalDrawerState;
+  /** True when slots were read from the server's real AbstractContainerMenu */
+  menuBacked?: boolean;
 }
 
 export interface WorldSnapshot {

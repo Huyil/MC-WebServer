@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
-import type { BlockFace, BlockStateInfo, PlayerControlState, Vec3, WorldMobEntity } from '@wmp/protocol';
+import type { BlockFace, BlockStateInfo, FunctionalDrawerState, PlayerControlState, Vec3, WorldMobEntity } from '@wmp/protocol';
 import { matchesMouseBinding, useGameStore, type CreateScrollItem } from '../store/gameStore';
 import {
   CreateScrollOverlayHost,
@@ -69,6 +69,7 @@ import { MobEntityInstance } from './MobEntity3D';
 import { GeckoBlockInstance } from './GeckoModel3D';
 import { Ae2InscriberInstance } from './Ae2Inscriber3D';
 import { Ae2CableBusInstance, type CableBusExtraData } from './Ae2CableBus3D';
+import { DrawerFaceInstance } from './DrawerFace3D';
 import {
   MekanismWindGeneratorInstance,
   MekanismTurbineRotorInstance,
@@ -398,6 +399,8 @@ export function WorldCanvas() {
     cableBusInstances: Map<string, Ae2CableBusInstance>;
     mekMachineGroup: THREE.Group;
     mekMachineInstances: Map<string, MekanismWindGeneratorInstance | MekanismTurbineRotorInstance>;
+    drawerFaceGroup: THREE.Group;
+    drawerFaceInstances: Map<string, DrawerFaceInstance>;
     dropsGroup: THREE.Group;
     displayItemGroup: THREE.Group;
     filterMarkerGroup: THREE.Group;
@@ -456,6 +459,7 @@ export function WorldCanvas() {
     const inscriberGroup = new THREE.Group();
     const cableBusGroup = new THREE.Group();
     const mekMachineGroup = new THREE.Group();
+    const drawerFaceGroup = new THREE.Group();
     const dropsGroup = new THREE.Group();
     const displayItemGroup = new THREE.Group();
     const filterMarkerGroup = new THREE.Group();
@@ -469,6 +473,7 @@ export function WorldCanvas() {
     scene.add(inscriberGroup);
     scene.add(cableBusGroup);
     scene.add(mekMachineGroup);
+    scene.add(drawerFaceGroup);
     scene.add(dropsGroup);
     scene.add(displayItemGroup);
     scene.add(filterMarkerGroup);
@@ -771,6 +776,8 @@ export function WorldCanvas() {
       cableBusInstances: new Map<string, Ae2CableBusInstance>(),
       mekMachineGroup,
       mekMachineInstances: new Map<string, MekanismWindGeneratorInstance | MekanismTurbineRotorInstance>(),
+      drawerFaceGroup,
+      drawerFaceInstances: new Map<string, DrawerFaceInstance>(),
       dropsGroup,
       displayItemGroup,
       filterMarkerGroup,
@@ -3828,6 +3835,10 @@ export function WorldCanvas() {
         mm.dispose();
       }
       state.mekMachineInstances.clear();
+      for (const df of state.drawerFaceInstances.values()) {
+        df.dispose();
+      }
+      state.drawerFaceInstances.clear();
       for (const inst of state.mobInstances.values()) {
         inst.dispose();
       }
@@ -4333,6 +4344,43 @@ export function WorldCanvas() {
         phase: ((Math.abs(bx) * 7 + Math.abs(by) * 13 + Math.abs(bz) * 3) % 31) * 0.2,
       };
       ctx.displayItemGroup.add(group);
+    }
+
+    // Functional Storage 3D drawer front-face item icons & counts
+    const activeDrawerKeys = new Set<string>();
+    for (const [key, be] of Object.entries(blockEntities ?? {})) {
+      const drawerData = be?.extra?.drawer as FunctionalDrawerState | undefined;
+      if (!drawerData) continue;
+      const parts = key.split(',');
+      if (parts.length !== 3) continue;
+      const bx = Number(parts[0]);
+      const by = Number(parts[1]);
+      const bz = Number(parts[2]);
+      if (!Number.isFinite(bx) || !Number.isFinite(by) || !Number.isFinite(bz)) continue;
+      const lx = bx - origin.x;
+      const ly = by - origin.y;
+      const lz = bz - origin.z;
+      if (lx < 0 || lx >= sx || ly < 0 || ly >= sy || lz < 0 || lz >= sz) continue;
+      const st = palette[blocks[lx + sx * (lz + sz * ly)]];
+      if (!st || st.id === 'minecraft:air') continue;
+      activeDrawerKeys.add(key);
+      const facing = (drawerData.facing || st.props?.subfacing || st.props?.facing || st.props?.horizontal_facing || 'north') as BlockFace;
+      const stateWithFacing: FunctionalDrawerState = { ...drawerData, facing };
+      const existing = ctx.drawerFaceInstances.get(key);
+      if (existing) {
+        existing.update(stateWithFacing);
+      } else {
+        const inst = new DrawerFaceInstance(bx, by, bz, stateWithFacing);
+        ctx.drawerFaceInstances.set(key, inst);
+        ctx.drawerFaceGroup.add(inst.mesh);
+      }
+    }
+    for (const [key, inst] of ctx.drawerFaceInstances) {
+      if (!activeDrawerKeys.has(key)) {
+        ctx.drawerFaceGroup.remove(inst.mesh);
+        inst.dispose();
+        ctx.drawerFaceInstances.delete(key);
+      }
     }
 
     // Create filtering-behaviour markers: small billboarded filter item above/on the host block

@@ -752,9 +752,12 @@ public class Ae2BridgeAdapter {
                             if (aeKey == null || amount <= 0) continue;
                             if (!"item".equals(classifyKeyKind(aeKey))) continue;
                             JsonObject slotObj = new JsonObject();
-                            slotObj.addProperty("id", extractKeyId(aeKey));
+                            String idStr = extractKeyId(aeKey);
+                            slotObj.addProperty("id", idStr);
                             slotObj.addProperty("count", amount);
                             slotObj.addProperty("ae", true);
+                            JsonObject patMeta = describePatternKey(aeKey, idStr, activeLevel());
+                            if (patMeta != null) slotObj.add("pattern", patMeta);
                             arr.add(slotObj);
                             count++;
                         }
@@ -1061,6 +1064,10 @@ public class Ae2BridgeAdapter {
                         itemObj.addProperty("kind", kind);
                         itemObj.addProperty("amount", amount);
                         itemObj.addProperty("craftable", "item".equals(kind) && craftableSet.contains(idStr));
+                        if ("item".equals(kind)) {
+                            JsonObject patMeta = describePatternKey(key, idStr, activeLevel());
+                            if (patMeta != null) itemObj.add("pattern", patMeta);
+                        }
                         itemsArr.add(itemObj);
                     }
                 }
@@ -2291,18 +2298,49 @@ public class Ae2BridgeAdapter {
         }
     }
 
+    private static JsonObject describePatternKey(Object aeKey, String idStr, ServerLevel level) {
+        if (aeKey == null || idStr == null || level == null) return null;
+        if (!idStr.contains("pattern") || BLANK_PATTERN_ID.equals(idStr)) return null;
+        try {
+            Object stObj = aeKey.getClass().getMethod("toStack", int.class).invoke(aeKey, 1);
+            if (stObj instanceof ItemStack st && !st.isEmpty()) {
+                return Ae2PatternMetadata.describe(st, level);
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
     private Object resolvePriorityTarget(BlockEntity be, JsonObject params) {
         if (be == null) return null;
+        Object target = be;
         if (be.getClass().getName().endsWith(".CableBusBlockEntity") && params != null && params.has("face") && !params.get("face").isJsonNull()) {
             net.minecraft.core.Direction d = net.minecraft.core.Direction.byName(params.get("face").getAsString());
             if (d != null) {
                 try {
                     Object part = be.getClass().getMethod("getPart", net.minecraft.core.Direction.class).invoke(be, d);
-                    if (part != null) return part;
+                    if (part != null) target = part;
                 } catch (Throwable ignored) {}
             }
         }
-        return be;
+        try {
+            target.getClass().getMethod("getPriority");
+            return target;
+        } catch (NoSuchMethodException ignored) {}
+        try {
+            Object il = target.getClass().getMethod("getInterfaceLogic").invoke(target);
+            if (il != null) {
+                il.getClass().getMethod("getPriority");
+                return il;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Object logic = target.getClass().getMethod("getLogic").invoke(target);
+            if (logic != null) {
+                logic.getClass().getMethod("getPriority");
+                return logic;
+            }
+        } catch (Throwable ignored) {}
+        return target;
     }
 
     public JsonObject priorityGet(JsonObject params) {

@@ -1862,6 +1862,66 @@ public class WorldBridgeService {
             out.add("flux", fluxAdapter.buildDeviceState(level, pos));
             return out;
         }
+        // Functional Storage Drawers: right-clicking front face with an item inserts into that slot;
+        // empty hand, sneaking, or clicking other faces opens the Drawer capacity/upgrade GUI.
+        BlockEntity drawerBe = level.getBlockEntity(pos);
+        if (containerService != null && containerService.isFunctionalDrawer(drawerBe)) {
+            Direction drawerFacing = Direction.NORTH;
+            try {
+                Object f = drawerBe.getClass().getMethod("getFacingDirection").invoke(drawerBe);
+                if (f instanceof Direction d) drawerFacing = d;
+            } catch (Throwable ignored) {}
+            ItemStack heldNow = player.getMainHandItem();
+            if (!shiftDown && !heldNow.isEmpty() && hitFace == drawerFacing) {
+                int clickedSlot = computeDrawerSlotIndex(drawerBe, earlyHit.getLocation().subtract(pos.getX(), pos.getY(), pos.getZ()), drawerFacing);
+                boolean acted = false;
+                playerService.syncPlayerForAction(player, pos);
+                try {
+                    Vec3 loc = earlyHit.getLocation().subtract(pos.getX(), pos.getY(), pos.getZ());
+                    Object res = drawerBe.getClass().getMethod(
+                        "onSlotActivated",
+                        Player.class, InteractionHand.class, Direction.class, double.class, double.class, double.class, int.class
+                    ).invoke(drawerBe, player, InteractionHand.MAIN_HAND, hitFace, loc.x, loc.y, loc.z, clickedSlot);
+                    if (res instanceof InteractionResult ir && ir.consumesAction()) {
+                        acted = true;
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    playerService.restoreIdleSpectator(player);
+                }
+                if (!acted) {
+                    var storage = containerService.getFunctionalDrawerStorage(drawerBe);
+                    if (storage != null && clickedSlot >= 0 && clickedSlot < storage.getSlots()) {
+                        ItemStack rem = storage.insertItem(clickedSlot, heldNow.copy(), false);
+                        int moved = heldNow.getCount() - rem.getCount();
+                        if (moved > 0) {
+                            if (!playerService.isUnlimitedBuilding()) {
+                                heldNow.shrink(moved);
+                                if (heldNow.isEmpty()) player.setItemInHand(InteractionHand.MAIN_HAND, ItemStack.EMPTY);
+                            }
+                            acted = true;
+                        }
+                    }
+                }
+                if (acted) {
+                    drawerBe.setChanged();
+                    level.sendBlockUpdated(pos, state, state, 3);
+                    emitDelta(level, pos);
+                    addHotZone(pos, 2);
+                    out.addProperty("action", "interacted");
+                    out.addProperty("message", "已存入抽屉槽 #" + (clickedSlot + 1));
+                    out.add("player", playerService.getPlayerStateJson());
+                    try { out.add("blockEntity", summarizeBlockEntity(level, drawerBe)); } catch (Throwable ignored) {}
+                    return out;
+                }
+            }
+            out.addProperty("action", "open_menu");
+            out.addProperty("message", "Opened Functional Storage drawer: " + blockId);
+            out.add("menu", containerService.buildMenuState(level, pos, hitFace));
+            out.add("player", playerService.getPlayerStateJson());
+            try { out.add("blockEntity", summarizeBlockEntity(level, drawerBe)); } catch (Throwable ignored) {}
+            return out;
+        }
 
         playerService.syncPlayerForAction(player, pos);
         Map<BlockPos, String> before = captureNeighborhood(level, List.of(pos), 1);
@@ -1977,9 +2037,7 @@ public class WorldBridgeService {
                 openMenu = containerService.canBuildMenu(level, pos, menuFace);
             } else if (isProxyMode && !shiftDown && containerService.hasRealGui(level, pos, menuFace)) {
                 openMenu = true;
-            } else if (!shiftDown && blockId.equals("ae2:cable_bus") && menuFace != null && containerService.isExplicitWebGui(level, pos, menuFace)) {
-                openMenu = true;
-            } else if (!consumed && !shiftDown && containerService.isExplicitWebGui(level, pos, menuFace)) {
+            } else if (!shiftDown && containerService.isExplicitWebGui(level, pos, menuFace)) {
                 openMenu = true;
             }
         }
@@ -2648,7 +2706,7 @@ public class WorldBridgeService {
                     BlockPos p = entry.getKey();
                     if (level.getChunkSource().getChunkNow(p.getX() >> 4, p.getZ() >> 4) == null) continue;
                     BlockEntity be = level.getBlockEntity(p);
-                    if (be == null || (!isOritechEntity(be) && !isCreateKineticEntity(be) && !isAe2Inscriber(be) && !isAe2CableBus(be) && !isMekGeneratorAnim(be))) {
+                    if (be == null || (!isOritechEntity(be) && !isCreateKineticEntity(be) && !isAe2Inscriber(be) && !isAe2CableBus(be) && !isMekGeneratorAnim(be) && !isFunctionalDrawerBe(be))) {
                         beIt.remove();
                         continue;
                     }
@@ -3388,7 +3446,50 @@ public class WorldBridgeService {
         return null;
     }
 
+    private boolean isFunctionalDrawerBe(BlockEntity be) {
+        return containerService != null && containerService.isFunctionalDrawer(be);
+    }
+
+    private int computeDrawerSlotIndex(BlockEntity be, Vec3 local, Direction facing) {
+        // Map front-face local coordinates (u left->right facing the drawer, v bottom->top) to slot index.
+        double u;
+        switch (facing) {
+            case NORTH -> u = 1.0 - local.x;
+            case SOUTH -> u = local.x;
+            case WEST -> u = local.z;
+            case EAST -> u = 1.0 - local.z;
+            default -> u = local.x;
+        }
+        double v = local.y;
+        String dt = "X_1";
+        try {
+            Object t = be.getClass().getMethod("getDrawerType").invoke(be);
+            if (t != null) dt = t.toString();
+        } catch (Throwable ignored) {
+            String cn = be.getClass().getSimpleName();
+            if (cn.contains("SimpleCompacting")) dt = "SIMPLE_COMPACTING";
+            else if (cn.contains("Compacting")) dt = "COMPACTING";
+        }
+        if ("X_2".equals(dt) || "SIMPLE_COMPACTING".equals(dt)) {
+            return v >= 0.5 ? 0 : 1;
+        }
+        if ("COMPACTING".equals(dt)) {
+            if (v >= 0.5) return 0;
+            return u < 0.5 ? 1 : 2;
+        }
+        if ("X_4".equals(dt)) {
+            int row = v >= 0.5 ? 0 : 1;
+            int col = u < 0.5 ? 0 : 1;
+            return row * 2 + col;
+        }
+        return 0;
+    }
+
     private String computeTrackedAnimKey(BlockState state, BlockEntity be) {
+        if (isFunctionalDrawerBe(be)) {
+            JsonObject d = containerService.buildFunctionalDrawerJson(be);
+            return "fsd|" + (d != null ? d.toString() : "");
+        }
         if (isOritechEntity(be)) {
             return "ori|" + computeOritechAnimKey(state, be);
         }
@@ -3590,6 +3691,18 @@ public class WorldBridgeService {
         } else if (isMekGeneratorAnim(be)) {
             JsonObject extra = buildMekGeneratorExtra(be);
             if (extra != null && !extra.isEmpty()) {
+                out.add("extra", extra);
+            }
+            BlockPos pos = be.getBlockPos();
+            ViewportState vp = currentViewport(false);
+            if (vp != null && vp.trackedAnimBeStates.size() < 2048) {
+                vp.trackedAnimBeStates.put(pos.immutable(), computeTrackedAnimKey(level.getBlockState(pos), be));
+            }
+        } else if (isFunctionalDrawerBe(be)) {
+            JsonObject drawer = containerService.buildFunctionalDrawerJson(be);
+            if (drawer != null) {
+                JsonObject extra = new JsonObject();
+                extra.add("drawer", drawer);
                 out.add("extra", extra);
             }
             BlockPos pos = be.getBlockPos();

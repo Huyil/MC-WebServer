@@ -411,6 +411,7 @@ interface GameStore {
   topZIndex: number;
   ui: UiPanels;
   jeiSelectedItem: string | null;
+  jeiPatternView: { itemId: string; pattern: import('@wmp/protocol').EncodedPatternInfo } | null;
   jeiTab: 'recipes' | 'uses';
   /** OP-only JEI switch: false = click views recipes, true = click gives a full stack. */
   jeiGiveMode: boolean;
@@ -543,6 +544,8 @@ interface GameStore {
   pushClientLog: (level: ClientLogEntry['level'], source: string, message: string, detail?: string) => void;
   clearClientLogs: () => void;
   openJeiRecipe: (itemId: string, tab?: 'recipes' | 'uses') => void;
+  openPatternViewer: (itemId: string, pattern: import('@wmp/protocol').EncodedPatternInfo) => void;
+  closePatternViewer: () => void;
   setJeiGiveMode: (enabled: boolean) => void;
   setHomeCommand: (command: string) => void;
   toggleBookmark: (itemId: string) => void;
@@ -1257,6 +1260,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
     adminOps: false,
   },
   jeiSelectedItem: null,
+  jeiPatternView: null,
   jeiTab: 'recipes',
   jeiGiveMode: loadJeiGiveMode(),
   homeCommand: loadHomeCommand(),
@@ -3267,14 +3271,22 @@ export const useGameStore = create<GameStore>((set, get) => ({
       else s.closeMachine(top);
       return;
     }
-    // 4. Finally close JEI recipe popover if open
-    if (s.jeiSelectedItem) {
-      set({ jeiSelectedItem: null });
+    // 4. Finally close JEI recipe / pattern popover if open
+    if (s.jeiPatternView || s.jeiSelectedItem) {
+      set({ jeiPatternView: null, jeiSelectedItem: null });
     }
   },
 
   openJeiRecipe: (itemId, tab = 'recipes') => {
-    set((s) => ({ jeiSelectedItem: itemId || null, jeiTab: tab, ui: { ...s.ui, jei: true } }));
+    set((s) => ({ jeiSelectedItem: itemId || null, jeiPatternView: null, jeiTab: tab, ui: { ...s.ui, jei: true } }));
+  },
+
+  openPatternViewer: (itemId, pattern) => {
+    set({ jeiPatternView: { itemId, pattern }, jeiSelectedItem: null });
+  },
+
+  closePatternViewer: () => {
+    set({ jeiPatternView: null });
   },
 
   setJeiGiveMode: (enabled) => {

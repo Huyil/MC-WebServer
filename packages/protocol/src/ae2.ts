@@ -7,6 +7,8 @@ export interface AeItemEntry {
   craftable: boolean;
   /** Optional requestable pattern IDs */
   patternCount?: number;
+  /** Decoded AE2 pattern metadata when this ME entry is an encoded pattern. */
+  pattern?: import('./player.ts').EncodedPatternInfo;
 }
 
 export interface AeCpuJobEntry {

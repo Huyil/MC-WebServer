@@ -5,8 +5,8 @@ import { useGameStore } from '../store/gameStore';
 import { getLocalizedNameFromMap } from '../lib/i18n';
 import { CREATE_RECIPE_TYPES, getMachineRecipes, humanizeRegistryId, inferMechanicalGridWidth } from '../lib/jeiCreate';
 import { beginItemPointerDrag } from '../lib/itemDrag';
-import { ItemBadge } from '../components/ItemBadge';
-import { showItemTooltip, moveItemTooltip, hideItemTooltip, getHoveredItemId } from '../components/ItemTooltip';
+import { ItemBadge, formatCount } from '../components/ItemBadge';
+import { showItemTooltip, moveItemTooltip, hideItemTooltip, getHoveredItemId, getHoveredItemStack } from '../components/ItemTooltip';
 import { isMobileBrowser } from '../lib/mobile-input';
 
 const CATEGORY_LABEL: Record<string, string> = {
@@ -221,10 +221,13 @@ export function JeiRecipePopover() {
   const recipesByInput = useGameStore((s) => s.recipesByInput);
   const catalog = useGameStore((s) => s.catalog);
   const selectedItem = useGameStore((s) => s.jeiSelectedItem);
+  const patternView = useGameStore((s) => s.jeiPatternView);
   const tab = useGameStore((s) => s.jeiTab);
   const bookmarks = useGameStore((s) => s.bookmarks);
 
   const openJeiRecipe = useGameStore((s) => s.openJeiRecipe);
+  const openPatternViewer = useGameStore((s) => s.openPatternViewer);
+  const closePatternViewer = useGameStore((s) => s.closePatternViewer);
   const toggleBookmark = useGameStore((s) => s.toggleBookmark);
   const fillCraftingFromRecipe = useGameStore((s) => s.fillCraftingFromRecipe);
   const creativeGive = useGameStore((s) => s.creativeGive);
@@ -253,19 +256,38 @@ export function JeiRecipePopover() {
     setVisibleLimit(RECIPE_PAGE_SIZE);
   }, [selectedItem, tab, activeCategory]);
 
+  // Global R-key pattern viewer even when JEI dock is collapsed
+  useEffect(() => {
+    const onPatternKey = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      const st = useGameStore.getState();
+      if (st.ui.jei) return; // handled by JeiPanel's unified hotkey listener when JEI dock is open
+      const hovered = getHoveredItemId();
+      const hoveredStack = getHoveredItemStack();
+      if (!hovered || !hoveredStack?.pattern) return;
+      if (e.key.toLowerCase() === st.keybindings.jeiRecipe.toLowerCase()) {
+        e.preventDefault();
+        openPatternViewer(hovered, hoveredStack.pattern);
+      }
+    };
+    window.addEventListener('keydown', onPatternKey);
+    return () => window.removeEventListener('keydown', onPatternKey);
+  }, [openPatternViewer]);
+
   // Dismiss when clicking outside popover and outside JEI dock
   useEffect(() => {
-    if (!selectedItem) return;
+    if (!selectedItem && !patternView) return;
     const onDown = (e: PointerEvent) => {
       const target = e.target as HTMLElement | null;
       if (!target) return;
       if (popRef.current?.contains(target)) return;
       if (target.closest('.jei-dock')) return;
-      openJeiRecipe('', 'recipes');
+      if (patternView) closePatternViewer();
+      if (selectedItem) openJeiRecipe('', 'recipes');
     };
     window.addEventListener('pointerdown', onDown);
     return () => window.removeEventListener('pointerdown', onDown);
-  }, [selectedItem, openJeiRecipe]);
+  }, [selectedItem, patternView, openJeiRecipe, closePatternViewer]);
 
   const directUses = useMemo(() => {
     if (!selectedItem) return [];
@@ -309,6 +331,140 @@ export function JeiRecipePopover() {
     if (activeCategory === 'all') return allActiveRecipes;
     return allActiveRecipes.filter((r) => r.category === activeCategory);
   }, [allActiveRecipes, activeCategory]);
+
+  // Dedicated AE2 Encoded Pattern Viewer (opened via R key while hovering any encoded pattern)
+  if (patternView) {
+    const pat = patternView.pattern;
+    const kindLabel =
+      pat.kind === 'stonecutting'
+        ? '切石样板'
+        : pat.kind === 'smithing'
+          ? '锻造样板'
+          : pat.isCrafting
+            ? '合成样板'
+            : '处理样板';
+    const primaryId = pat.primaryOutput || patternView.itemId;
+    return (
+      <div ref={popRef} className="jei-recipe-popover ae2-pattern-viewer">
+        <div className="jei-detail-head">
+          <ItemBadge
+            id={patternView.itemId}
+            stack={{ id: patternView.itemId, count: 1, pattern: pat }}
+            size={32}
+          />
+          <div className="jei-detail-meta">
+            <div className="jei-detail-name">
+              {getLocalizedNameFromMap(primaryId, itemMap)}
+              <span
+                className={`tag-chip ${pat.isCrafting ? 'pat-craft' : 'pat-proc'}`}
+                style={{ marginLeft: 6, fontSize: 10 }}
+              >
+                {kindLabel}
+              </span>
+            </div>
+            <div className="jei-detail-id">{primaryId}</div>
+          </div>
+          <div style={{ display: 'flex', gap: 4, marginLeft: 'auto' }}>
+            {pat.primaryOutput && (
+              <button
+                type="button"
+                className="mini-btn"
+                title="在 JEI 中查看主要产物的所有配方"
+                onClick={() => openJeiRecipe(pat.primaryOutput, 'recipes')}
+              >
+                查产物配方
+              </button>
+            )}
+            <button type="button" className="icon-btn" onClick={closePatternViewer} title="关闭 (Esc)">
+              ✕
+            </button>
+          </div>
+        </div>
+
+        <div className="ae2-pat-view-body">
+          <div className="ae2-pat-view-sec">
+            <div className="ae2-pat-view-head">
+              输入物品栏（{pat.inputs.length} 项）
+            </div>
+            <div className="ae2-pat-view-grid">
+              {pat.inputs.length === 0 ? (
+                <div className="empty-hint">无输入项</div>
+              ) : (
+                pat.inputs.map((inp, idx) => (
+                  <button
+                    key={`in-${idx}-${inp.id}`}
+                    type="button"
+                    className="ae2-pat-view-slot"
+                    onClick={() => openJeiRecipe(inp.id, 'recipes')}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      openJeiRecipe(inp.id, 'uses');
+                    }}
+                    onMouseEnter={(e) =>
+                      showItemTooltip({
+                        itemId: inp.id,
+                        count: inp.count,
+                        hint: '左键查配方 · 右键查用途',
+                        x: e.clientX,
+                        y: e.clientY,
+                      })
+                    }
+                    onMouseMove={(e) => moveItemTooltip(e.clientX, e.clientY)}
+                    onMouseLeave={hideItemTooltip}
+                  >
+                    <ItemBadge id={inp.id} size={28} disableTooltip />
+                    <span className="ae2-pat-view-name">{getLocalizedNameFromMap(inp.id, itemMap)}</span>
+                    <span className="ae2-pat-view-cnt">×{formatCount(inp.count)}</span>
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+
+          <div className="ae2-pat-view-arrow">⬇ 产出</div>
+
+          <div className="ae2-pat-view-sec">
+            <div className="ae2-pat-view-head">
+              输出物品栏（{pat.outputs.length} 项）
+            </div>
+            <div className="ae2-pat-view-grid">
+              {pat.outputs.length === 0 ? (
+                <div className="empty-hint">无输出项</div>
+              ) : (
+                pat.outputs.map((out, idx) => (
+                  <button
+                    key={`out-${idx}-${out.id}`}
+                    type="button"
+                    className="ae2-pat-view-slot is-output"
+                    onClick={() => openJeiRecipe(out.id, 'recipes')}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      openJeiRecipe(out.id, 'uses');
+                    }}
+                    onMouseEnter={(e) =>
+                      showItemTooltip({
+                        itemId: out.id,
+                        count: out.count,
+                        hint: '左键查配方 · 右键查用途',
+                        x: e.clientX,
+                        y: e.clientY,
+                      })
+                    }
+                    onMouseMove={(e) => moveItemTooltip(e.clientX, e.clientY)}
+                    onMouseLeave={hideItemTooltip}
+                  >
+                    <ItemBadge id={out.id} size={28} disableTooltip />
+                    <span className="ae2-pat-view-name">{getLocalizedNameFromMap(out.id, itemMap)}</span>
+                    <span className="ae2-pat-view-cnt">×{formatCount(out.count)}</span>
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   if (!selectedItem) return null;
 
@@ -731,6 +887,7 @@ export function JeiPanel() {
   const keybindings = useGameStore((s) => s.keybindings);
 
   const openJeiRecipe = useGameStore((s) => s.openJeiRecipe);
+  const openPatternViewer = useGameStore((s) => s.openPatternViewer);
   const setJeiGiveMode = useGameStore((s) => s.setJeiGiveMode);
   const toggleBookmark = useGameStore((s) => s.toggleBookmark);
   const creativeGive = useGameStore((s) => s.creativeGive);
@@ -776,18 +933,25 @@ export function JeiPanel() {
       const k = e.key.toLowerCase();
       if (k === kb.jeiRecipe.toLowerCase()) {
         e.preventDefault();
-        openJeiRecipe(hovered, 'recipes');
+        const hoveredStack = getHoveredItemStack();
+        if (hoveredStack?.pattern) {
+          openPatternViewer(hovered, hoveredStack.pattern);
+        } else {
+          openJeiRecipe(hovered, 'recipes');
+        }
       } else if (k === kb.jeiUses.toLowerCase()) {
         e.preventDefault();
-        openJeiRecipe(hovered, 'uses');
+        const hoveredStack = getHoveredItemStack();
+        openJeiRecipe(hoveredStack?.pattern?.primaryOutput || hovered, 'uses');
       } else if (k === kb.jeiBookmark.toLowerCase()) {
         e.preventDefault();
-        toggleBookmark(hovered);
+        const hoveredStack = getHoveredItemStack();
+        toggleBookmark(hoveredStack?.pattern?.primaryOutput || hovered);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [openJeiRecipe, toggleBookmark]);
+  }, [openJeiRecipe, openPatternViewer, toggleBookmark]);
 
   const filtered = useMemo(() => {
     const items = catalog?.items ?? [];

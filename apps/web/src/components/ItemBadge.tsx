@@ -60,7 +60,7 @@ export function ItemBadge({
       className={`pattern-kind-badge ${pattern.isCrafting ? 'crafting' : 'processing'}`}
       aria-label={pattern.isCrafting ? '合成样板' : '处理样板'}
     >
-      {pattern.isCrafting ? '合成样板' : '处理样板'}
+      {pattern.isCrafting ? '样板' : '处理'}
     </span>
   ) : null;
 

@@ -253,6 +253,7 @@ function MachineFloatingItem({ win }: { win: OpenMachineWindow }) {
     }
   };
   const [filterQuery, setFilterQuery] = useState('');
+  const [editingIfaceSlot, setEditingIfaceSlot] = useState<{ index: number; itemId: string; amount: string } | null>(null);
   const mobileTouch = isMobileBrowser();
 
   useEffect(() => {
@@ -276,6 +277,7 @@ function MachineFloatingItem({ win }: { win: OpenMachineWindow }) {
         action: 'ae2_config_set',
         slotIndex: targetSlot.index,
         itemId: payload.itemId,
+        ...(machine.ae2Part?.supportsConfigAmount ? { amount: 64 } : {}),
       });
       return;
     }
@@ -454,7 +456,7 @@ function MachineFloatingItem({ win }: { win: OpenMachineWindow }) {
             void transferMachine({ machineId: win.id, direction: 'to_player', slotIndex: slot.index, amount: 64 });
             return;
           }
-          if (!e.shiftKey && !slot.item && role === 'cell') {
+          if (!e.shiftKey && !slot.item && (role === 'cell' || machine.ae2Part?.partKind === 'pattern_provider')) {
             const heldId = player.hotbar[player.selectedHotbar];
             if (heldId && (player.inventory[heldId] ?? 0) > 0) {
               void transferMachine({
@@ -466,6 +468,8 @@ function MachineFloatingItem({ win }: { win: OpenMachineWindow }) {
                 slotIndex: slot.index,
               });
             }
+          } else if (!e.shiftKey && slot.item && machine.ae2Part?.partKind === 'pattern_provider') {
+            void transferMachine({ machineId: win.id, direction: 'to_player', slotIndex: slot.index, amount: 64 });
           }
         }}
         onMouseEnter={(e) => {
@@ -473,7 +477,11 @@ function MachineFloatingItem({ win }: { win: OpenMachineWindow }) {
             showItemTooltip({
               itemId: slot.item.id,
               count: slot.item.count,
-              hint: `[${ROLE_LABEL[role]} #${slot.index}] 拖拽至背包或其他机器槽位 · Shift+左键快速取出`,
+              stack: slot.item,
+              hint:
+                machine.ae2Part?.partKind === 'pattern_provider'
+                  ? `[样板槽 #${slot.index + 1}] 点击或拖拽取出 · 悬停按 R 查看样板内容`
+                  : `[${ROLE_LABEL[role]} #${slot.index}] 拖拽至背包或其他机器槽位 · Shift+左键快速取出`,
               x: e.clientX,
               y: e.clientY,
             });
@@ -483,7 +491,9 @@ function MachineFloatingItem({ win }: { win: OpenMachineWindow }) {
               hint:
                 role === 'cell'
                   ? `[${ROLE_LABEL[role]} #${slot.index}] 空硬盘槽 · 拖入存储元件或点击放入当前快捷栏物品`
-                  : `[${ROLE_LABEL[role]} #${slot.index}] 空槽位 · 从下方背包拖入物品`,
+                  : machine.ae2Part?.partKind === 'pattern_provider'
+                    ? `[空样板槽 #${slot.index + 1}] 拖入已编码样板，或点击放入当前快捷栏样板`
+                    : `[${ROLE_LABEL[role]} #${slot.index}] 空槽位 · 从下方背包拖入物品`,
               x: e.clientX,
               y: e.clientY,
             });
@@ -615,11 +625,25 @@ function MachineFloatingItem({ win }: { win: OpenMachineWindow }) {
                           onClick={() => {
                             if (locked) return;
                             if (slot.item) {
-                              void machineAction({ machineId: win.id, action: 'ae2_config_set', slotIndex: slot.index, itemId: null });
+                              if (ae2Part.supportsConfigAmount) {
+                                setEditingIfaceSlot({
+                                  index: slot.index,
+                                  itemId: slot.item.id,
+                                  amount: String(slot.item.count || 64),
+                                });
+                              } else {
+                                void machineAction({ machineId: win.id, action: 'ae2_config_set', slotIndex: slot.index, itemId: null });
+                              }
                             } else {
                               const heldId = player.hotbar[player.selectedHotbar];
                               if (heldId) {
-                                void machineAction({ machineId: win.id, action: 'ae2_config_set', slotIndex: slot.index, itemId: heldId });
+                                void machineAction({
+                                  machineId: win.id,
+                                  action: 'ae2_config_set',
+                                  slotIndex: slot.index,
+                                  itemId: heldId,
+                                  ...(ae2Part.supportsConfigAmount ? { amount: 64 } : {}),
+                                });
                               }
                             }
                           }}
@@ -634,13 +658,17 @@ function MachineFloatingItem({ win }: { win: OpenMachineWindow }) {
                             } else if (slot.item) {
                               showItemTooltip({
                                 itemId: slot.item.id,
-                                hint: `[过滤槽 #${slot.index + 1}] 点击或右键清除 · 拖入新物品可替换（不消耗物品）`,
+                                count: ae2Part.supportsConfigAmount ? slot.item.count : undefined,
+                                stack: slot.item,
+                                hint: ae2Part.supportsConfigAmount
+                                  ? `[接口配置槽 #${slot.index + 1}] 左键修改备货数量 · 右键清除 · 拖入新物品替换`
+                                  : `[过滤槽 #${slot.index + 1}] 点击或右键清除 · 拖入新物品可替换（不消耗物品）`,
                                 x: e.clientX,
                                 y: e.clientY,
                               });
                             } else {
                               showTextTooltip({
-                                title: `空过滤槽 #${slot.index + 1}`,
+                                title: ae2Part.supportsConfigAmount ? `空接口配置槽 #${slot.index + 1}` : `空过滤槽 #${slot.index + 1}`,
                                 lines: ['从背包、JEI 或 AE 终端拖入物品，或点击填入当前快捷栏物品'],
                                 x: e.clientX,
                                 y: e.clientY,
@@ -653,7 +681,12 @@ function MachineFloatingItem({ win }: { win: OpenMachineWindow }) {
                           {locked ? (
                             <span className="ae2-bus-lock" aria-label="未解锁">🔒</span>
                           ) : slot.item ? (
-                            <ItemBadge id={slot.item.id} stack={slot.item} size={28} disableTooltip />
+                            <>
+                              <ItemBadge id={slot.item.id} stack={slot.item} size={28} disableTooltip />
+                              {ae2Part.supportsConfigAmount && slot.item.count > 0 && (
+                                <span className="slot-count">{formatCount(slot.item.count)}</span>
+                              )}
+                            </>
                           ) : (
                             <span className="muted" style={{ fontSize: 9 }}>#{slot.index + 1}</span>
                           )}
@@ -661,13 +694,96 @@ function MachineFloatingItem({ win }: { win: OpenMachineWindow }) {
                       );
                     })}
                   </div>
+                  {ae2Part.supportsConfigAmount && editingIfaceSlot && (
+                    <div className="ae2-iface-amt-bar">
+                      <ItemBadge id={editingIfaceSlot.itemId} size={20} disableTooltip />
+                      <span className="ae2-iface-amt-label">
+                        槽 #{editingIfaceSlot.index + 1} 备货量：
+                      </span>
+                      <input
+                        className="text-input sm"
+                        style={{ width: 68 }}
+                        inputMode="numeric"
+                        value={editingIfaceSlot.amount}
+                        onChange={(e) => setEditingIfaceSlot({ ...editingIfaceSlot, amount: e.target.value })}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            const n = Math.max(1, Number.parseInt(editingIfaceSlot.amount, 10) || 1);
+                            void machineAction({
+                              machineId: win.id,
+                              action: 'ae2_config_set',
+                              slotIndex: editingIfaceSlot.index,
+                              itemId: editingIfaceSlot.itemId,
+                              amount: n,
+                            });
+                            setEditingIfaceSlot(null);
+                          }
+                        }}
+                      />
+                      {[1, 16, 64, 512].map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          className="mini-btn"
+                          onClick={() => {
+                            void machineAction({
+                              machineId: win.id,
+                              action: 'ae2_config_set',
+                              slotIndex: editingIfaceSlot.index,
+                              itemId: editingIfaceSlot.itemId,
+                              amount: preset,
+                            });
+                            setEditingIfaceSlot(null);
+                          }}
+                        >
+                          {preset}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        onClick={() => {
+                          const n = Math.max(1, Number.parseInt(editingIfaceSlot.amount, 10) || 1);
+                          void machineAction({
+                            machineId: win.id,
+                            action: 'ae2_config_set',
+                            slotIndex: editingIfaceSlot.index,
+                            itemId: editingIfaceSlot.itemId,
+                            amount: n,
+                          });
+                          setEditingIfaceSlot(null);
+                        }}
+                      >
+                        确定
+                      </button>
+                      <button
+                        type="button"
+                        className="mini-btn danger"
+                        onClick={() => {
+                          void machineAction({
+                            machineId: win.id,
+                            action: 'ae2_config_set',
+                            slotIndex: editingIfaceSlot.index,
+                            itemId: null,
+                          });
+                          setEditingIfaceSlot(null);
+                        }}
+                      >
+                        清除
+                      </button>
+                    </div>
+                  )}
                 </>
               )}
 
               {storageSlots.length > 0 && (
                 <>
                   <div className="ae2-bus-sec-head" style={{ marginTop: 8 }}>
-                    <span>部件存储 / 样板槽</span>
+                    <span>
+                      {ae2Part.partKind === 'pattern_provider'
+                        ? `样板槽位（共 ${storageSlots.length} 格 · 拖入或点击放取 · 悬停按 R 查样板）`
+                        : '存储槽位（实际物品 · 拖拽或 Shift+点击取出）'}
+                    </span>
                   </div>
                   <div className="ae2-bus-filter-grid">
                     {storageSlots.map((slot) => renderSlotBtn(slot, false))}
@@ -763,6 +879,248 @@ function MachineFloatingItem({ win }: { win: OpenMachineWindow }) {
               </div>
             )}
           </div>
+        </div>
+      </FloatingWindow>
+    );
+  }
+
+  // Dedicated Functional Storage Drawer GUI (slot counts/limits + storage upgrades + utility upgrades + lock)
+  if (machine.drawer) {
+    const dr = machine.drawer;
+    const storageUpgradeSlots = machine.slots.filter((s) => s.role === 'upgrade');
+    const utilityUpgradeSlots = machine.slots.filter((s) => s.role === 'extra');
+    const renderDrawerUpgradeSlot = (slot: MachineSlot, label: string, idx: number, kindDesc: string) => {
+      const zoneId = `machine-slot:${win.id}:${slot.index}`;
+      const isOver = dragOverSlot === slot.index || hoveredZone === zoneId;
+      const slotPayload: DragItemPayload | null = slot.item
+        ? {
+            source: 'machine',
+            slotIndex: slot.index,
+            itemId: slot.item.id,
+            machineId: win.id,
+            srcPos: machine.pos,
+          }
+        : null;
+      return (
+        <button
+          key={slot.index}
+          type="button"
+          data-drop-zone={zoneId}
+          className={`inv-slot mek-slot ${slot.role === 'upgrade' ? 'role-upgrade' : 'role-extra'} ${isOver ? 'drag-over' : ''}`}
+          onPointerDown={(e) => {
+            if (slotPayload) beginItemPointerDrag(e, slotPayload);
+          }}
+          onDragOver={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            e.dataTransfer.dropEffect = 'move';
+            if (dragOverSlot !== slot.index) setDragOverSlot(slot.index);
+          }}
+          onDragLeave={() => {
+            if (dragOverSlot === slot.index) setDragOverSlot(null);
+          }}
+          onDrop={(e) => handleDropOnMachineSlot(e, slot.index)}
+          onClick={() => {
+            if (slot.item) {
+              void transferMachine({ machineId: win.id, direction: 'to_player', slotIndex: slot.index, amount: 1 });
+            } else {
+              const heldId = player.hotbar[player.selectedHotbar];
+              if (heldId && (player.inventory[heldId] ?? 0) > 0) {
+                void transferMachine({
+                  machineId: win.id,
+                  direction: 'to_machine',
+                  itemId: heldId,
+                  amount: 1,
+                  playerSlot: player.selectedHotbar,
+                  slotIndex: slot.index,
+                });
+              }
+            }
+          }}
+          onMouseEnter={(e) => {
+            if (slot.item) {
+              showItemTooltip({
+                itemId: slot.item.id,
+                count: slot.item.count,
+                stack: slot.item,
+                hint: `[${label} #${idx + 1}] 点击或拖回背包卸载插件`,
+                x: e.clientX,
+                y: e.clientY,
+              });
+            } else {
+              showTextTooltip({
+                title: `${label} #${idx + 1}`,
+                lines: [kindDesc],
+                x: e.clientX,
+                y: e.clientY,
+              });
+            }
+          }}
+          onMouseMove={(e) => moveItemTooltip(e.clientX, e.clientY)}
+          onMouseLeave={hideItemTooltip}
+        >
+          {slot.item ? (
+            <ItemBadge id={slot.item.id} stack={slot.item} size={28} disableTooltip />
+          ) : (
+            <span className="muted" style={{ fontSize: 9 }}>{label}</span>
+          )}
+        </button>
+      );
+    };
+
+    return (
+      <FloatingWindow
+        windowId={win.id}
+        x={win.x}
+        y={win.y}
+        zIndex={win.zIndex}
+        width={520}
+        onClose={() => closeMachine(win.id)}
+        title={
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+            <ItemBadge id={machine.blockId} size={22} disableTooltip />
+            <span>{labelOf(machine.blockId, machine.title)}</span>
+            {dr.locked && <span className="tag-chip">🔒 已锁定</span>}
+            {dr.voidUpgrade && <span className="tag-chip">🕳 虚空</span>}
+            {dr.creative && <span className="tag-chip">★ 创造</span>}
+          </span>
+        }
+        subtitle={`(${machine.pos.x}, ${machine.pos.y}, ${machine.pos.z}) · 容量倍率 ×${dr.multiplier} · 正面右键可直接存入，空手或潜行打开管理界面`}
+      >
+        <div className="fs-drawer-panel">
+          <div className="fs-drawer-toolbar">
+            <button
+              type="button"
+              className={`ae2-bus-setting-btn ${dr.locked ? 'is-active' : ''}`}
+              onClick={() => void machineAction({ machineId: win.id, action: 'drawer_toggle_lock' })}
+            >
+              <span className="ae2-bus-setting-v">{dr.locked ? '🔒 已锁定（点击解锁）' : '🔓 未锁定（点击锁定）'}</span>
+            </button>
+            <button
+              type="button"
+              className="ae2-bus-setting-btn"
+              onClick={() => void machineAction({ machineId: win.id, action: 'drawer_insert_all' })}
+            >
+              <span className="ae2-bus-setting-v">⬇ 存入背包全部匹配物品</span>
+            </button>
+          </div>
+
+          <div className="fs-drawer-slots">
+            {dr.slots.map((ds) => {
+              const zoneId = `machine-slot:${win.id}:${ds.index}`;
+              const isOver = dragOverSlot === ds.index || hoveredZone === zoneId;
+              const pct = ds.limit > 0 ? Math.min(100, Math.round((ds.count / ds.limit) * 100)) : 0;
+              const hasItem = Boolean(ds.itemId);
+              const unit = ds.fluid ? ' mB' : '';
+              return (
+                <div
+                  key={ds.index}
+                  data-drop-zone={zoneId}
+                  className={`fs-drawer-card ${isOver ? 'drag-over' : ''}`}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    e.dataTransfer.dropEffect = 'move';
+                    if (dragOverSlot !== ds.index) setDragOverSlot(ds.index);
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverSlot === ds.index) setDragOverSlot(null);
+                  }}
+                  onDrop={(e) => handleDropOnMachineSlot(e, ds.index)}
+                >
+                  <div className="fs-drawer-card-top">
+                    <div className="fs-drawer-icon">
+                      {hasItem ? (
+                        <ItemBadge id={ds.itemId} size={34} />
+                      ) : (
+                        <span className="muted" style={{ fontSize: 11 }}>空槽 #{ds.index + 1}</span>
+                      )}
+                    </div>
+                    <div className="fs-drawer-meta">
+                      <div className="fs-drawer-name">
+                        {hasItem ? labelOf(ds.itemId) : `抽屉槽 #${ds.index + 1}（拖入物品存入）`}
+                      </div>
+                      <div className="fs-drawer-qty">
+                        <b>{ds.count.toLocaleString()}</b> / {ds.limit > 0 ? ds.limit.toLocaleString() : '∞'}{unit}
+                        {ds.limit > 0 && <span className="muted"> ({pct}%)</span>}
+                      </div>
+                      <div className="progress-track" style={{ height: 5, marginTop: 4 }}>
+                        <div className="progress-fill" style={{ width: `${pct}%` }} />
+                      </div>
+                    </div>
+                  </div>
+                  {!ds.fluid && (
+                    <div className="fs-drawer-actions">
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        disabled={ds.count <= 0}
+                        onClick={() => void transferMachine({ machineId: win.id, direction: 'to_player', slotIndex: ds.index, amount: 1 })}
+                      >
+                        取 1
+                      </button>
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        disabled={ds.count <= 0}
+                        onClick={() => void transferMachine({ machineId: win.id, direction: 'to_player', slotIndex: ds.index, amount: 64 })}
+                      >
+                        取 64
+                      </button>
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        onClick={() => {
+                          const targetId = ds.itemId || player.hotbar[player.selectedHotbar];
+                          if (!targetId) return;
+                          void transferMachine({ machineId: win.id, direction: 'to_machine', itemId: targetId, slotIndex: ds.index, amount: 64 });
+                        }}
+                      >
+                        存 64
+                      </button>
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        disabled={!hasItem}
+                        onClick={() => void machineAction({ machineId: win.id, action: 'drawer_insert_all', slotIndex: ds.index })}
+                      >
+                        全存
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {(storageUpgradeSlots.length > 0 || utilityUpgradeSlots.length > 0) && (
+            <div className="fs-drawer-upgrades">
+              {storageUpgradeSlots.length > 0 && (
+                <div className="fs-drawer-upg-group">
+                  <div className="ae2-bus-sec-head">
+                    <span>存储扩容插件（{storageUpgradeSlots.length} 槽）</span>
+                  </div>
+                  <div className="fs-drawer-upg-row">
+                    {storageUpgradeSlots.map((slot, i) =>
+                      renderDrawerUpgradeSlot(slot, '扩容', i, '拖入或点击安装铜/铁/金/钻石/下界合金/降级卡等存储升级插件'),
+                    )}
+                  </div>
+                </div>
+              )}
+              {utilityUpgradeSlots.length > 0 && (
+                <div className="fs-drawer-upg-group">
+                  <div className="ae2-bus-sec-head">
+                    <span>功能插件（{utilityUpgradeSlots.length} 槽）</span>
+                  </div>
+                  <div className="fs-drawer-upg-row">
+                    {utilityUpgradeSlots.map((slot, i) =>
+                      renderDrawerUpgradeSlot(slot, '功能', i, '拖入或点击安装虚空/拉取/推送/收集/红石等功能升级插件'),
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </FloatingWindow>
     );
@@ -910,6 +1268,7 @@ function MachineFloatingItem({ win }: { win: OpenMachineWindow }) {
             showItemTooltip({
               itemId: slot.item.id,
               count: slot.item.count,
+              stack: slot.item,
               hint: `[${ROLE_LABEL[role as keyof typeof ROLE_LABEL] ?? role} #${slot.index}] 拖拽至背包或其他机器槽位 · Shift+左键快速取出`,
               x: e.clientX,
               y: e.clientY,
