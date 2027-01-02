@@ -33,6 +33,8 @@ export interface ItemStack {
   pattern?: EncodedPatternInfo;
   /** True for virtual entries mirrored from the bound, powered ME network (not physical inventory). */
   ae?: boolean;
+  /** Create belt_connector first selected shaft position (when pending connection). */
+  beltFirstShaft?: { x: number; y: number; z: number } | null;
 }
 
 export type PlayerControlMode = 'off' | 'follow' | 'firstPerson';
@@ -96,6 +98,8 @@ export interface PlayerState {
   slots?: Array<ItemStack | null>;
   /** True when a bound ME network is online and receiving power, so virtual AE entries are live. */
   aeInventoryLinked?: boolean;
+  /** Create belt_connector first selected shaft on the currently held item (for pending-connection particles). */
+  beltFirstShaft?: { x: number; y: number; z: number } | null;
   dimension: string;
   position: { x: number; y: number; z: number };
   xpLevel: number;

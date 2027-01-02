@@ -2034,6 +2034,16 @@ public class PlayerContextService {
                 } catch (Throwable t) {
                     dev.webmodpacks.bridge.WebModpacksBridgeMod.LOGGER.warn("[PlayerContext] pattern metadata failed for {}: {}", id, t.toString());
                 }
+                if ("create:belt_connector".equals(id)) {
+                    BlockPos firstShaft = readCreateBeltFirstShaft(st);
+                    if (firstShaft != null) {
+                        JsonObject fs = new JsonObject();
+                        fs.addProperty("x", firstShaft.getX());
+                        fs.addProperty("y", firstShaft.getY());
+                        fs.addProperty("z", firstShaft.getZ());
+                        slotObj.add("beltFirstShaft", fs);
+                    }
+                }
                 slots.add(slotObj);
             }
         }
@@ -2093,12 +2103,75 @@ public class PlayerContextService {
         out.add("inventory", invObj);
         out.add("slots", slots);
         out.addProperty("aeInventoryLinked", aeInventoryLinked);
+        BlockPos heldFirstShaft = readCreateBeltFirstShaft(getInventoryItem(player, ctx.selectedHotbar));
+        if (heldFirstShaft != null) {
+            JsonObject fs = new JsonObject();
+            fs.addProperty("x", heldFirstShaft.getX());
+            fs.addProperty("y", heldFirstShaft.getY());
+            fs.addProperty("z", heldFirstShaft.getZ());
+            out.add("beltFirstShaft", fs);
+        }
         out.addProperty("dimension", displayDim);
         out.add("position", posObj);
         ServerPlayer realOnline = getRealOnlinePlayer(ctx.activeUuid);
         out.addProperty("xpLevel", realOnline != null && "proxy".equals(ctx.executionMode)
             ? realOnline.experienceLevel : player.experienceLevel);
         return out;
+    }
+
+    private static volatile boolean createBeltComponentResolved = false;
+    private static volatile net.minecraft.core.component.DataComponentType<BlockPos> createBeltFirstShaftComponent = null;
+
+    @SuppressWarnings("unchecked")
+    public static net.minecraft.core.component.DataComponentType<BlockPos> getCreateBeltFirstShaftComponent() {
+        if (!createBeltComponentResolved) {
+            synchronized (PlayerContextService.class) {
+                if (!createBeltComponentResolved) {
+                    net.minecraft.core.component.DataComponentType<BlockPos> found = null;
+                    try {
+                        Class<?> cls = Class.forName("com.simibubi.create.AllDataComponents");
+                        Object val = cls.getField("BELT_FIRST_SHAFT").get(null);
+                        if (val instanceof net.minecraft.core.component.DataComponentType<?> dct) {
+                            found = (net.minecraft.core.component.DataComponentType<BlockPos>) dct;
+                        }
+                    } catch (Throwable ignored) {}
+                    if (found == null) {
+                        try {
+                            var reg = BuiltInRegistries.DATA_COMPONENT_TYPE.get(ResourceLocation.parse("create:belt_first_shaft"));
+                            if (reg != null) {
+                                found = (net.minecraft.core.component.DataComponentType<BlockPos>) reg;
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                    createBeltFirstShaftComponent = found;
+                    createBeltComponentResolved = true;
+                }
+            }
+        }
+        return createBeltFirstShaftComponent;
+    }
+
+    public static BlockPos readCreateBeltFirstShaft(ItemStack stack) {
+        if (stack == null || stack.isEmpty()) return null;
+        var comp = getCreateBeltFirstShaftComponent();
+        if (comp == null) return null;
+        try {
+            Object val = stack.get(comp);
+            return val instanceof BlockPos bp ? bp : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    public static boolean clearCreateBeltFirstShaft(ItemStack stack) {
+        if (stack == null || stack.isEmpty()) return false;
+        var comp = getCreateBeltFirstShaftComponent();
+        if (comp == null) return false;
+        try {
+            return stack.remove(comp) != null;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private JsonObject serializeStackTooltip(ItemStack st, ServerPlayer player) {

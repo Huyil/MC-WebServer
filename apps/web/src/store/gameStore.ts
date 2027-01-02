@@ -3718,9 +3718,14 @@ export const useGameStore = create<GameStore>((set, get) => ({
       // click. Create blocks are still probed when their BE summary has not arrived yet.
       const worldNow = get().world;
       const clickedId = worldNow ? getBlockIdAt(worldNow, x, y, z) : null;
-      const mayHostFilter = Boolean(worldNow?.blockEntities[`${x},${y},${z}`]) || Boolean(clickedId?.startsWith('create'));
+      const heldIdNow = heldItemIdOf(get().player);
+      const isBeltHeld = heldIdNow === 'create:belt_connector';
+      const mayHostFilter =
+        !(isBeltHeld && (shift || clickedId === 'create:shaft')) &&
+        clickedId !== 'create:shaft' &&
+        (Boolean(worldNow?.blockEntities[`${x},${y},${z}`]) || Boolean(clickedId?.startsWith('create')));
       if (mayHostFilter && (await get().createFilterOpenBlock(x, y, z, face))) return true;
-      if (isListFilterId(heldItemIdOf(get().player)) && (await get().createFilterOpenHeld())) return true;
+      if (isListFilterId(heldIdNow) && (await get().createFilterOpenHeld())) return true;
       const res = await gatewayClient.call<WorldUseResult & { player?: PlayerState }>('world.use', {
         x,
         y,
@@ -4141,7 +4146,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
       (Boolean(opts?.partSide) || Boolean(before.world?.blockEntities?.[`${x},${y},${z}`]));
     if (!clickedHasInteractiveHost && canEditWorld(before.authInfo) && before.world) {
       const itemId = heldItemIdOf(before.player);
-      if (itemId) {
+      if (itemId && itemId !== 'create:belt_connector') {
         const predicted = predictOptimisticPlacement({
           world: before.world,
           clicked: { x, y, z },
@@ -4177,6 +4182,9 @@ export const useGameStore = create<GameStore>((set, get) => ({
         ...(opts?.look ? { look: opts.look } : {}),
       });
       if (res.player) set({ player: res.player });
+      if (res.action === 'interacted' && res.message && /[\u4e00-\u9fff]/.test(res.message)) {
+        get().pushToast('info', res.message);
+      }
     } catch (err) {
       get().pushToast('error', err instanceof Error ? err.message : String(err));
     }

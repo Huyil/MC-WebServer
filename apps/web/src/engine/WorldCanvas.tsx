@@ -688,6 +688,319 @@ export function WorldCanvas() {
     scene.add(particlesGroup);
     const activeParticles: ActiveParticle[] = [];
 
+    // Create Mechanical Belt pending-connection 3D particles & outline preview (mirrors Create's BeltConnectorHandler)
+    const beltPreviewGroup = new THREE.Group();
+    beltPreviewGroup.visible = false;
+    scene.add(beltPreviewGroup);
+
+    const makeBeltDustTexture = (): THREE.CanvasTexture => {
+      const c = document.createElement('canvas');
+      c.width = 16;
+      c.height = 16;
+      const g = c.getContext('2d');
+      if (g) {
+        g.clearRect(0, 0, 16, 16);
+        g.fillStyle = 'rgba(255,255,255,0.28)';
+        g.fillRect(1, 1, 14, 14);
+        g.fillStyle = 'rgba(255,255,255,0.72)';
+        g.fillRect(3, 3, 10, 10);
+        g.fillStyle = 'rgba(255,255,255,1)';
+        g.fillRect(4, 4, 8, 8);
+      }
+      const tex = new THREE.CanvasTexture(c);
+      tex.magFilter = THREE.NearestFilter;
+      tex.minFilter = THREE.NearestFilter;
+      tex.needsUpdate = true;
+      return tex;
+    };
+    const beltDustTex = makeBeltDustTexture();
+    const beltBoxEdgesGeo = new THREE.EdgesGeometry(new THREE.BoxGeometry(1.03, 1.03, 1.03));
+    const beltFirstBoxMat = new THREE.LineBasicMaterial({
+      color: '#4ce680',
+      transparent: true,
+      opacity: 0.9,
+      depthTest: true,
+    });
+    const beltFirstBox = new THREE.LineSegments(beltBoxEdgesGeo, beltFirstBoxMat);
+    beltFirstBox.renderOrder = 8;
+    beltPreviewGroup.add(beltFirstBox);
+
+    const beltSecondBoxMat = new THREE.LineBasicMaterial({
+      color: '#4ce680',
+      transparent: true,
+      opacity: 0.85,
+      depthTest: true,
+    });
+    const beltSecondBox = new THREE.LineSegments(beltBoxEdgesGeo, beltSecondBoxMat);
+    beltSecondBox.renderOrder = 8;
+    beltSecondBox.visible = false;
+    beltPreviewGroup.add(beltSecondBox);
+
+    const BELT_ORIGIN_PARTICLE_COUNT = 18;
+    const beltOriginPositions = new Float32Array(BELT_ORIGIN_PARTICLE_COUNT * 3);
+    const beltOriginGeo = new THREE.BufferGeometry();
+    beltOriginGeo.setAttribute('position', new THREE.BufferAttribute(beltOriginPositions, 3));
+    const beltOriginMat = new THREE.PointsMaterial({
+      color: '#4ce680',
+      map: beltDustTex,
+      size: 0.24,
+      sizeAttenuation: true,
+      transparent: true,
+      opacity: 0.95,
+      depthWrite: false,
+      alphaTest: 0.05,
+    });
+    const beltOriginPoints = new THREE.Points(beltOriginGeo, beltOriginMat);
+    beltOriginPoints.renderOrder = 9;
+    beltOriginPoints.frustumCulled = false;
+    beltPreviewGroup.add(beltOriginPoints);
+
+    const BELT_MAX_PATH_PARTICLES = 180;
+    const beltPathPositions = new Float32Array(BELT_MAX_PATH_PARTICLES * 3);
+    const beltPathGeo = new THREE.BufferGeometry();
+    beltPathGeo.setAttribute('position', new THREE.BufferAttribute(beltPathPositions, 3));
+    beltPathGeo.setDrawRange(0, 0);
+    const beltPathMat = new THREE.PointsMaterial({
+      color: '#4ce680',
+      map: beltDustTex,
+      size: 0.26,
+      sizeAttenuation: true,
+      transparent: true,
+      opacity: 0.95,
+      depthWrite: false,
+      alphaTest: 0.05,
+    });
+    const beltPathPoints = new THREE.Points(beltPathGeo, beltPathMat);
+    beltPathPoints.renderOrder = 9;
+    beltPathPoints.frustumCulled = false;
+    beltPreviewGroup.add(beltPathPoints);
+
+    const beltEdgeLinePos = new Float32Array(8 * 3);
+    const beltEdgeLineGeo = new THREE.BufferGeometry();
+    beltEdgeLineGeo.setAttribute('position', new THREE.BufferAttribute(beltEdgeLinePos, 3));
+    const beltEdgeLineMat = new THREE.LineBasicMaterial({
+      color: '#4ce680',
+      transparent: true,
+      opacity: 0.55,
+      depthWrite: false,
+    });
+    const beltEdgeLines = new THREE.LineSegments(beltEdgeLineGeo, beltEdgeLineMat);
+    beltEdgeLines.renderOrder = 8;
+    beltEdgeLines.frustumCulled = false;
+    beltEdgeLines.visible = false;
+    beltPreviewGroup.add(beltEdgeLines);
+
+    const isBeltReplaceableId = (id: string | undefined): boolean => {
+      if (!id) return true;
+      return (
+        id === 'minecraft:air' ||
+        id === 'minecraft:cave_air' ||
+        id === 'minecraft:void_air' ||
+        id === 'minecraft:water' ||
+        id === 'minecraft:short_grass' ||
+        id === 'minecraft:tall_grass' ||
+        id === 'minecraft:fern' ||
+        id === 'minecraft:snow'
+      );
+    };
+
+    const faceNormalOf = (face: BlockFace | undefined): [number, number, number] => {
+      switch (face) {
+        case 'east': return [1, 0, 0];
+        case 'west': return [-1, 0, 0];
+        case 'up': return [0, 1, 0];
+        case 'down': return [0, -1, 0];
+        case 'south': return [0, 0, 1];
+        case 'north': return [0, 0, -1];
+        default: return [0, 0, 0];
+      }
+    };
+
+    const updateBeltPreview = (sec: number) => {
+      const st = useGameStore.getState();
+      const first = st.player?.beltFirstShaft;
+      if (!st.enteredWorld || !first || heldItemIdOf(st.player) !== 'create:belt_connector') {
+        beltPreviewGroup.visible = false;
+        return;
+      }
+      const firstState = worldStateAt(first.x, first.y, first.z);
+      const firstAxis = (firstState?.props?.axis as 'x' | 'y' | 'z' | undefined) ?? null;
+      if (!firstState || firstState.id !== 'create:shaft' || !firstAxis) {
+        beltPreviewGroup.visible = false;
+        return;
+      }
+      beltPreviewGroup.visible = true;
+      beltFirstBox.position.set(first.x + 0.5, first.y + 0.5, first.z + 0.5);
+      beltFirstBoxMat.opacity = 0.72 + 0.24 * Math.sin(sec * 5.0);
+
+      // Orbiting emerald dust particles around the first shaft
+      for (let i = 0; i < BELT_ORIGIN_PARTICLE_COUNT; i++) {
+        const ang = (i / BELT_ORIGIN_PARTICLE_COUNT) * Math.PI * 2 + sec * 1.45;
+        const axial = Math.sin(sec * 2.1 + i * 1.7) * 0.38;
+        const rad = 0.34 + 0.08 * Math.sin(sec * 3.3 + i * 2.3);
+        const u = Math.cos(ang) * rad;
+        const v = Math.sin(ang) * rad;
+        let ox = 0, oy = 0, oz = 0;
+        if (firstAxis === 'x') { ox = axial; oy = u; oz = v; }
+        else if (firstAxis === 'y') { ox = u; oy = axial; oz = v; }
+        else { ox = u; oy = v; oz = axial; }
+        beltOriginPositions[i * 3] = first.x + 0.5 + ox;
+        beltOriginPositions[i * 3 + 1] = first.y + 0.5 + oy;
+        beltOriginPositions[i * 3 + 2] = first.z + 0.5 + oz;
+      }
+      (beltOriginGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+
+      const hover = lastHoverVoxel;
+      if (!hover) {
+        beltSecondBox.visible = false;
+        beltEdgeLines.visible = false;
+        beltPathGeo.setDrawRange(0, 0);
+        return;
+      }
+      const hoverState = worldStateAt(hover.x, hover.y, hover.z);
+      let tx = hover.x;
+      let ty = hover.y;
+      let tz = hover.z;
+      if (hoverState?.id !== 'create:shaft') {
+        const [nx, ny, nz] = faceNormalOf(hover.face);
+        tx += nx;
+        ty += ny;
+        tz += nz;
+      }
+      const rawDx = tx - first.x;
+      const rawDy = ty - first.y;
+      const rawDz = tz - first.z;
+      if (rawDx === 0 && rawDy === 0 && rawDz === 0) {
+        beltSecondBox.visible = false;
+        beltEdgeLines.visible = false;
+        beltPathGeo.setDrawRange(0, 0);
+        return;
+      }
+
+      // Check exact Create BeltConnectorItem.canConnect rules on actual target cell
+      const targetState = worldStateAt(tx, ty, tz);
+      const targetIsSameAxisShaft =
+        targetState?.id === 'create:shaft' && targetState.props?.axis === firstAxis;
+      const zeroOnAxis =
+        (firstAxis === 'x' && rawDx === 0) ||
+        (firstAxis === 'y' && rawDy === 0) ||
+        (firstAxis === 'z' && rawDz === 0);
+      const maxLen = Math.max(Math.abs(rawDx), Math.abs(rawDy), Math.abs(rawDz));
+      const zeroCount = (rawDx === 0 ? 1 : 0) + (rawDy === 0 ? 1 : 0) + (rawDz === 0 ? 1 : 0);
+      const isStraight = zeroCount === 2;
+      const isDiagonal =
+        firstAxis !== 'y' &&
+        rawDy !== 0 &&
+        ((firstAxis === 'x' && Math.abs(rawDz) === Math.abs(rawDy) && rawDx === 0) ||
+          (firstAxis === 'z' && Math.abs(rawDx) === Math.abs(rawDy) && rawDz === 0));
+      let canConnect = targetIsSameAxisShaft && zeroOnAxis && maxLen >= 1 && maxLen <= 20 && (isStraight || isDiagonal);
+      if (canConnect) {
+        const sx = Math.sign(rawDx);
+        const sy = Math.sign(rawDy);
+        const sz = Math.sign(rawDz);
+        for (let step = 1; step < maxLen; step++) {
+          const mid = worldStateAt(first.x + sx * step, first.y + sy * step, first.z + sz * step);
+          const okMid =
+            isBeltReplaceableId(mid?.id) ||
+            (mid?.id === 'create:shaft' && mid.props?.axis === firstAxis);
+          if (!okMid) {
+            canConnect = false;
+            break;
+          }
+        }
+      }
+
+      // Project visual end point onto the plane perpendicular to firstAxis (like Create's BeltConnectorHandler)
+      const projX = firstAxis === 'x' ? first.x : tx;
+      const projY = firstAxis === 'y' ? first.y : ty;
+      const projZ = firstAxis === 'z' ? first.z : tz;
+      const pdx = projX - first.x;
+      const pdy = projY - first.y;
+      const pdz = projZ - first.z;
+      const dist = Math.hypot(pdx, pdy, pdz);
+      if (dist < 0.5 || dist > 26) {
+        beltSecondBox.visible = false;
+        beltEdgeLines.visible = false;
+        beltPathGeo.setDrawRange(0, 0);
+        return;
+      }
+
+      const toneColor = canConnect ? '#4ce680' : '#f25c54';
+      beltSecondBoxMat.color.set(toneColor);
+      beltPathMat.color.set(toneColor);
+      beltEdgeLineMat.color.set(toneColor);
+
+      beltSecondBox.position.set(tx + 0.5, ty + 0.5, tz + 0.5);
+      beltSecondBox.visible = true;
+
+      // Basis vectors: dir along projected belt, axisVec along shaft, perp = axisVec x dir
+      const invLen = 1 / dist;
+      const dirX = pdx * invLen;
+      const dirY = pdy * invLen;
+      const dirZ = pdz * invLen;
+      const axX = firstAxis === 'x' ? 1 : 0;
+      const axY = firstAxis === 'y' ? 1 : 0;
+      const axZ = firstAxis === 'z' ? 1 : 0;
+      let perpX = axY * dirZ - axZ * dirY;
+      let perpY = axZ * dirX - axX * dirZ;
+      let perpZ = axX * dirY - axY * dirX;
+      const perpLen = Math.hypot(perpX, perpY, perpZ) || 1;
+      perpX = (perpX / perpLen) * 0.38;
+      perpY = (perpY / perpLen) * 0.38;
+      perpZ = (perpZ / perpLen) * 0.38;
+
+      const s0x = first.x + 0.5;
+      const s0y = first.y + 0.5;
+      const s0z = first.z + 0.5;
+      const s1x = projX + 0.5;
+      const s1y = projY + 0.5;
+      const s1z = projZ + 0.5;
+
+      // Dual upper/lower + left/right belt rail lines
+      const lat = 0.34;
+      const rails: Array<[number, number]> = [
+        [1, lat],
+        [1, -lat],
+        [-1, lat],
+        [-1, -lat],
+      ];
+      for (let r = 0; r < 4; r++) {
+        const [pSign, aOff] = rails[r];
+        const base = r * 6;
+        beltEdgeLinePos[base] = s0x + perpX * pSign + axX * aOff;
+        beltEdgeLinePos[base + 1] = s0y + perpY * pSign + axY * aOff;
+        beltEdgeLinePos[base + 2] = s0z + perpZ * pSign + axZ * aOff;
+        beltEdgeLinePos[base + 3] = s1x + perpX * pSign + axX * aOff;
+        beltEdgeLinePos[base + 4] = s1y + perpY * pSign + axY * aOff;
+        beltEdgeLinePos[base + 5] = s1z + perpZ * pSign + axZ * aOff;
+      }
+      (beltEdgeLineGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+      beltEdgeLines.visible = true;
+
+      // Flowing dust particles along both belt strands (upper forward, lower backward)
+      const perStrand = Math.max(6, Math.min(Math.floor(BELT_MAX_PATH_PARTICLES / 2), Math.ceil(dist * 5)));
+      const speed = canConnect ? 0.55 : 0.22;
+      let idx = 0;
+      for (let strand = 0; strand < 2; strand++) {
+        const pSign = strand === 0 ? 1 : -1;
+        for (let i = 0; i < perStrand; i++) {
+          const rawT = i / perStrand + (strand === 0 ? sec * speed : -sec * speed);
+          const frac = ((rawT % 1) + 1) % 1;
+          const lateral = Math.sin(i * 2.7 + strand * 1.9) * 0.32;
+          const jitter = Math.sin(sec * 6.0 + i * 3.1) * 0.03;
+          const px = s0x + pdx * frac + perpX * pSign + axX * lateral + dirX * jitter;
+          const py = s0y + pdy * frac + perpY * pSign + axY * lateral + dirY * jitter;
+          const pz = s0z + pdz * frac + perpZ * pSign + axZ * lateral + dirZ * jitter;
+          beltPathPositions[idx * 3] = px;
+          beltPathPositions[idx * 3 + 1] = py;
+          beltPathPositions[idx * 3 + 2] = pz;
+          idx++;
+        }
+      }
+      beltPathGeo.setDrawRange(0, idx);
+      (beltPathGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+    };
+
     // Standing Spectator body marker when logged in
     const spectatorMarker = new THREE.Group();
     const specOrb = new THREE.Mesh(
@@ -916,6 +1229,11 @@ export function WorldCanvas() {
       }
       const store = useGameStore.getState();
       const heldId = heldItemIdOf(store.player);
+      if (heldId === 'create:belt_connector') {
+        ghostBox.visible = false;
+        ghostLastEnv = ghostEnvSig();
+        return;
+      }
       let predicted: BlockStateInfo | null = null;
       if (heldId) {
         predicted = predictPlacedBlockState(heldId, req.face, req.facing, {
@@ -1750,6 +2068,20 @@ export function WorldCanvas() {
         return;
       }
 
+      // Create belt connector: Shift + Right-Click cancels pending first shaft (must run before mouseFacingDrag)
+      if (
+        e.button === 2 &&
+        e.shiftKey &&
+        e.target === dom &&
+        heldItemIdOf(store.player) === 'create:belt_connector' &&
+        store.player?.beltFirstShaft
+      ) {
+        e.preventDefault();
+        suppressUseClick = true;
+        void store.useHeldItem({ shift: true });
+        return;
+      }
+
       // Customizable Facing-drag placement (skips block use!)
       if (store.playerControlMode === 'off' && matchesMouseBinding(e, mb.mouseFacingDrag) && e.target === dom) {
         e.preventDefault();
@@ -2247,6 +2579,11 @@ export function WorldCanvas() {
           }
           return;
         }
+      }
+
+      if (suppressUseClick && e.button === 2) {
+        suppressUseClick = false;
+        return;
       }
 
       // Plain Use / Place (directional blocks face toward the player just like vanilla MC)
@@ -3764,6 +4101,7 @@ export function WorldCanvas() {
           }
         }
       }
+      updateBeltPreview(sec);
       renderer.render(scene, camera);
     };
     let lastAmbientSyncTs = 0;
@@ -3810,6 +4148,16 @@ export function WorldCanvas() {
       for (const ct of crackTextures) ct.dispose();
       crackMat.dispose();
       crackGeo.dispose();
+      beltDustTex.dispose();
+      beltBoxEdgesGeo.dispose();
+      beltFirstBoxMat.dispose();
+      beltSecondBoxMat.dispose();
+      beltOriginGeo.dispose();
+      beltOriginMat.dispose();
+      beltPathGeo.dispose();
+      beltPathMat.dispose();
+      beltEdgeLineGeo.dispose();
+      beltEdgeLineMat.dispose();
       facingArrowHitGeo.dispose();
       facingArrowHitMat.dispose();
       for (const p of activeParticles) (p.mesh.material as THREE.Material).dispose();

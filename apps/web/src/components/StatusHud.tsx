@@ -23,6 +23,18 @@ export function StatusHud() {
   if (!player) return null;
 
   const chips: StatusChip[] = [];
+  const heldItemId = player.hotbar?.[player.selectedHotbar ?? 0] ?? null;
+  if (heldItemId === 'create:belt_connector' && player.beltFirstShaft) {
+    const fs = player.beltFirstShaft;
+    chips.push({
+      key: 'create-belt-pending',
+      tone: 'ok',
+      icon: '🔗',
+      tag: '传送带',
+      text: `起点 (${fs.x}, ${fs.y}, ${fs.z}) · 右键另一根同轴传动杆连接 · Shift+右键取消`,
+      title: '已选定机械传送带起点传动杆。将鼠标悬停到另一根同轴且对齐的传动杆（距离 ≤ 20 格且路径无阻挡）可看到绿色粒子预览，右键即可连接；Shift+右键取消起点。',
+    });
+  }
   if (ultimineEnabled || ultimineHeld) {
     const shapeZh = formatUltimineShape(ultimineShape);
     chips.push({

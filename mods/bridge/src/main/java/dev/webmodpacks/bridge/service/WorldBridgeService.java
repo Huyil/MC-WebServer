@@ -970,6 +970,18 @@ public class WorldBridgeService {
         ResourceLocation rl = ResourceLocation.tryParse(itemId);
         if (rl == null) throw new IllegalArgumentException("Invalid item id: " + itemId);
         Item item = BuiltInRegistries.ITEM.get(rl);
+        if (isCreateBeltConnector(item)) {
+            String faceStr = params.has("face") && !params.get("face").isJsonNull()
+                ? params.get("face").getAsString() : "up";
+            Direction hitFace = Direction.byName(faceStr);
+            if (hitFace == null) hitFace = Direction.UP;
+            BlockPos clickedPos = pos.relative(hitFace.getOpposite());
+            if (level.getBlockState(clickedPos).isAir()) clickedPos = pos;
+            checkFtbChunkPermission(player, clickedPos, true);
+            BlockHitResult hit = buildBlockHit(params, clickedPos, hitFace);
+            boolean shiftDown = params.has("shift") && !params.get("shift").isJsonNull() && params.get("shift").getAsBoolean();
+            return handleCreateBeltConnector(level, player, clickedPos, hitFace, hit, shiftDown, true);
+        }
         // 1. Place non-BlockItem placeables (e.g. AE2 PartItem cables/panels/buses/facades) via native UseOnContext
         if (!(item instanceof BlockItem blockItem)) {
             String faceStr = params.has("face") && !params.get("face").isJsonNull()
@@ -1679,6 +1691,9 @@ public class WorldBridgeService {
             return out;
         }
         ItemStack preflightStack = player.getMainHandItem();
+        if (shiftDown && !preflightStack.isEmpty() && isCreateBeltConnector(preflightStack.getItem())) {
+            return handleCreateBeltConnector(level, player, pos, hitFace, earlyHit, true, false);
+        }
         // Tools/wrenches/configurators/memory cards that override NeoForge onItemUseFirst run before
         // block GUI interaction (exact vanilla NeoForge order). Plain item placement (useOn / AE2
         // PartItem) must NEVER preempt block/part GUIs and runs only after block interaction passes.
@@ -2045,6 +2060,8 @@ public class WorldBridgeService {
             out.addProperty("action", "open_menu");
             out.addProperty("message", "Opened machine GUI: " + blockId);
             out.add("menu", containerService.buildMenuState(level, pos, menuFace));
+        } else if (!consumed && !menuOpenedByBlock && isCreateBeltConnector(player.getMainHandItem().getItem())) {
+            return handleCreateBeltConnector(level, player, pos, hitFace, earlyHit, shiftDown, false);
         } else {
             out.addProperty("action", (consumed || itemDisplay || menuOpenedByBlock) ? "interacted" : "none");
             out.addProperty("message", "Interacted with " + blockId + " (" + resultName + ")");
@@ -2120,6 +2137,16 @@ public class WorldBridgeService {
             out.add("player", playerService.getPlayerStateJson());
             return out;
         }
+        if (shiftDown && isCreateBeltConnector(stack.getItem())) {
+            boolean cleared = PlayerContextService.clearCreateBeltFirstShaft(stack);
+            try { playerService.saveCurrentAccountInventory(); } catch (Throwable ignored) {}
+            out.addProperty("action", "interacted");
+            out.addProperty("consumed", cleared);
+            out.addProperty("itemId", "create:belt_connector");
+            out.addProperty("message", cleared ? "已取消传送带起点选择" : "当前未选择传送带起点");
+            out.add("player", playerService.getPlayerStateJson());
+            return out;
+        }
         boolean prevShift = player.isShiftKeyDown();
         if (shiftDown) player.setShiftKeyDown(true);
         try {
@@ -2142,6 +2169,141 @@ public class WorldBridgeService {
             playerService.restoreIdleSpectator(player);
         }
         out.add("player", playerService.getPlayerStateJson());
+        return out;
+    }
+
+    private static boolean isCreateBeltConnector(Item item) {
+        if (item == null) return false;
+        ResourceLocation key = BuiltInRegistries.ITEM.getKey(item);
+        return key != null && "create:belt_connector".equals(key.toString());
+    }
+
+    private JsonObject handleCreateBeltConnector(
+        ServerLevel level,
+        ServerPlayer player,
+        BlockPos clickedPos,
+        Direction hitFace,
+        BlockHitResult hit,
+        boolean shiftDown,
+        boolean forPlaceRpc
+    ) {
+        Item beltItem = BuiltInRegistries.ITEM.get(ResourceLocation.parse("create:belt_connector"));
+        ItemStack held = player.getMainHandItem();
+        int heldSlot = player.getInventory().selected;
+        if (held.isEmpty() || !isCreateBeltConnector(held.getItem())) {
+            if (playerService.isUnlimitedBuilding()) {
+                held = new ItemStack(beltItem, 1);
+                player.setItemInHand(InteractionHand.MAIN_HAND, held);
+            } else {
+                ItemStack found = null;
+                for (int i = 0; i < PlayerContextService.TOTAL_INVENTORY_SLOTS; i++) {
+                    ItemStack st = playerService.getInventoryItem(player, i);
+                    if (!st.isEmpty() && isCreateBeltConnector(st.getItem())) {
+                        found = st;
+                        heldSlot = i;
+                        break;
+                    }
+                }
+                if (found == null) {
+                    throw new IllegalStateException("背包中没有机械传送带 (create:belt_connector)");
+                }
+                held = found;
+            }
+        }
+
+        BlockPos firstBefore = PlayerContextService.readCreateBeltFirstShaft(held);
+        if (firstBefore != null && !shiftDown) {
+            checkFtbChunkPermission(player, firstBefore, true);
+        }
+
+        List<BlockPos> watchPositions = new ArrayList<>();
+        watchPositions.add(clickedPos);
+        if (firstBefore != null) {
+            watchPositions.add(firstBefore);
+            int dx = clickedPos.getX() - firstBefore.getX();
+            int dy = clickedPos.getY() - firstBefore.getY();
+            int dz = clickedPos.getZ() - firstBefore.getZ();
+            int steps = Math.min(48, Math.max(Math.abs(dx), Math.max(Math.abs(dy), Math.abs(dz))));
+            for (int s = 1; s < steps; s++) {
+                double frac = (double) s / (double) steps;
+                watchPositions.add(new BlockPos(
+                    firstBefore.getX() + (int) Math.round(dx * frac),
+                    firstBefore.getY() + (int) Math.round(dy * frac),
+                    firstBefore.getZ() + (int) Math.round(dz * frac)
+                ));
+            }
+        }
+
+        Map<BlockPos, String> before = captureNeighborhood(level, watchPositions, 1);
+        playerService.syncPlayerForAction(player, clickedPos);
+        boolean prevShift = player.isShiftKeyDown();
+        if (shiftDown) player.setShiftKeyDown(true);
+        InteractionResult res = InteractionResult.FAIL;
+        try {
+            try {
+                player.getCooldowns().removeCooldown(held.getItem());
+            } catch (Throwable ignored) {}
+            res = held.useOn(new UseOnContext(level, player, InteractionHand.MAIN_HAND, held, hit));
+        } finally {
+            if (shiftDown) player.setShiftKeyDown(prevShift);
+            playerService.restoreIdleSpectator(player);
+        }
+
+        if (playerService.isUnlimitedBuilding() && held.isEmpty()) {
+            held = new ItemStack(beltItem, 1);
+            player.setItemInHand(InteractionHand.MAIN_HAND, held);
+        } else if (!playerService.isUnlimitedBuilding() && heldSlot >= 0) {
+            playerService.setInventoryItem(player, heldSlot, held.isEmpty() ? ItemStack.EMPTY : held);
+        }
+
+        BlockPos firstAfter = PlayerContextService.readCreateBeltFirstShaft(held);
+        emitNeighborhoodDelta(level, before);
+        addHotZone(clickedPos, 6);
+        if (firstBefore != null) {
+            addHotZone(firstBefore, 6);
+            addHotZone(new BlockPos(
+                (firstBefore.getX() + clickedPos.getX()) / 2,
+                (firstBefore.getY() + clickedPos.getY()) / 2,
+                (firstBefore.getZ() + clickedPos.getZ()) / 2
+            ), 6);
+        }
+        try {
+            playerService.saveCurrentAccountInventory();
+        } catch (Throwable ignored) {}
+
+        String message;
+        if (shiftDown) {
+            message = firstBefore != null ? "已取消传送带起点选择" : "当前未选择传送带起点";
+        } else if (res.consumesAction()) {
+            if (firstBefore == null && firstAfter != null) {
+                message = "已选定传送带起点 (" + firstAfter.getX() + ", " + firstAfter.getY() + ", " + firstAfter.getZ()
+                    + ")，请右键另一根同轴传动杆连接（Shift+右键取消）";
+            } else if (firstBefore != null && firstAfter == null) {
+                message = "已连接并放置机械传送带 ("
+                    + firstBefore.getX() + "," + firstBefore.getY() + "," + firstBefore.getZ()
+                    + " → " + clickedPos.getX() + "," + clickedPos.getY() + "," + clickedPos.getZ() + ")";
+            } else {
+                message = "已更新机械传送带连接点";
+            }
+        } else if (firstBefore != null) {
+            if (firstAfter == null) {
+                message = "原传送带起点已失效或距离过远，已重置；请重新右键一根传动杆作为起点";
+            } else {
+                message = "无法连接传送带：请右键另一根同轴且对齐的传动杆（距离 ≤ 20 格且路径无阻挡）";
+            }
+        } else {
+            message = "机械传送带需要右键点击传动杆（Shaft）作为起点";
+        }
+
+        JsonObject out = new JsonObject();
+        out.addProperty("action", "interacted");
+        out.addProperty("message", message);
+        out.addProperty("chunkTicking", level.shouldTickBlocksAt(clickedPos));
+        out.add("player", playerService.getPlayerStateJson());
+        if (forPlaceRpc) {
+            out.add("state", serializeBlockState(level, clickedPos, level.getBlockState(clickedPos)));
+            out.addProperty("revision", revision);
+        }
         return out;
     }
 
