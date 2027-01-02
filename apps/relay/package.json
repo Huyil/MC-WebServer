@@ -1,0 +1,12 @@
+{
+  "name": "@wmp/relay",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Lightweight WebSocket relay for MC-WebServer with self-signed TLS support, SSRF guard, and per-account traffic accounting",
+  "scripts": {
+    "build": "esbuild src/index.ts --bundle --platform=node --target=node22 --format=esm --external:node:sqlite --banner:js=\"import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);\" --outfile=dist/relay.mjs",
+    "typecheck": "tsc --noEmit",
+    "start": "node dist/relay.mjs"
+  }
+}

@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react';
 import { useGameStore } from '../store/gameStore';
-import { parseDirectServerTarget } from '../lib/ws-client';
+import { canRelayDirectTarget, parseDirectServerTarget } from '../lib/ws-client';
 
 /**
  * Direct HTTPS/WSS targets with an expired/invalid certificate are blocked by the browser before
- * JavaScript sees a TLS error. After repeated connection failures, offer an explicit confirmation
- * step: open the target in a tab so the browser can show its certificate interstitial, then retry.
+ * JavaScript sees a TLS error. For public servers, ws-client automatically falls back to the
+ * cloud relay (which connects to self-signed certs server-to-server). Show this manual browser
+ * confirmation modal only when relay fallback cannot be used (e.g. private LAN IPs or relay-blocked).
  */
 export function DirectTlsConfirmModal() {
   const enteredWorld = useGameStore((s) => s.enteredWorld);
@@ -27,9 +28,11 @@ export function DirectTlsConfirmModal() {
     if (connectionState.connected || connectionState.attempt < 2) setRetrying(false);
   }, [retrying, connectionState.connected, connectionState.attempt]);
 
+  const relayUnavailable = !canRelayDirectTarget(direct) || Boolean(connectionState.relayBlocked);
   const visible =
     Boolean(enteredWorld) &&
     Boolean(direct?.useTls) &&
+    relayUnavailable &&
     !connectionState.connected &&
     connectionState.attempt >= 2 &&
     !retrying;

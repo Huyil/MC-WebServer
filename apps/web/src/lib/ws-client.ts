@@ -3,12 +3,16 @@ import { getOrCreateGuestIdentity } from './guest';
 import { appPath } from './base-url';
 import { localMockClient } from './local-mock';
 
+export type ConnectionRoute = 'direct' | 'relay' | 'gateway' | 'mock';
+
 export interface ConnectionStatusInfo {
   connected: boolean;
   state: 'connected' | 'connecting' | 'reconnecting' | 'offline';
   attempt: number;
   nextRetryMs: number | null;
   reason: string | null;
+  route?: ConnectionRoute;
+  relayBlocked?: boolean;
 }
 
 type EventHandler = (event: BridgeEventType, payload: any) => void;
@@ -42,6 +46,8 @@ function formatRpcDetail(method: string, params: Record<string, unknown>): strin
 
 const SERVER_STORAGE_KEY = 'wmp_active_server';
 export const DEFAULT_DIRECT_SERVER = 'mc.huyil.cn:7017';
+const DEFAULT_RELAY_ORIGIN = 'https://mc.huyil.cn';
+const DIRECT_CONNECT_TIMEOUT_MS = 3500;
 const MAX_DIRECT_INFLIGHT = 4;
 const BATCH_WINDOW_MS = 20;
 const RPC_ERROR_LOG_WINDOW_MS = 10_000;
@@ -50,6 +56,50 @@ function isLoopbackHost(): boolean {
   if (typeof window === 'undefined') return false;
   const host = window.location.hostname.toLowerCase();
   return host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+}
+
+export function isLikelyPrivateTargetHost(rawHost: string): boolean {
+  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (host === 'localhost' || host === '::1' || host.endsWith('.local') || host.endsWith('.internal')) {
+    return true;
+  }
+  const m = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return false;
+  const a = Number(m[1]);
+  const b = Number(m[2]);
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
+function getRelayHttpBase(): string | null {
+  if (typeof window === 'undefined') return null;
+  const envBase = (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_RELAY_BASE;
+  if (envBase && envBase.trim()) return envBase.trim().replace(/\/+$/, '');
+  if (window.location.protocol === 'https:') {
+    return `${window.location.origin}/relay`;
+  }
+  return `${DEFAULT_RELAY_ORIGIN}/relay`;
+}
+
+function getRelayWsUrl(targetKey: string, guestId: string): string | null {
+  const httpBase = getRelayHttpBase();
+  if (!httpBase) return null;
+  const wsBase = httpBase.replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:');
+  const qs = new URLSearchParams({
+    target: targetKey,
+    guestId,
+    compress: 'gzip',
+  });
+  return `${wsBase}/ws?${qs.toString()}`;
+}
+
+export function canRelayDirectTarget(target: DirectServerTarget | null): boolean {
+  return Boolean(target && !isLikelyPrivateTargetHost(target.host) && getRelayHttpBase());
 }
 
 function isJsonResponse(resp: Response): boolean {
@@ -210,6 +260,11 @@ export class GatewayWsClient {
   private activeServer = '';
   private directFailCount = 0;
   private lastDirectHint: string | null = null;
+  private route: ConnectionRoute = 'direct';
+  private relayTargets = new Set<string>();
+  private tryingRelay = false;
+  private directConnectTimer: number | null = null;
+  private relayBlocked = false;
 
   constructor() {
     try {
@@ -456,13 +511,24 @@ export class GatewayWsClient {
 
   setServer(address: string | null): void {
     const next = (address ?? '').trim();
+    const prev = this.activeServer;
     this.activeServer = next;
     this.directFailCount = 0;
     this.lastDirectHint = null;
+    this.tryingRelay = false;
+    this.relayBlocked = false;
+    if (next !== prev) {
+      const parsedNext = parseDirectServerTarget(next);
+      if (parsedNext) this.relayTargets.delete(parsedNext.key);
+    }
     try {
       if (next) window.localStorage.setItem(SERVER_STORAGE_KEY, next);
       else window.localStorage.removeItem(SERVER_STORAGE_KEY);
     } catch {}
+  }
+
+  getConnectionRoute(): ConnectionRoute {
+    return this.route;
   }
 
   isDirectMode(): boolean {
@@ -493,7 +559,7 @@ export class GatewayWsClient {
 
     const start = Date.now();
     try {
-      const resp = await fetch(target.healthUrl, { signal: AbortSignal.timeout(4000) });
+      const resp = await fetch(target.healthUrl, { signal: AbortSignal.timeout(2500) });
       const latencyMs = Date.now() - start;
       if (!resp.ok) {
         return { ok: false, address: target.key, latencyMs, error: `HTTP ${resp.status}` };
@@ -510,8 +576,27 @@ export class GatewayWsClient {
         modVersion: typeof json?.modVersion === 'string' ? json.modVersion : undefined,
         sharedPort: Boolean(json?.sharedPort),
         authMode: typeof json?.authMode === 'string' ? json.authMode : undefined,
+        viaRelay: false,
       };
     } catch (err) {
+      // Direct probe failed (e.g. self-signed certificate): automatically try cloud relay probe for public targets.
+      const relayHttp = canRelayDirectTarget(target) ? getRelayHttpBase() : null;
+      if (relayHttp) {
+        try {
+          const resp = await fetch(`${relayHttp}/probe`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ target: target.key }),
+            signal: AbortSignal.timeout(5000),
+          });
+          if (isJsonResponse(resp)) {
+            const json = (await resp.json()) as ServerProbeResult;
+            if (json && typeof json.ok === 'boolean') {
+              return { ...json, viaRelay: true };
+            }
+          }
+        } catch {}
+      }
       const isPageHttps = typeof window !== 'undefined' && window.location.protocol === 'https:';
       try {
         const resp = await fetch(appPath('api/servers/probe'), {
@@ -525,9 +610,16 @@ export class GatewayWsClient {
         }
       } catch {}
       const msg = isPageHttps && target.useTls
-        ? '直连 HTTPS 失败（请确认目标 MC 服已开启 enableTls 证书或配置 WSS 反代）'
+        ? '直连与中转均失败（请确认目标服务器在线且端口可访问）'
         : (err instanceof Error ? err.message : '连接超时或被拒绝');
       return { ok: false, address: target.key, latencyMs: Date.now() - start, error: msg };
+    }
+  }
+
+  private clearDirectConnectTimer(): void {
+    if (this.directConnectTimer !== null) {
+      window.clearTimeout(this.directConnectTimer);
+      this.directConnectTimer = null;
     }
   }
 
@@ -540,6 +632,7 @@ export class GatewayWsClient {
       window.clearTimeout(this.batchTimer);
       this.batchTimer = null;
     }
+    this.clearDirectConnectTimer();
     this.stopHeartbeat();
     this.sendQueue = [];
     this.inflightDirect = 0;
@@ -558,6 +651,10 @@ export class GatewayWsClient {
     this.reconnectAttempt = 0;
     this.directFailCount = 0;
     this.lastDirectHint = null;
+    this.tryingRelay = false;
+    this.relayBlocked = false;
+    const direct = parseDirectServerTarget(this.activeServer);
+    if (direct) this.relayTargets.delete(direct.key);
     // Drop any previous offline preview world/interval; if the new target is mock it is recreated lazily.
     localMockClient.reset();
     for (const h of this.statusHandlers) h(false);
@@ -567,6 +664,8 @@ export class GatewayWsClient {
       attempt: 0,
       nextRetryMs: null,
       reason: null,
+      route: direct ? 'direct' : 'gateway',
+      relayBlocked: false,
     });
     this.connect();
   }
@@ -576,6 +675,7 @@ export class GatewayWsClient {
       // Offline preview is handled in-process: never open a WebSocket to the static host (it would
       // receive index.html / fail and loop "Switching server").
       this.connected = true;
+      this.route = 'mock';
       this.reconnectAttempt = 0;
       this.directFailCount = 0;
       this.lastDirectHint = null;
@@ -586,6 +686,8 @@ export class GatewayWsClient {
         attempt: 0,
         nextRetryMs: null,
         reason: null,
+        route: 'mock',
+        relayBlocked: false,
       });
       this.resolveOpenWaiters(true);
       return;
@@ -593,6 +695,10 @@ export class GatewayWsClient {
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) return;
     const { guestId } = getOrCreateGuestIdentity();
     const direct = parseDirectServerTarget(this.activeServer);
+    const canRelay = !this.relayBlocked && canRelayDirectTarget(direct);
+    const useRelayNow = Boolean(direct && canRelay && (this.relayTargets.has(direct.key) || this.tryingRelay));
+    const currentRoute: ConnectionRoute = direct ? (useRelayNow ? 'relay' : 'direct') : 'gateway';
+    this.route = currentRoute;
 
     this.emitConnState({
       connected: false,
@@ -600,11 +706,17 @@ export class GatewayWsClient {
       attempt: this.reconnectAttempt,
       nextRetryMs: null,
       reason: this.lastDirectHint,
+      route: currentRoute,
+      relayBlocked: this.relayBlocked,
     });
 
     let url: string;
     if (direct) {
-      url = `${direct.wsUrl}?guestId=${encodeURIComponent(guestId)}&compress=gzip`;
+      if (useRelayNow) {
+        url = getRelayWsUrl(direct.key, guestId) ?? `${direct.wsUrl}?guestId=${encodeURIComponent(guestId)}&compress=gzip`;
+      } else {
+        url = `${direct.wsUrl}?guestId=${encodeURIComponent(guestId)}&compress=gzip`;
+      }
     } else {
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const qs = new URLSearchParams({ guestId });
@@ -618,6 +730,21 @@ export class GatewayWsClient {
       ws = new WebSocket(url);
       ws.binaryType = 'arraybuffer';
     } catch (err) {
+      if (direct && !useRelayNow && canRelay) {
+        this.tryingRelay = true;
+        this.lastDirectHint = '直连未成功，正在切换云端中转连接…';
+        this.emitConnState({
+          connected: false,
+          state: 'connecting',
+          attempt: this.reconnectAttempt,
+          nextRetryMs: 150,
+          reason: this.lastDirectHint,
+          route: 'relay',
+          relayBlocked: false,
+        });
+        this.scheduleReconnect(150);
+        return;
+      }
       this.reconnectAttempt++;
       this.lastDirectHint = err instanceof Error ? err.message : 'WebSocket 创建失败';
       const delay = this.reconnectAttempt <= 2 ? 2000 : this.reconnectAttempt <= 5 ? 3000 : 5000;
@@ -627,17 +754,42 @@ export class GatewayWsClient {
         attempt: this.reconnectAttempt,
         nextRetryMs: delay,
         reason: this.lastDirectHint,
+        route: currentRoute,
+        relayBlocked: this.relayBlocked,
       });
       this.scheduleReconnect(delay);
       return;
     }
     this.ws = ws;
 
+    // Direct-first fast fallback guard: if a direct attempt stalls (e.g. blocked port or slow TLS drop)
+    // and relay fallback is eligible, cut over to cloud relay quickly instead of hanging for 30s.
+    this.clearDirectConnectTimer();
+    if (direct && !useRelayNow && canRelay) {
+      this.directConnectTimer = window.setTimeout(() => {
+        this.directConnectTimer = null;
+        if (this.ws === ws && ws.readyState === WebSocket.CONNECTING) {
+          try {
+            ws.close();
+          } catch {}
+        }
+      }, DIRECT_CONNECT_TIMEOUT_MS);
+    }
+
     ws.onopen = () => {
+      this.clearDirectConnectTimer();
       this.connected = true;
       this.reconnectAttempt = 0;
       this.directFailCount = 0;
       this.lastDirectHint = null;
+      this.route = currentRoute;
+      if (direct && useRelayNow) {
+        this.relayTargets.add(direct.key);
+        this.tryingRelay = false;
+      } else if (direct) {
+        this.relayTargets.delete(direct.key);
+        this.tryingRelay = false;
+      }
       this.lastRecvAt = Date.now();
       this.startHeartbeat(ws);
       for (const h of this.statusHandlers) h(true);
@@ -647,6 +799,8 @@ export class GatewayWsClient {
         attempt: 0,
         nextRetryMs: null,
         reason: null,
+        route: currentRoute,
+        relayBlocked: false,
       });
       this.resolveOpenWaiters(true);
     };
@@ -682,7 +836,8 @@ export class GatewayWsClient {
       }
     };
 
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
+      this.clearDirectConnectTimer();
       const wasConnected = this.connected;
       this.stopHeartbeat();
       this.ws = null;
@@ -699,12 +854,52 @@ export class GatewayWsClient {
         p.reject(new Error('WebSocket disconnected'));
       }
       this.pending.clear();
-      if (direct && !wasConnected) {
+
+      // Immediate direct -> relay fallback on first direct failure (e.g. browser rejected self-signed TLS cert)
+      if (direct && !wasConnected && !useRelayNow && canRelay) {
+        this.directFailCount++;
+        this.tryingRelay = true;
+        this.lastDirectHint = `直连 ${direct.key} 未成功，正在自动切换云端中转…`;
+        this.emitConnState({
+          connected: false,
+          state: 'connecting',
+          attempt: this.reconnectAttempt,
+          nextRetryMs: 150,
+          reason: this.lastDirectHint,
+          route: 'relay',
+          relayBlocked: false,
+        });
+        this.scheduleReconnect(150);
+        return;
+      }
+
+      if (direct && useRelayNow && !wasConnected) {
+        if (ev.code === 4403) {
+          this.relayBlocked = true;
+          this.tryingRelay = false;
+          this.relayTargets.delete(direct.key);
+          this.lastDirectHint = ev.reason || '目标为内网或受限地址，无法通过公网中转';
+        } else if (ev.code === 4526) {
+          this.lastDirectHint = ev.reason || '目标服务器证书指纹变更，中转已拦截';
+        } else if (ev.code === 4502) {
+          this.lastDirectHint = ev.reason || `目标服务器 ${direct.key} 离线或无法连接`;
+          // If this target hasn't previously succeeded via relay, alternate direct/relay on retries
+          if (!this.relayTargets.has(direct.key)) {
+            this.tryingRelay = false;
+          }
+        } else {
+          this.lastDirectHint = ev.reason || `中转连接失败 (${ev.code || 'network'})`;
+          if (!this.relayTargets.has(direct.key)) {
+            this.tryingRelay = false;
+          }
+        }
+      } else if (direct && !wasConnected) {
         this.directFailCount++;
         if (this.directFailCount >= 2 && direct.useTls) {
-          this.lastDirectHint = `无法建立直连 WSS (${direct.key})：请在 MC 桥接配置中开启 enableTls 并配置 PEM 证书，或在 MC 服前挂载 HTTPS/WSS 反代。`;
+          this.lastDirectHint = `无法建立直连 WSS (${direct.key})：请在目标服务器确认证书或开启有效 TLS 证书。`;
         }
       }
+
       this.reconnectAttempt++;
       const delay = this.reconnectAttempt <= 2 ? 2000 : this.reconnectAttempt <= 5 ? 3000 : 5000;
       const reason = this.lastDirectHint ?? (wasConnected ? '与服务器连接已断开' : '服务器离线或无法连接');
@@ -714,6 +909,8 @@ export class GatewayWsClient {
         attempt: this.reconnectAttempt,
         nextRetryMs: delay,
         reason,
+        route: currentRoute,
+        relayBlocked: this.relayBlocked,
       });
       this.scheduleReconnect(delay);
     };

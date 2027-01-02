@@ -73,6 +73,7 @@ export interface ServerProbeResult {
   modVersion?: string;
   sharedPort?: boolean;
   authMode?: string;
+  viaRelay?: boolean;
   error?: string;
 }
 

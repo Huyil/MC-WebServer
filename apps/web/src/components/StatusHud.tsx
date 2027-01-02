@@ -18,6 +18,7 @@ export function StatusHud() {
   const showGhostPreview = useGameStore((s) => s.showGhostPreview);
   const showMobs = useGameStore((s) => s.showMobs);
   const soundEnabled = useGameStore((s) => s.soundEnabled);
+  const connectionState = useGameStore((s) => s.connectionState);
 
   if (!player) return null;
 
@@ -61,6 +62,15 @@ export function StatusHud() {
       title: guestBuild
         ? '临时访客可在出生点领地内放置、破坏方块并使用方块；出生点范围外仍需登录皮肤站账号。'
         : '当前为未登录观察者只读模式。点击右上角账号按钮 →「刷新登录」或「登录 / 注册」。',
+    });
+  }
+  if (connectionState.connected && connectionState.route === 'relay') {
+    chips.push({
+      key: 'relay',
+      tone: 'info',
+      icon: '🔀',
+      text: '云端中转',
+      title: '目标服务器直连不可用（如自签证书），已自动通过云端中转安全连接。',
     });
   }
   if (!showMobs) {
