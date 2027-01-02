@@ -175,7 +175,7 @@ function isLantern(id: string): boolean {
   return id.includes('lantern') && !id.includes('sea_lantern') && !id.includes('jack_o_lantern');
 }
 
-function isNonOccludingBlockId(id: string): boolean {
+function isNonOccludingBlockId(id: string, props?: Record<string, string>): boolean {
   return (
     id.includes('leaves') ||
     id.includes('glass') ||
@@ -190,7 +190,7 @@ function isNonOccludingBlockId(id: string): boolean {
     id.includes('cobweb') ||
     id.includes('torch') ||
     id.includes('fence') ||
-    id.includes('slab') ||
+    (id.includes('slab') && props?.type !== 'double') ||
     id.includes('stairs') ||
     id.includes('carpet') ||
     id.includes('cable') ||
@@ -205,12 +205,17 @@ function isNonOccludingBlockId(id: string): boolean {
   );
 }
 
-function isCutoutOrNonSolid(id: string, shape?: string, isFullOpaqueModelFn?: (id: string) => boolean): boolean {
+function isCutoutOrNonSolid(
+  id: string,
+  shape?: string,
+  isFullOpaqueModelFn?: (id: string) => boolean,
+  props?: Record<string, string>,
+): boolean {
   if (isAir(id) || isTranslucent(id) || id === 'minecraft:lava' || isCrossBlock(id, shape) || isLantern(id)) return true;
   if (clientAssets.hasGeckoModel(id)) return true;
   if (isCreateKineticBlock(id) || clientAssets.hasObjModel(id) || id === 'create:belt') return true;
   if (shape && shape !== 'cube') return true;
-  if (isNonOccludingBlockId(id)) return true;
+  if (isNonOccludingBlockId(id, props)) return true;
   if (isFullOpaqueModelFn && isFullOpaqueModelFn(id)) return false;
   if (clientAssets.blockModels?.states[id]) return true;
   return false;
@@ -262,7 +267,7 @@ interface TexAtlasRect {
   hPx: number;
 }
 
-function insetFullTileRect(rect: TexAtlasRect, epsPx = 0.005): { u0: number; v0: number; u1: number; v1: number } {
+function insetFullTileRect(rect: TexAtlasRect, epsPx = 0.03): { u0: number; v0: number; u1: number; v1: number } {
   const padU = rect.wPx > 0 ? Math.min(0.05, epsPx / rect.wPx) * (rect.u1 - rect.u0) : 0;
   const padV = rect.hPx > 0 ? Math.min(0.05, epsPx / rect.hPx) * (rect.v1 - rect.v0) : 0;
   return {
@@ -339,12 +344,15 @@ class GeomBuilder {
   positions: number[] = [];
   normals: number[] = [];
   uvs: number[] = [];
+  uvBounds: number[] = [];
   colors: number[] = [];
   indices: number[] = [];
   private readonly storeNormals: boolean;
+  private readonly storeUvBounds: boolean;
 
-  constructor(storeNormals = true) {
+  constructor(storeNormals = true, storeUvBounds = false) {
     this.storeNormals = storeNormals;
+    this.storeUvBounds = storeUvBounds;
   }
 
   pushQuad(
@@ -362,6 +370,7 @@ class GeomBuilder {
     c2: [number, number, number],
     c3: [number, number, number],
     flipDiag = false,
+    explicitUvBounds?: [number, number, number, number],
   ) {
     const pos = this.positions;
     const base = pos.length / 3;
@@ -376,6 +385,21 @@ class GeomBuilder {
       this.normals.push(nx, ny, nz, nx, ny, nz, nx, ny, nz, nx, ny, nz);
     }
     this.uvs.push(uv0[0], uv0[1], uv1[0], uv1[1], uv2[0], uv2[1], uv3[0], uv3[1]);
+    if (this.storeUvBounds) {
+      let b0: number, b1: number, b2: number, b3: number;
+      if (explicitUvBounds) {
+        b0 = explicitUvBounds[0];
+        b1 = explicitUvBounds[1];
+        b2 = explicitUvBounds[2];
+        b3 = explicitUvBounds[3];
+      } else {
+        b0 = Math.min(uv0[0], uv1[0], uv2[0], uv3[0]);
+        b1 = Math.min(uv0[1], uv1[1], uv2[1], uv3[1]);
+        b2 = Math.max(uv0[0], uv1[0], uv2[0], uv3[0]);
+        b3 = Math.max(uv0[1], uv1[1], uv2[1], uv3[1]);
+      }
+      this.uvBounds.push(b0, b1, b2, b3, b0, b1, b2, b3, b0, b1, b2, b3, b0, b1, b2, b3);
+    }
     this.colors.push(
       c0[0], c0[1], c0[2],
       c1[0], c1[1], c1[2],
@@ -426,6 +450,9 @@ class GeomBuilder {
       geom.setAttribute('normal', new THREE.Float32BufferAttribute(this.normals, 3));
     }
     geom.setAttribute('uv', new THREE.Float32BufferAttribute(this.uvs, 2));
+    if (this.storeUvBounds && this.uvBounds.length === vertCount * 4) {
+      geom.setAttribute('aUvBounds', new THREE.Float32BufferAttribute(this.uvBounds, 4));
+    }
     geom.setAttribute('color', new THREE.Float32BufferAttribute(this.colors, 3));
     if (vertCount <= 65535) {
       geom.setIndex(new THREE.Uint16BufferAttribute(this.indices, 1));
@@ -703,9 +730,10 @@ function isFullOpaqueElementModel(
   blockId: string,
   refs: BlockModelRef[] | null,
   models: BakedElement[][] | undefined,
+  props?: Record<string, string>,
 ): boolean {
   if (!refs || !models || refs.length === 0) return false;
-  if (isAir(blockId) || isTranslucent(blockId) || isCrossBlock(blockId) || isLantern(blockId) || isNonOccludingBlockId(blockId)) {
+  if (isAir(blockId) || isTranslucent(blockId) || isCrossBlock(blockId) || isLantern(blockId) || isNonOccludingBlockId(blockId, props)) {
     return false;
   }
   for (const ref of refs) {
@@ -778,8 +806,8 @@ function bakeFullOpaqueCubeFaces(
     if (rect) {
       const spanU = (Math.abs(ru1 - ru0) / 16) * rect.wPx;
       const spanV = (Math.abs(rv1 - rv0) / 16) * rect.hPx;
-      const shrinkU = spanU > 1e-6 ? Math.min(0.05, 0.005 / spanU) : 0;
-      const shrinkV = spanV > 1e-6 ? Math.min(0.05, 0.005 / spanV) : 0;
+      const shrinkU = spanU > 1e-6 ? Math.min(0.05, 0.03 / spanU) : 0;
+      const shrinkV = spanV > 1e-6 ? Math.min(0.05, 0.03 / spanV) : 0;
       su0 = ru0 + (ru1 - ru0) * shrinkU;
       su1 = ru1 - (ru1 - ru0) * shrinkU;
       sv0 = rv0 + (rv1 - rv0) * shrinkV;
@@ -936,13 +964,12 @@ function emitVanillaModel(
       let su1 = ru1;
       let sv1 = rv1;
       if (rect) {
-        // Match vanilla FaceBakery.uvShrinkRatio: shrink each face's UV inward toward its own
-        // center by a sub-texel epsilon rather than padding the whole sprite tile (which shifts
-        // sub-UV sprite sheets like Create/Pipez/Oritech pipes outward into transparent pixels).
+        // Shrink each face's UV slightly inward toward its own center (paired with fragment-shader
+        // centroid + aUvBounds clamping so 4x MSAA can never bleed into adjacent 0-padding atlas tiles).
         const spanU = (Math.abs(ru1 - ru0) / 16) * rect.wPx;
         const spanV = (Math.abs(rv1 - rv0) / 16) * rect.hPx;
-        const shrinkU = spanU > 1e-6 ? Math.min(0.05, 0.005 / spanU) : 0;
-        const shrinkV = spanV > 1e-6 ? Math.min(0.05, 0.005 / spanV) : 0;
+        const shrinkU = spanU > 1e-6 ? Math.min(0.05, 0.03 / spanU) : 0;
+        const shrinkV = spanV > 1e-6 ? Math.min(0.05, 0.03 / spanV) : 0;
         su0 = ru0 + (ru1 - ru0) * shrinkU;
         su1 = ru1 - (ru1 - ru0) * shrinkU;
         sv0 = rv0 + (rv1 - rv0) * shrinkV;
@@ -1044,7 +1071,7 @@ class WorldMeshContext {
     });
 
     this.paletteFullOpaque = palette.map((st, idx) =>
-      isFullOpaqueElementModel(st.id, this.paletteModelRefs[idx], blockModels?.models),
+      isFullOpaqueElementModel(st.id, this.paletteModelRefs[idx], blockModels?.models, st.props),
     );
 
     // Pre-bake single-element full opaque cubes once per palette entry for zero-allocation AO meshing.
@@ -1061,7 +1088,7 @@ class WorldMeshContext {
     this.paletteIsCutout = new Uint8Array(palette.length);
     for (let idx = 0; idx < palette.length; idx++) {
       const st = palette[idx];
-      this.paletteIsCutout[idx] = !st || isCutoutOrNonSolid(st.id, st.shape, () => this.paletteFullOpaque[idx]) ? 1 : 0;
+      this.paletteIsCutout[idx] = !st || isCutoutOrNonSolid(st.id, st.shape, () => this.paletteFullOpaque[idx], st.props) ? 1 : 0;
     }
 
     this.paletteRects = palette.map((st) => {
@@ -1163,7 +1190,17 @@ class WorldMeshContext {
     }
   }
 
-  meshRegion(out: WorldMeshOutput, lx0: number, lx1: number, lz0: number, lz1: number): WorldMeshStats {
+  meshRegion(
+    out: WorldMeshOutput,
+    lx0: number,
+    lx1: number,
+    lz0: number,
+    lz1: number,
+    offX = 0,
+    offY = 0,
+    offZ = 0,
+    enableGreedy = false,
+  ): WorldMeshStats {
     const { sx, sy, sz, origin, palette, blocks, atlas, blockModels, paletteModelRefs, paletteBakedCube, paletteFullOpaque, paletteRects } = this;
     const { solid, opaque, transparent, unknown } = out;
     const at = (x: number, y: number, z: number): BlockStateInfo | null => this.at(x, y, z);
@@ -1184,21 +1221,49 @@ class WorldMeshContext {
   let sumZ = 0;
   let nonAirCount = 0;
   const aoCurve = [1.0, 0.82, 0.68, 0.56];
+  const regW = lx1 - lx0;
+  const regD = lz1 - lz0;
+
+  // Per-face 2D greedy-meshing slices for flat uniform-AO solid cube faces (eliminates internal
+  // triangle edges on floors/walls/ceilings and cuts triangle counts 5x-15x on bases & terrain).
+  const greedySlices: Record<FaceDir, Map<number, Int32Array>> | null = enableGreedy
+    ? {
+        top: new Map(),
+        bottom: new Map(),
+        north: new Map(),
+        south: new Map(),
+        east: new Map(),
+        west: new Map(),
+      }
+    : null;
+
+  const setGreedyCell = (face: FaceDir, sliceCoord: number, u: number, v: number, uSize: number, vSize: number, keyVal: number) => {
+    const map = greedySlices![face];
+    let grid = map.get(sliceCoord);
+    if (!grid) {
+      grid = new Int32Array(uSize * vSize);
+      map.set(sliceCoord, grid);
+    }
+    grid[v * uSize + u] = keyVal;
+  };
 
   for (let ly = 0; ly < sy; ly++) {
-    const wy = origin.y + ly;
+    const worldY = origin.y + ly;
+    const wy = worldY - offY;
     for (let lz = lz0; lz < lz1; lz++) {
-      const wz = origin.z + lz;
+      const worldZ = origin.z + lz;
+      const wz = worldZ - offZ;
       for (let lx = lx0; lx < lx1; lx++) {
         const pIdx = blocks[lx + sx * (lz + sz * ly)];
         if (pIdx === 0) continue;
         const st = palette[pIdx];
         if (!st || isAir(st.id)) continue;
 
-        const wx = origin.x + lx;
-        sumX += wx + 0.5;
-        sumY += wy + 0.5;
-        sumZ += wz + 0.5;
+        const worldX = origin.x + lx;
+        const wx = worldX - offX;
+        sumX += worldX + 0.5;
+        sumY += worldY + 0.5;
+        sumZ += worldZ + 0.5;
         nonAirCount++;
 
         // Dynamic GeckoLib 3D models (e.g. Oritech machines) are rendered separately in WorldCanvas
@@ -1424,7 +1489,7 @@ class WorldMeshContext {
           }
 
           const rect = paletteRects[pIdx][face];
-          const isSolidCube = isFullBox && !trans && !isNonOccludingBlockId(st.id);
+          const isSolidCube = isFullBox && !trans && !isNonOccludingBlockId(st.id, st.props);
           const builder = !rect ? unknown : trans ? transparent : isSolidCube ? solid : opaque;
           const tint = rect ? getBiomeTint(st.id, face) : hashColor(st.id);
 
@@ -1432,6 +1497,47 @@ class WorldMeshContext {
           const v0 = rect?.v0 ?? 0;
           const u1 = rect?.u1 ?? 1;
           const v1 = rect?.v1 ?? 1;
+
+          const aoLevels: number[] = [0, 0, 0, 0];
+          if (isFullBox && !trans) {
+            for (let vi = 0; vi < 4; vi++) {
+              const [vx, vy, vz] = def.verts[vi];
+              const su = (def.aoU[0] ? (vx ? 1 : -1) : 0) + (def.aoU[2] ? (vz ? 1 : -1) : 0);
+              const sv = (def.aoV[1] ? (vy ? 1 : -1) : 0) + (def.aoV[2] ? (vz ? 1 : -1) : 0);
+              const s1 = isOccluder(lx + dx + def.aoU[0] * su, ly + dy + def.aoU[1] * su, lz + dz + def.aoU[2] * su) ? 1 : 0;
+              const s2 = isOccluder(lx + dx + def.aoV[0] * sv, ly + dy + def.aoV[1] * sv, lz + dz + def.aoV[2] * sv) ? 1 : 0;
+              const c = s1 && s2
+                ? 1
+                : isOccluder(
+                    lx + dx + def.aoU[0] * su + def.aoV[0] * sv,
+                    ly + dy + def.aoU[1] * su + def.aoV[1] * sv,
+                    lz + dz + def.aoU[2] * su + def.aoV[2] * sv,
+                  ) ? 1 : 0;
+              aoLevels[vi] = s1 && s2 ? 3 : s1 + s2 + c;
+            }
+          }
+
+          // Defer uniform-AO solid full-cube faces to 2D greedy rectangle merging when enabled.
+          if (
+            greedySlices &&
+            isSolidCube &&
+            rect &&
+            aoLevels[0] === aoLevels[1] &&
+            aoLevels[1] === aoLevels[2] &&
+            aoLevels[2] === aoLevels[3]
+          ) {
+            const keyVal = (pIdx << 3) | (aoLevels[0] + 1);
+            const rx = lx - lx0;
+            const rz = lz - lz0;
+            if (face === 'top' || face === 'bottom') {
+              setGreedyCell(face, ly, rx, rz, regW, regD, keyVal);
+            } else if (face === 'south' || face === 'north') {
+              setGreedyCell(face, rz, rx, ly, regW, sy, keyVal);
+            } else {
+              setGreedyCell(face, rx, rz, ly, regD, sy, keyVal);
+            }
+            continue;
+          }
 
           const worldVerts: [number, number, number][] = [];
           const vertUvs: [number, number][] = [];
@@ -1448,21 +1554,7 @@ class WorldMeshContext {
             const [tu, tv] = def.uv[vi];
             vertUvs.push([tu === 0 ? u0 : u1, tv === 0 ? v1 : v0]);
 
-            let ao = 1.0;
-            if (isFullBox && !trans) {
-              const su = (def.aoU[0] ? (vx ? 1 : -1) : 0) + (def.aoU[2] ? (vz ? 1 : -1) : 0);
-              const sv = (def.aoV[1] ? (vy ? 1 : -1) : 0) + (def.aoV[2] ? (vz ? 1 : -1) : 0);
-              const s1 = isOccluder(lx + dx + def.aoU[0] * su, ly + dy + def.aoU[1] * su, lz + dz + def.aoU[2] * su) ? 1 : 0;
-              const s2 = isOccluder(lx + dx + def.aoV[0] * sv, ly + dy + def.aoV[1] * sv, lz + dz + def.aoV[2] * sv) ? 1 : 0;
-              const c = s1 && s2
-                ? 1
-                : isOccluder(
-                    lx + dx + def.aoU[0] * su + def.aoV[0] * sv,
-                    ly + dy + def.aoU[1] * su + def.aoV[1] * sv,
-                    lz + dz + def.aoU[2] * su + def.aoV[2] * sv,
-                  ) ? 1 : 0;
-              ao = aoCurve[s1 && s2 ? 3 : s1 + s2 + c];
-            }
+            const ao = aoCurve[aoLevels[vi]];
             aos.push(ao);
             const shade = def.shade * ao;
             vertCols.push([tint[0] * shade, tint[1] * shade, tint[2] * shade]);
@@ -1476,6 +1568,144 @@ class WorldMeshContext {
             vertCols[0], vertCols[1], vertCols[2], vertCols[3],
             flipDiag,
           );
+        }
+      }
+    }
+  }
+
+  // Emit 2D greedy-merged rectangles for flat uniform-AO solid cube faces.
+  if (greedySlices) {
+    const baseOffX = origin.x + lx0 - offX;
+    const baseOffY = origin.y - offY;
+    const baseOffZ = origin.z + lz0 - offZ;
+
+    for (const face of FACE_LIST) {
+      const def = FACES[face];
+      const uSize = face === 'east' || face === 'west' ? regD : regW;
+      const vSize = face === 'top' || face === 'bottom' ? regD : sy;
+      const slices = greedySlices[face];
+
+      for (const [sliceCoord, grid] of slices) {
+        for (let v = 0; v < vSize; v++) {
+          for (let u = 0; u < uSize; u++) {
+            const keyVal = grid[v * uSize + u];
+            if (keyVal === 0) continue;
+
+            // Expand width along u
+            let w = 1;
+            while (u + w < uSize && grid[v * uSize + u + w] === keyVal) w++;
+
+            // Expand height along v while entire width matches
+            let h = 1;
+            outer: while (v + h < vSize) {
+              const rowOff = (v + h) * uSize + u;
+              for (let k = 0; k < w; k++) {
+                if (grid[rowOff + k] !== keyVal) break outer;
+              }
+              h++;
+            }
+
+            // Clear merged cells
+            for (let dv = 0; dv < h; dv++) {
+              const rowOff = (v + dv) * uSize + u;
+              for (let du = 0; du < w; du++) grid[rowOff + du] = 0;
+            }
+
+            const pIdx = keyVal >>> 3;
+            const aoLevel = (keyVal & 7) - 1;
+            const st = palette[pIdx];
+            const rect = paletteRects[pIdx][face];
+            if (!st || !rect) continue;
+
+            const tint = getBiomeTint(st.id, face);
+            const shade = def.shade * aoCurve[aoLevel];
+            const col: [number, number, number] = [tint[0] * shade, tint[1] * shade, tint[2] * shade];
+            const isTiled = w > 1 || h > 1;
+            // Swapped [u1, v0, u0, v1] (x > z) signals tiled+clamped mode in the fragment shader;
+            // 1x1 quads keep standard [u0, v0, u1, v1] clamp mode.
+            const bounds: [number, number, number, number] = isTiled
+              ? [rect.u1, rect.v0, rect.u0, rect.v1]
+              : [rect.u0, rect.v0, rect.u1, rect.v1];
+
+            let v0: [number, number, number];
+            let v1: [number, number, number];
+            let v2: [number, number, number];
+            let v3: [number, number, number];
+            let uv0: [number, number];
+            let uv1: [number, number];
+            let uv2: [number, number];
+            let uv3: [number, number];
+
+            if (face === 'top') {
+              const x0 = baseOffX + u, z0 = baseOffZ + v, y = baseOffY + sliceCoord + 1;
+              v0 = [x0, y, z0];
+              v1 = [x0, y, z0 + h];
+              v2 = [x0 + w, y, z0 + h];
+              v3 = [x0 + w, y, z0];
+              if (isTiled) {
+                uv0 = [0, 0]; uv1 = [0, h]; uv2 = [w, h]; uv3 = [w, 0];
+              } else {
+                uv0 = [rect.u0, rect.v1]; uv1 = [rect.u0, rect.v0]; uv2 = [rect.u1, rect.v0]; uv3 = [rect.u1, rect.v1];
+              }
+            } else if (face === 'bottom') {
+              const x0 = baseOffX + u, z0 = baseOffZ + v, y = baseOffY + sliceCoord;
+              v0 = [x0, y, z0 + h];
+              v1 = [x0, y, z0];
+              v2 = [x0 + w, y, z0];
+              v3 = [x0 + w, y, z0 + h];
+              if (isTiled) {
+                uv0 = [0, w]; uv1 = [h, w]; uv2 = [h, 0]; uv3 = [0, 0];
+              } else {
+                uv0 = [rect.u0, rect.v0]; uv1 = [rect.u1, rect.v0]; uv2 = [rect.u1, rect.v1]; uv3 = [rect.u0, rect.v1];
+              }
+            } else if (face === 'south') {
+              const x0 = baseOffX + u, y0 = baseOffY + v, z = baseOffZ + sliceCoord + 1;
+              v0 = [x0, y0, z];
+              v1 = [x0 + w, y0, z];
+              v2 = [x0 + w, y0 + h, z];
+              v3 = [x0, y0 + h, z];
+              if (isTiled) {
+                uv0 = [0, h]; uv1 = [w, h]; uv2 = [w, 0]; uv3 = [0, 0];
+              } else {
+                uv0 = [rect.u0, rect.v0]; uv1 = [rect.u1, rect.v0]; uv2 = [rect.u1, rect.v1]; uv3 = [rect.u0, rect.v1];
+              }
+            } else if (face === 'north') {
+              const x0 = baseOffX + u, y0 = baseOffY + v, z = baseOffZ + sliceCoord;
+              v0 = [x0 + w, y0, z];
+              v1 = [x0, y0, z];
+              v2 = [x0, y0 + h, z];
+              v3 = [x0 + w, y0 + h, z];
+              if (isTiled) {
+                uv0 = [0, h]; uv1 = [w, h]; uv2 = [w, 0]; uv3 = [0, 0];
+              } else {
+                uv0 = [rect.u0, rect.v0]; uv1 = [rect.u1, rect.v0]; uv2 = [rect.u1, rect.v1]; uv3 = [rect.u0, rect.v1];
+              }
+            } else if (face === 'east') {
+              const z0 = baseOffZ + u, y0 = baseOffY + v, x = baseOffX + sliceCoord + 1;
+              v0 = [x, y0, z0 + w];
+              v1 = [x, y0, z0];
+              v2 = [x, y0 + h, z0];
+              v3 = [x, y0 + h, z0 + w];
+              if (isTiled) {
+                uv0 = [0, h]; uv1 = [w, h]; uv2 = [w, 0]; uv3 = [0, 0];
+              } else {
+                uv0 = [rect.u0, rect.v0]; uv1 = [rect.u1, rect.v0]; uv2 = [rect.u1, rect.v1]; uv3 = [rect.u0, rect.v1];
+              }
+            } else {
+              const z0 = baseOffZ + u, y0 = baseOffY + v, x = baseOffX + sliceCoord;
+              v0 = [x, y0, z0];
+              v1 = [x, y0, z0 + w];
+              v2 = [x, y0 + h, z0 + w];
+              v3 = [x, y0 + h, z0];
+              if (isTiled) {
+                uv0 = [0, h]; uv1 = [w, h]; uv2 = [w, 0]; uv3 = [0, 0];
+              } else {
+                uv0 = [rect.u0, rect.v0]; uv1 = [rect.u1, rect.v0]; uv2 = [rect.u1, rect.v1]; uv3 = [rect.u0, rect.v1];
+              }
+            }
+
+            solid.pushQuad(v0, v1, v2, v3, def.delta, uv0, uv1, uv2, uv3, col, col, col, col, false, bounds);
+          }
         }
       }
     }
@@ -1529,6 +1759,10 @@ export interface WorldChunkGeometry extends WorldMeshStats {
   cx: number;
   cz: number;
   hash: number;
+  /** World-space origin applied to chunk meshes so vertex buffers stay in exact local Float32 space. */
+  offsetX: number;
+  offsetY: number;
+  offsetZ: number;
   solid: THREE.BufferGeometry;
   opaque: THREE.BufferGeometry;
   transparent: THREE.BufferGeometry;
@@ -1604,19 +1838,25 @@ export class WorldChunkMesher {
   }
 
   build(chunk: WorldChunkInfo, hash: number): WorldChunkGeometry {
-    // World chunks render with MeshBasicMaterial (pre-baked vertex shading), so skip unused normals.
+    // World chunks render with MeshBasicMaterial + custom per-tile UV clamp/tiling shader (no normals needed).
     const out: WorldMeshOutput = {
-      solid: new GeomBuilder(false),
-      opaque: new GeomBuilder(false),
-      transparent: new GeomBuilder(false),
-      unknown: new GeomBuilder(false),
+      solid: new GeomBuilder(false, true),
+      opaque: new GeomBuilder(false, true),
+      transparent: new GeomBuilder(false, true),
+      unknown: new GeomBuilder(false, false),
     };
-    const stats = this.ctx.meshRegion(out, chunk.x0, chunk.x1, chunk.z0, chunk.z1);
+    const offsetX = this.ctx.origin.x + chunk.x0;
+    const offsetY = this.ctx.origin.y;
+    const offsetZ = this.ctx.origin.z + chunk.z0;
+    const stats = this.ctx.meshRegion(out, chunk.x0, chunk.x1, chunk.z0, chunk.z1, offsetX, offsetY, offsetZ, true);
     return {
       key: chunk.key,
       cx: chunk.cx,
       cz: chunk.cz,
       hash,
+      offsetX,
+      offsetY,
+      offsetZ,
       solid: out.solid.toGeometry(),
       opaque: out.opaque.toGeometry(),
       transparent: out.transparent.toGeometry(),

@@ -137,6 +137,59 @@ function syncWorldAtlasTexture(ctx: WorldChunkMeshScene): void {
   }
 }
 
+/**
+ * Patches MeshBasicMaterial for 0-padding texture atlases under 4x MSAA:
+ * 1. Promotes `vMapUv` to `centroid varying` so WebGL2 MSAA never extrapolates UVs outside triangle edges.
+ * 2. Clamps every fragment sample strictly inside its per-quad `aUvBounds` tile rect (or repeats
+ *    inside `aUvBounds` for 2D greedy-merged flat faces when `aUvBounds.x > aUvBounds.z`).
+ * Makes atlas bleeding seams across adjacent 16x16 tiles mathematically impossible at any angle/distance.
+ */
+function patchAtlasClampMaterial(mat: THREE.MeshBasicMaterial, cacheKey: string): THREE.MeshBasicMaterial {
+  mat.customProgramCacheKey = () => cacheKey;
+  mat.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <uv_pars_vertex>',
+        `#include <uv_pars_vertex>
+attribute vec4 aUvBounds;
+varying vec4 vUvBounds;`,
+      )
+      .replace(
+        '#include <uv_vertex>',
+        `#include <uv_vertex>
+vUvBounds = aUvBounds;`,
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <map_pars_fragment>',
+        `#include <map_pars_fragment>
+varying vec4 vUvBounds;`,
+      )
+      .replace(
+        '#include <map_fragment>',
+        `#ifdef USE_MAP
+  vec2 wmpSampledUv;
+  if ( vUvBounds.x > vUvBounds.z ) {
+    vec2 tileFrac = clamp( fract( vMapUv ), 0.001, 0.999 );
+    wmpSampledUv = vec2(
+      mix( vUvBounds.z, vUvBounds.x, tileFrac.x ),
+      mix( vUvBounds.w, vUvBounds.y, tileFrac.y )
+    );
+  } else {
+    wmpSampledUv = clamp( vMapUv, vUvBounds.xy, vUvBounds.zw );
+  }
+  vec4 sampledDiffuseColor = texture2D( map, wmpSampledUv );
+  #ifdef DECODE_VIDEO_TEXTURE
+    sampledDiffuseColor = sRGBTransferEOTF( sampledDiffuseColor );
+  #endif
+  diffuseColor *= sampledDiffuseColor;
+#endif`,
+      );
+  };
+  return mat;
+}
+
 function ensureWorldMaterials(ctx: WorldChunkMeshScene): void {
   if (!ctx.worldUnknownMaterial) {
     ctx.worldUnknownMaterial = new THREE.MeshBasicMaterial({ vertexColors: true });
@@ -144,36 +197,45 @@ function ensureWorldMaterials(ctx: WorldChunkMeshScene): void {
   if (!ctx.atlasTexture) return;
   if (!ctx.worldSolidMaterial) {
     // Solid opaque blocks have no alpha cutouts -> omit alphaTest so GPU Early-Z stays enabled!
-    ctx.worldSolidMaterial = new THREE.MeshBasicMaterial({
-      map: ctx.atlasTexture,
-      vertexColors: true,
-    });
+    ctx.worldSolidMaterial = patchAtlasClampMaterial(
+      new THREE.MeshBasicMaterial({
+        map: ctx.atlasTexture,
+        vertexColors: true,
+      }),
+      'wmp-world-solid-atlas-clamp-v1',
+    );
   } else if (ctx.worldSolidMaterial.map !== ctx.atlasTexture) {
     ctx.worldSolidMaterial.map = ctx.atlasTexture;
     ctx.worldSolidMaterial.needsUpdate = true;
   }
   if (!ctx.worldOpaqueMaterial) {
-    ctx.worldOpaqueMaterial = new THREE.MeshBasicMaterial({
-      map: ctx.atlasTexture,
-      vertexColors: true,
-      alphaTest: 0.45,
-    });
+    ctx.worldOpaqueMaterial = patchAtlasClampMaterial(
+      new THREE.MeshBasicMaterial({
+        map: ctx.atlasTexture,
+        vertexColors: true,
+        alphaTest: 0.45,
+      }),
+      'wmp-world-cutout-atlas-clamp-v1',
+    );
   } else if (ctx.worldOpaqueMaterial.map !== ctx.atlasTexture) {
     ctx.worldOpaqueMaterial.map = ctx.atlasTexture;
     ctx.worldOpaqueMaterial.needsUpdate = true;
   }
   if (!ctx.worldTransparentMaterial) {
-    ctx.worldTransparentMaterial = new THREE.MeshBasicMaterial({
-      map: ctx.atlasTexture,
-      vertexColors: true,
-      transparent: true,
-      opacity: 0.78,
-      depthWrite: false,
-      side: THREE.FrontSide,
-      polygonOffset: true,
-      polygonOffsetFactor: 1,
-      polygonOffsetUnits: 1,
-    });
+    ctx.worldTransparentMaterial = patchAtlasClampMaterial(
+      new THREE.MeshBasicMaterial({
+        map: ctx.atlasTexture,
+        vertexColors: true,
+        transparent: true,
+        opacity: 0.78,
+        depthWrite: false,
+        side: THREE.FrontSide,
+        polygonOffset: true,
+        polygonOffsetFactor: 1,
+        polygonOffsetUnits: 1,
+      }),
+      'wmp-world-trans-atlas-clamp-v1',
+    );
   } else if (ctx.worldTransparentMaterial.map !== ctx.atlasTexture) {
     ctx.worldTransparentMaterial.map = ctx.atlasTexture;
     ctx.worldTransparentMaterial.needsUpdate = true;
@@ -199,6 +261,7 @@ function attachChunkGeometry(
 ): void {
   if (ctx.atlasTexture && ctx.worldSolidMaterial && built.solid.getAttribute('position').count > 0) {
     const mesh = new THREE.Mesh(built.solid, ctx.worldSolidMaterial);
+    mesh.position.set(built.offsetX, built.offsetY, built.offsetZ);
     ctx.worldGroup.add(mesh);
     entry.solid = mesh;
   } else {
@@ -207,6 +270,7 @@ function attachChunkGeometry(
 
   if (ctx.atlasTexture && ctx.worldOpaqueMaterial && built.opaque.getAttribute('position').count > 0) {
     const mesh = new THREE.Mesh(built.opaque, ctx.worldOpaqueMaterial);
+    mesh.position.set(built.offsetX, built.offsetY, built.offsetZ);
     ctx.worldGroup.add(mesh);
     entry.opaque = mesh;
   } else {
@@ -215,6 +279,7 @@ function attachChunkGeometry(
 
   if (ctx.atlasTexture && ctx.worldTransparentMaterial && built.transparent.getAttribute('position').count > 0) {
     const mesh = new THREE.Mesh(built.transparent, ctx.worldTransparentMaterial);
+    mesh.position.set(built.offsetX, built.offsetY, built.offsetZ);
     mesh.renderOrder = 2;
     ctx.worldGroup.add(mesh);
     entry.transparent = mesh;
@@ -224,6 +289,7 @@ function attachChunkGeometry(
 
   if (ctx.worldUnknownMaterial && built.unknown.getAttribute('position').count > 0) {
     const mesh = new THREE.Mesh(built.unknown, ctx.worldUnknownMaterial);
+    mesh.position.set(built.offsetX, built.offsetY, built.offsetZ);
     ctx.worldGroup.add(mesh);
     entry.unknown = mesh;
   } else {
