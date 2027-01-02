@@ -6,21 +6,69 @@ import { applyBakedBoxShading } from './entityShading';
 
 const PX = 1 / 16; // 1 MC pixel = 1/16 block
 
-const skinTexCache = new Map<string, { tex: THREE.Texture | null; loading: boolean; listeners: Array<(t: THREE.Texture) => void> }>();
+interface LoadedSkinBundle {
+  baseTex: THREE.Texture;
+  overlayTex: THREE.Texture;
+  detectedSlim: boolean;
+}
+
+const skinTexCache = new Map<
+  string,
+  { bundle: LoadedSkinBundle | null; loading: boolean; listeners: Array<(b: LoadedSkinBundle) => void> }
+>();
 
 /**
- * Loads a 64x64 player skin. `src` is the preferred URL (bridge-provided data URL or gateway
- * proxy); `fallbackSrc` is only tried when the proxy fails and must be CORS-readable for WebGL.
+ * Detects an Alex (slim 3px arm) 64x64 skin directly from its pixel alpha layout:
+ * on slim skins, right-arm back ends at x=53 leaving cols 54..55 (y=20..31) fully transparent,
+ * while the slim right-arm front (x=44..46, y=20..31) is opaque.
  */
-function loadSkinTexture(cacheKey: string, src: string, fallbackSrc: string | null, onLoad: (tex: THREE.Texture) => void): void {
+function detectSlimFromSkinCanvas(ctx: CanvasRenderingContext2D, origHeight: number): boolean {
+  if (origHeight !== 64) return false;
+  try {
+    const imgData = ctx.getImageData(0, 0, 64, 64).data;
+    const alphaAt = (x: number, y: number) => imgData[(y * 64 + x) * 4 + 3];
+
+    // Confirm the right-arm front (44..46, 20..31) actually contains opaque pixels
+    let armOpaque = 0;
+    for (let y = 20; y < 32; y++) {
+      for (let x = 44; x < 47; x++) {
+        if (alphaAt(x, y) > 128) armOpaque++;
+      }
+    }
+    if (armOpaque < 18) return false;
+
+    // On slim skins, Steve's extra right-arm back columns (54..55, 20..31) are completely empty (alpha == 0)
+    for (let y = 20; y < 32; y++) {
+      for (let x = 54; x < 56; x++) {
+        if (alphaAt(x, y) > 16) return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Loads a 64x64 player skin into two textures matching vanilla MC's SkinTextureDownloader:
+ * - `baseTex`: drawn over solid black (#000) so alpha=0 pixels on the base body never turn transparent
+ * - `overlayTex`: preserves PNG alpha for hat/jacket/sleeves/pants overlay cubes
+ * Also auto-detects slim (Alex) 3px arm skins when server metadata omits `model: "slim"`.
+ */
+function loadSkinTexture(
+  cacheKey: string,
+  src: string,
+  fallbackSrc: string | null,
+  onLoad: (bundle: LoadedSkinBundle) => void,
+): void {
   const existing = skinTexCache.get(cacheKey);
   if (existing) {
-    if (existing.tex) onLoad(existing.tex);
+    if (existing.bundle) onLoad(existing.bundle);
     else if (existing.loading) existing.listeners.push(onLoad);
     return;
   }
-  const entry: { tex: THREE.Texture | null; loading: boolean; listeners: Array<(t: THREE.Texture) => void> } = {
-    tex: null,
+  const entry: { bundle: LoadedSkinBundle | null; loading: boolean; listeners: Array<(b: LoadedSkinBundle) => void> } = {
+    bundle: null,
     loading: true,
     listeners: [onLoad],
   };
@@ -30,35 +78,57 @@ function loadSkinTexture(cacheKey: string, src: string, fallbackSrc: string | nu
   const isDataUrl = src.startsWith('data:');
   if (!isDataUrl) img.crossOrigin = 'anonymous';
   img.onload = () => {
-    // Support legacy 64x32 skins by copying them onto a 64x64 canvas with flipped limbs omitted gracefully
-    const canvas = document.createElement('canvas');
-    canvas.width = 64;
-    canvas.height = 64;
-    const ctx = canvas.getContext('2d')!;
-    ctx.imageSmoothingEnabled = false;
-    ctx.drawImage(img, 0, 0);
+    // 1. Overlay canvas (preserves original alpha for 2nd layer)
+    const overlayCanvas = document.createElement('canvas');
+    overlayCanvas.width = 64;
+    overlayCanvas.height = 64;
+    const oCtx = overlayCanvas.getContext('2d')!;
+    oCtx.imageSmoothingEnabled = false;
+    oCtx.drawImage(img, 0, 0);
     if (img.height === 32) {
       // Mirror right leg -> left leg and right arm -> left arm for legacy 64x32 skins
-      ctx.save();
-      ctx.translate(32, 48);
-      ctx.scale(-1, 1);
-      ctx.drawImage(img, 0, 16, 16, 16, 0, 0, 16, 16);
-      ctx.restore();
-      ctx.save();
-      ctx.translate(48, 48);
-      ctx.scale(-1, 1);
-      ctx.drawImage(img, 40, 16, 16, 16, 0, 0, 16, 16);
-      ctx.restore();
+      oCtx.save();
+      oCtx.translate(32, 48);
+      oCtx.scale(-1, 1);
+      oCtx.drawImage(img, 0, 16, 16, 16, 0, 0, 16, 16);
+      oCtx.restore();
+      oCtx.save();
+      oCtx.translate(48, 48);
+      oCtx.scale(-1, 1);
+      oCtx.drawImage(img, 40, 16, 16, 16, 0, 0, 16, 16);
+      oCtx.restore();
     }
-    const tex = new THREE.CanvasTexture(canvas);
-    tex.magFilter = THREE.NearestFilter;
-    tex.minFilter = THREE.NearestFilter;
-    tex.generateMipmaps = false;
-    tex.colorSpace = THREE.SRGBColorSpace;
-    tex.needsUpdate = true;
-    entry.tex = tex;
+
+    const detectedSlim = detectSlimFromSkinCanvas(oCtx, img.height);
+
+    // 2. Base body canvas (filled with opaque black first, matching vanilla setNoAlpha on base layer)
+    const baseCanvas = document.createElement('canvas');
+    baseCanvas.width = 64;
+    baseCanvas.height = 64;
+    const bCtx = baseCanvas.getContext('2d')!;
+    bCtx.imageSmoothingEnabled = false;
+    bCtx.fillStyle = '#000000';
+    bCtx.fillRect(0, 0, 64, 64);
+    bCtx.drawImage(overlayCanvas, 0, 0);
+
+    const makeTex = (c: HTMLCanvasElement) => {
+      const tex = new THREE.CanvasTexture(c);
+      tex.magFilter = THREE.NearestFilter;
+      tex.minFilter = THREE.NearestFilter;
+      tex.generateMipmaps = false;
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.needsUpdate = true;
+      return tex;
+    };
+
+    const bundle: LoadedSkinBundle = {
+      baseTex: makeTex(baseCanvas),
+      overlayTex: makeTex(overlayCanvas),
+      detectedSlim,
+    };
+    entry.bundle = bundle;
     entry.loading = false;
-    for (const cb of entry.listeners) cb(tex);
+    for (const cb of entry.listeners) cb(bundle);
     entry.listeners.length = 0;
   };
   let triedDirect = false;
@@ -197,6 +267,13 @@ export class PlayerAvatarInstance {
 
   private readonly skinMat: THREE.MeshBasicMaterial;
   private readonly overlayMat: THREE.MeshBasicMaterial;
+  private rArmMesh: THREE.Mesh | null = null;
+  private rSleeveMesh: THREE.Mesh | null = null;
+  private lArmMesh: THREE.Mesh | null = null;
+  private lSleeveMesh: THREE.Mesh | null = null;
+  private isSlimModel = false;
+  private serverSlim = false;
+  private detectedSkinSlim = false;
   private readonly armorHeadMesh: THREE.Mesh;
   private readonly armorChestMesh: THREE.Mesh;
   private readonly armorLegsMesh: THREE.Mesh;
@@ -224,17 +301,17 @@ export class PlayerAvatarInstance {
   private initialized = false;
 
   constructor(data: OnlinePlayerAvatar, itemMap: Map<string, ItemDef>) {
-    const slim = Boolean(data.slim);
-    const armW = slim ? 3 : 4;
+    this.serverSlim = Boolean(data.slim);
 
     // Baked per-face vertex shading (entityShading.ts) instead of scene lights: matches the
     // unlit vertex-colored world mesh and avoids three.js r155+ Lambert darkening/cool tint.
-    this.skinMat = new THREE.MeshBasicMaterial({ color: 0xe6d3c2, vertexColors: true, alphaTest: 0.1 });
+    // Base body layer is strictly OPAQUE (no alphaTest) so black/alpha-0 pixels never become holes.
+    this.skinMat = new THREE.MeshBasicMaterial({ color: 0xe6d3c2, vertexColors: true });
     this.overlayMat = new THREE.MeshBasicMaterial({
       color: 0xffffff,
       vertexColors: true,
       transparent: true,
-      alphaTest: 0.4,
+      alphaTest: 0.1,
       side: THREE.DoubleSide,
       visible: false,
     });
@@ -288,24 +365,10 @@ export class PlayerAvatarInstance {
     this.headPivot.add(this.gazeLine);
     this.bodyPivot.add(this.headPivot);
 
-    // Arms. Vanilla PlayerModel: both body types pivot at x = ±5px; the cube is offset inward
-    // so classic 4px arms span ±4..±8px while slim (Alex) 3px arms span ±4..±7px.
-    // Slim arms also attach 0.5px lower (PartPose y=2.5 vs 2.0 in y-down model space).
-    const armPivotY = (slim ? 21.5 : 22) * PX;
-    const armInset = (armW / 2 - 1) * PX;
-    const rArm = new THREE.Mesh(createSkinBox(armW, 12, 4, 40, 16), this.skinMat);
-    rArm.position.set(-armInset, -4 * PX, 0);
-    const rSleeve = new THREE.Mesh(createSkinBox(armW, 12, 4, 40, 32, 0.015), this.overlayMat);
-    rSleeve.position.copy(rArm.position);
-    this.rightArmPivot.position.set(-5 * PX, armPivotY, 0);
-    this.rightArmPivot.add(rArm, rSleeve, this.mainhandAnchor);
-
-    const lArm = new THREE.Mesh(createSkinBox(armW, 12, 4, 32, 48), this.skinMat);
-    lArm.position.set(armInset, -4 * PX, 0);
-    const lSleeve = new THREE.Mesh(createSkinBox(armW, 12, 4, 48, 48, 0.015), this.overlayMat);
-    lSleeve.position.copy(lArm.position);
-    this.leftArmPivot.position.set(5 * PX, armPivotY, 0);
-    this.leftArmPivot.add(lArm, lSleeve, this.offhandAnchor);
+    // Arms (built dynamically via rebuildArms so server slim updates & PNG auto-detection both apply)
+    this.rightArmPivot.add(this.mainhandAnchor);
+    this.leftArmPivot.add(this.offhandAnchor);
+    this.rebuildArms(this.serverSlim, true);
 
     this.bodyPivot.add(this.rightArmPivot, this.leftArmPivot);
 
@@ -358,8 +421,54 @@ export class PlayerAvatarInstance {
     this.update(data, itemMap);
   }
 
+  private rebuildArms(slim: boolean, force = false): void {
+    if (!force && slim === this.isSlimModel && this.rArmMesh) return;
+    this.isSlimModel = slim;
+
+    for (const [pivot, mesh] of [
+      [this.rightArmPivot, this.rArmMesh],
+      [this.rightArmPivot, this.rSleeveMesh],
+      [this.leftArmPivot, this.lArmMesh],
+      [this.leftArmPivot, this.lSleeveMesh],
+    ] as const) {
+      if (mesh) {
+        pivot.remove(mesh);
+        mesh.geometry.dispose();
+      }
+    }
+
+    // Vanilla PlayerModel: both body types pivot at x = ±5px; the cube is offset inward
+    // so classic 4px arms span ±4..±8px while slim (Alex) 3px arms span ±4..±7px.
+    // Slim arms also attach 0.5px lower (PartPose y=2.5 vs 2.0 in y-down model space).
+    const armW = slim ? 3 : 4;
+    const armPivotY = (slim ? 21.5 : 22) * PX;
+    const armInset = (armW / 2 - 1) * PX;
+
+    const rArm = new THREE.Mesh(createSkinBox(armW, 12, 4, 40, 16), this.skinMat);
+    rArm.position.set(-armInset, -4 * PX, 0);
+    const rSleeve = new THREE.Mesh(createSkinBox(armW, 12, 4, 40, 32, 0.015), this.overlayMat);
+    rSleeve.position.copy(rArm.position);
+    this.rightArmPivot.position.set(-5 * PX, armPivotY, 0);
+    this.rightArmPivot.add(rArm, rSleeve);
+    this.rArmMesh = rArm;
+    this.rSleeveMesh = rSleeve;
+
+    const lArm = new THREE.Mesh(createSkinBox(armW, 12, 4, 32, 48), this.skinMat);
+    lArm.position.set(armInset, -4 * PX, 0);
+    const lSleeve = new THREE.Mesh(createSkinBox(armW, 12, 4, 48, 48, 0.015), this.overlayMat);
+    lSleeve.position.copy(lArm.position);
+    this.leftArmPivot.position.set(5 * PX, armPivotY, 0);
+    this.leftArmPivot.add(lArm, lSleeve);
+    this.lArmMesh = lArm;
+    this.lSleeveMesh = lSleeve;
+  }
+
   update(data: OnlinePlayerAvatar, itemMap: Map<string, ItemDef>): void {
     this.goalPos.set(data.x, data.y, data.z);
+    if (Boolean(data.slim) !== this.serverSlim) {
+      this.serverSlim = Boolean(data.slim);
+      this.rebuildArms(this.serverSlim || this.detectedSkinSlim);
+    }
     // MC yaw=0 faces +Z; Three.js +Z matches yaw=0 directly with negative sign
     const bodyDeg = data.bodyYaw ?? data.yaw ?? 0;
     const headDeg = data.headYaw ?? data.yaw ?? 0;
@@ -384,13 +493,15 @@ export class PlayerAvatarInstance {
     const texKey = embedded ? `${data.skinUrl || data.uuid || data.name}#embedded` : (data.skinUrl || '');
     if (texKey && texKey !== this.loadedSkinKey) {
       this.loadedSkinKey = texKey;
-      const applySkin = (tex: THREE.Texture) => {
-        this.skinMat.map = tex;
+      const applySkin = (bundle: LoadedSkinBundle) => {
+        this.skinMat.map = bundle.baseTex;
         this.skinMat.color.setHex(0xffffff);
         this.skinMat.needsUpdate = true;
-        this.overlayMat.map = tex;
+        this.overlayMat.map = bundle.overlayTex;
         this.overlayMat.visible = true;
         this.overlayMat.needsUpdate = true;
+        this.detectedSkinSlim = bundle.detectedSlim;
+        this.rebuildArms(this.serverSlim || this.detectedSkinSlim);
       };
       if (embedded) {
         loadSkinTexture(texKey, embedded, null, applySkin);
@@ -499,6 +610,9 @@ export class PlayerAvatarInstance {
   }
 
   dispose(): void {
+    for (const mesh of [this.rArmMesh, this.rSleeveMesh, this.lArmMesh, this.lSleeveMesh]) {
+      mesh?.geometry.dispose();
+    }
     this.nameTag.material.map?.dispose();
     this.nameTag.material.dispose();
     this.skinMat.dispose();

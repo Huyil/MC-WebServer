@@ -76,6 +76,13 @@ const FACES: Record<FaceDir, FaceDef> = {
 
 const FACE_LIST: FaceDir[] = ['top', 'bottom', 'north', 'south', 'east', 'west'];
 
+function isInvisibleState(id: string, props?: Record<string, string>): boolean {
+  if (isAir(id)) return true;
+  // Oritech MachineCoreBlock (machine_core_1..7) returns RenderShape.INVISIBLE when used=true
+  // inside an assembled multiblock so only the controller's GeckoLib 3D machine model is visible.
+  if (id.startsWith('oritech:machine_core') && props?.used === 'true') return true;
+  return false;
+}
 function isAir(id: string): boolean {
   return (
     id === 'minecraft:air' ||
@@ -211,7 +218,7 @@ function isCutoutOrNonSolid(
   isFullOpaqueModelFn?: (id: string) => boolean,
   props?: Record<string, string>,
 ): boolean {
-  if (isAir(id) || isTranslucent(id) || id === 'minecraft:lava' || isCrossBlock(id, shape) || isLantern(id)) return true;
+  if (isInvisibleState(id, props) || isTranslucent(id) || id === 'minecraft:lava' || isCrossBlock(id, shape) || isLantern(id)) return true;
   if (clientAssets.hasGeckoModel(id)) return true;
   if (isCreateKineticBlock(id) || clientAssets.hasObjModel(id) || id === 'create:belt') return true;
   if (shape && shape !== 'cube') return true;
@@ -1257,7 +1264,7 @@ class WorldMeshContext {
         const pIdx = blocks[lx + sx * (lz + sz * ly)];
         if (pIdx === 0) continue;
         const st = palette[pIdx];
-        if (!st || isAir(st.id)) continue;
+        if (!st || isInvisibleState(st.id, st.props)) continue;
 
         const worldX = origin.x + lx;
         const wx = worldX - offX;
