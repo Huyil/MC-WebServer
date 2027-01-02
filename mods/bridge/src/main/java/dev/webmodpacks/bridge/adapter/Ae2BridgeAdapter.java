@@ -391,6 +391,210 @@ public class Ae2BridgeAdapter {
         return ((Number) FAST_ENTRY_LONG.invoke(entry)).longValue();
     }
 
+    private static Object readFieldRecursive(Object target, String fieldName) {
+        if (target == null) return null;
+        for (Class<?> c = target.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                java.lang.reflect.Field f = c.getDeclaredField(fieldName);
+                f.setAccessible(true);
+                return f.get(target);
+            } catch (NoSuchFieldException ignored) {
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static boolean looksLikeCraftingLogic(Object obj) {
+        if (obj == null) return false;
+        Class<?> cls = obj.getClass();
+        for (Method m : cls.getMethods()) {
+            String n = m.getName();
+            if ("getAllItems".equals(n) || "getPendingOutputs".equals(n) || "getWaitingFor".equals(n)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Resolves the underlying CraftingCpuLogic (or addon equivalent such as AdvancedAE
+     * AdvCraftingCPULogic / QuantumComputer / CrazyAE2Addons wrappers) from any ICraftingCPU.
+     */
+    private static Object resolveCraftingLogic(Object cpu, int depth) {
+        if (cpu == null || depth > 2) return null;
+        if (looksLikeCraftingLogic(cpu)) return cpu;
+
+        // 1. Common getters
+        for (String getter : new String[]{"getCraftingLogic", "getLogic", "getCpuLogic"}) {
+            try {
+                Object res = cpu.getClass().getMethod(getter).invoke(cpu);
+                if (looksLikeCraftingLogic(res)) return res;
+            } catch (Throwable ignored) {}
+        }
+
+        // 2. Common field names across class hierarchy (public or private)
+        for (String fname : new String[]{"craftingLogic", "logic", "cpuLogic"}) {
+            Object val = readFieldRecursive(cpu, fname);
+            if (looksLikeCraftingLogic(val)) return val;
+        }
+
+        // 3. Generic field scan: find any field whose value exposes getAllItems/getWaitingFor/getPendingOutputs,
+        //    or recurse 1 level into wrapped ICraftingCPU delegates.
+        Class<?> cpuIface = null;
+        try {
+            cpuIface = Class.forName("appeng.api.networking.crafting.ICraftingCPU");
+        } catch (Throwable ignored) {}
+
+        for (Class<?> c = cpu.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                try {
+                    f.setAccessible(true);
+                    Object val = f.get(cpu);
+                    if (val == null || val == cpu) continue;
+                    if (looksLikeCraftingLogic(val)) return val;
+                    if (cpuIface != null && cpuIface.isInstance(val)) {
+                        Object nested = resolveCraftingLogic(val, depth + 1);
+                        if (nested != null) return nested;
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }
+        return null;
+    }
+
+    private static Method findMethod1(Class<?> cls, String name, Class<?> paramType) {
+        try {
+            return cls.getMethod(name, paramType);
+        } catch (Throwable ignored) {
+            for (Method m : cls.getMethods()) {
+                if (m.getName().equals(name) && m.getParameterCount() == 1
+                        && m.getParameterTypes()[0].isAssignableFrom(paramType)) {
+                    return m;
+                }
+            }
+            return null;
+        }
+    }
+
+    private static void collectKeysFromCounter(Object kc, Set<Object> outKeys) {
+        if (!(kc instanceof Iterable<?> it)) return;
+        for (Object ke : it) {
+            if (ke == null) continue;
+            Object ak = null;
+            try {
+                ak = fastEntryKey(ke);
+            } catch (Throwable ignored) {
+                if (ke instanceof Map.Entry<?, ?> me) ak = me.getKey();
+            }
+            if (ak != null) outKeys.add(ak);
+        }
+    }
+
+    private JsonArray collectCpuJobEntries(Object logic) {
+        JsonArray entriesArr = new JsonArray();
+        try {
+            Class<?> aeKeyCls = Class.forName("appeng.api.stacks.AEKey");
+            Class<?> keyCounterCls = Class.forName("appeng.api.stacks.KeyCounter");
+            Set<Object> allKeys = new java.util.LinkedHashSet<>();
+
+            // Primary: logic.getAllItems(KeyCounter) — covers stored + waitingFor + pending tasks
+            try {
+                Method getAllItemsM = findMethod1(logic.getClass(), "getAllItems", keyCounterCls);
+                if (getAllItemsM != null) {
+                    Object kc = keyCounterCls.getConstructor().newInstance();
+                    getAllItemsM.invoke(logic, kc);
+                    collectKeysFromCounter(kc, allKeys);
+                }
+            } catch (Throwable ignored) {}
+
+            // Fallback / supplement: waitingFor + inventory.list + job.tasks outputs
+            if (allKeys.isEmpty()) {
+                try {
+                    Set<Object> waitingSet = new java.util.HashSet<>();
+                    Method getAllWaitingM = findMethod1(logic.getClass(), "getAllWaitingFor", Set.class);
+                    if (getAllWaitingM != null) {
+                        getAllWaitingM.invoke(logic, waitingSet);
+                        allKeys.addAll(waitingSet);
+                    }
+                } catch (Throwable ignored) {}
+                try {
+                    Object inv = logic.getClass().getMethod("getInventory").invoke(logic);
+                    Object list = readFieldRecursive(inv, "list");
+                    collectKeysFromCounter(list, allKeys);
+                } catch (Throwable ignored) {}
+                try {
+                    Object execJob = readFieldRecursive(logic, "job");
+                    Object waitingInv = readFieldRecursive(execJob, "waitingFor");
+                    collectKeysFromCounter(readFieldRecursive(waitingInv, "list"), allKeys);
+                    Object tasksObj = readFieldRecursive(execJob, "tasks");
+                    if (tasksObj instanceof Map<?, ?> taskMap) {
+                        for (Object pat : taskMap.keySet()) {
+                            if (pat == null) continue;
+                            try {
+                                Object outs = pat.getClass().getMethod("getOutputs").invoke(pat);
+                                if (outs instanceof Iterable<?> oit) {
+                                    for (Object gs : oit) {
+                                        if (gs == null) continue;
+                                        Object what = gs.getClass().getMethod("what").invoke(gs);
+                                        if (what != null) allKeys.add(what);
+                                    }
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+
+            if (allKeys.isEmpty()) return entriesArr;
+
+            Method getStoredM = findMethod1(logic.getClass(), "getStored", aeKeyCls);
+            Method getWaitingM = findMethod1(logic.getClass(), "getWaitingFor", aeKeyCls);
+            Method getPendingM = findMethod1(logic.getClass(), "getPendingOutputs", aeKeyCls);
+
+            record CpuEntryRow(String itemId, String kind, long active, long stored, long pending) {}
+            List<CpuEntryRow> rows = new ArrayList<>(allKeys.size());
+            for (Object ak : allKeys) {
+                long active = 0L, stored = 0L, pending = 0L;
+                try { if (getWaitingM != null) active = ((Number) getWaitingM.invoke(logic, ak)).longValue(); } catch (Throwable ignored) {}
+                try { if (getStoredM != null) stored = ((Number) getStoredM.invoke(logic, ak)).longValue(); } catch (Throwable ignored) {}
+                try { if (getPendingM != null) pending = ((Number) getPendingM.invoke(logic, ak)).longValue(); } catch (Throwable ignored) {}
+                if (active <= 0 && stored <= 0 && pending <= 0) continue;
+                rows.add(new CpuEntryRow(extractKeyId(ak), classifyKeyKind(ak), active, stored, pending));
+            }
+
+            // Match vanilla AE2 CraftingStatusScreen ordering:
+            // 1. Active (正在合成) first, 2. Pending (计划合成) second, 3. Stored (可用数量) third
+            rows.sort((a, b) -> {
+                int pa = a.active() > 0 ? 0 : (a.pending() > 0 ? 1 : 2);
+                int pb = b.active() > 0 ? 0 : (b.pending() > 0 ? 1 : 2);
+                if (pa != pb) return Integer.compare(pa, pb);
+                int c = Long.compare(b.active(), a.active());
+                if (c != 0) return c;
+                c = Long.compare(b.pending(), a.pending());
+                if (c != 0) return c;
+                c = Long.compare(b.stored(), a.stored());
+                if (c != 0) return c;
+                return a.itemId().compareTo(b.itemId());
+            });
+
+            int limit = Math.min(rows.size(), 300);
+            for (int i = 0; i < limit; i++) {
+                CpuEntryRow r = rows.get(i);
+                JsonObject eo = new JsonObject();
+                eo.addProperty("itemId", r.itemId());
+                eo.addProperty("kind", r.kind());
+                eo.addProperty("active", r.active());
+                eo.addProperty("stored", r.stored());
+                eo.addProperty("pending", r.pending());
+                entriesArr.add(eo);
+            }
+        } catch (Throwable ignored) {}
+        return entriesArr;
+    }
+
     private static Object collectAvailableStacks(Object storageSvc) {
         if (storageSvc == null) return null;
         // StorageService.getCachedInventory() is the canonical, auto-refreshing aggregate. The
@@ -868,9 +1072,9 @@ public class Ae2BridgeAdapter {
                                 long progress = ((Number) jobStatus.getClass().getMethod("progress").invoke(jobStatus)).longValue();
                                 long elapsedNanos = ((Number) jobStatus.getClass().getMethod("elapsedTimeNanos").invoke(jobStatus)).longValue();
                                 String targetItem = "minecraft:air";
-                                if (what != null && what.getClass().getSimpleName().equals("AEItemKey")) {
-                                    Item it = (Item) what.getClass().getMethod("getItem").invoke(what);
-                                    targetItem = BuiltInRegistries.ITEM.getKey(it).toString();
+                                if (what != null) {
+                                    String extracted = extractKeyId(what);
+                                    if (extracted != null && !extracted.isBlank()) targetItem = extracted;
                                 }
                                 JsonObject jobObj = new JsonObject();
                                 jobObj.addProperty("targetItem", targetItem);
@@ -880,64 +1084,34 @@ public class Ae2BridgeAdapter {
                                 jobObj.addProperty("elapsedMs", Math.round(elapsedNanos / 1_000_000.0));
                                 jobObj.addProperty("percent", total > 0 ? Math.min(100, Math.round(progress * 100.0 / total)) : 0);
                                 try {
-                                    Object logic = cpu.getClass().getField("craftingLogic").get(cpu);
+                                    Object logic = resolveCraftingLogic(cpu, 0);
                                     if (logic != null) {
-                                        boolean suspended = Boolean.TRUE.equals(logic.getClass().getMethod("isJobSuspended").invoke(logic));
-                                        jobObj.addProperty("suspended", suspended);
-
-                                        // Enrich live item progress entries (active / stored / pending)
                                         try {
-                                            Object kc = Class.forName("appeng.api.stacks.KeyCounter").getConstructor().newInstance();
-                                            logic.getClass().getMethod("getAllItems", kc.getClass()).invoke(logic, kc);
-                                            JsonArray entriesArr = new JsonArray();
-                                            Method getStoredM = logic.getClass().getMethod("getStored", Class.forName("appeng.api.stacks.AEKey"));
-                                            Method getWaitingM = logic.getClass().getMethod("getWaitingFor", Class.forName("appeng.api.stacks.AEKey"));
-                                            Method getPendingM = logic.getClass().getMethod("getPendingOutputs", Class.forName("appeng.api.stacks.AEKey"));
-                                            if (kc instanceof Iterable<?> kit) {
-                                                int eCount = 0;
-                                                for (Object ke : kit) {
-                                                    if (eCount >= 80) break;
-                                                    Object ak = fastEntryKey(ke);
-                                                    if (ak == null) continue;
-                                                    long active = ((Number) getWaitingM.invoke(logic, ak)).longValue();
-                                                    long stored = ((Number) getStoredM.invoke(logic, ak)).longValue();
-                                                    long pending = ((Number) getPendingM.invoke(logic, ak)).longValue();
-                                                    if (active <= 0 && stored <= 0 && pending <= 0) continue;
-                                                    JsonObject eo = new JsonObject();
-                                                    eo.addProperty("itemId", extractKeyId(ak));
-                                                    eo.addProperty("kind", classifyKeyKind(ak));
-                                                    eo.addProperty("active", active);
-                                                    eo.addProperty("stored", stored);
-                                                    eo.addProperty("pending", pending);
-                                                    entriesArr.add(eo);
-                                                    eCount++;
-                                                }
-                                            }
-                                            if (!entriesArr.isEmpty()) jobObj.add("entries", entriesArr);
+                                            boolean suspended = Boolean.TRUE.equals(logic.getClass().getMethod("isJobSuspended").invoke(logic));
+                                            jobObj.addProperty("suspended", suspended);
                                         } catch (Throwable ignored) {}
+
+                                        // Enrich live item progress entries (active / stored / pending), sorted like AE2's CraftingStatusScreen
+                                        JsonArray entriesArr = collectCpuJobEntries(logic);
+                                        if (!entriesArr.isEmpty()) jobObj.add("entries", entriesArr);
 
                                         // Enrich task dependency tree nodes (ExecutingCraftingJob.tasks)
                                         try {
-                                            java.lang.reflect.Field jobField = logic.getClass().getDeclaredField("job");
-                                            jobField.setAccessible(true);
-                                            Object execJob = jobField.get(logic);
+                                            Object execJob = readFieldRecursive(logic, "job");
                                             if (execJob != null) {
-                                                java.lang.reflect.Field tasksField = execJob.getClass().getDeclaredField("tasks");
-                                                tasksField.setAccessible(true);
-                                                Object tasksObj = tasksField.get(execJob);
+                                                Object tasksObj = readFieldRecursive(execJob, "tasks");
                                                 if (tasksObj instanceof Map<?, ?> taskMap) {
                                                     JsonArray tasksArr = new JsonArray();
                                                     int tCount = 0;
                                                     for (Map.Entry<?, ?> te : taskMap.entrySet()) {
-                                                        if (tCount >= 60) break;
+                                                        if (tCount >= 80) break;
                                                         Object pat = te.getKey();
                                                         Object tp = te.getValue();
                                                         if (pat == null || tp == null) continue;
                                                         long rem = 0;
                                                         try {
-                                                            java.lang.reflect.Field vf = tp.getClass().getDeclaredField("value");
-                                                            vf.setAccessible(true);
-                                                            rem = ((Number) vf.get(tp)).longValue();
+                                                            Object valObj = readFieldRecursive(tp, "value");
+                                                            if (valObj instanceof Number num) rem = num.longValue();
                                                         } catch (Throwable ignored) {}
                                                         if (rem <= 0) continue;
                                                         Object primaryOut = pat.getClass().getMethod("getPrimaryOutput").invoke(pat);
@@ -1317,7 +1491,7 @@ public class Ae2BridgeAdapter {
                 for (Object cpu : col) {
                     if (("cpu-" + idx).equals(cpuId)) {
                         if (toggleSuspend) {
-                            Object logic = cpu.getClass().getField("craftingLogic").get(cpu);
+                            Object logic = resolveCraftingLogic(cpu, 0);
                             if (logic != null) {
                                 boolean cur = Boolean.TRUE.equals(logic.getClass().getMethod("isJobSuspended").invoke(logic));
                                 logic.getClass().getMethod("setJobSuspended", boolean.class).invoke(logic, !cur);
