@@ -581,7 +581,12 @@ export function raycastBlockWorld(
                 x + b[0], y + b[1], z + b[2],
                 x + b[3], y + b[4], z + b[5],
               );
-              if (hit && (!bestHit || hit.t < bestHit.t)) {
+              if (
+                hit &&
+                (!bestHit ||
+                  hit.t < bestHit.t - 0.002 ||
+                  (Math.abs(hit.t - bestHit.t) <= 0.002 && target.partSide && !bestTarget?.partSide))
+              ) {
                 bestHit = hit;
                 bestTarget = target;
               }

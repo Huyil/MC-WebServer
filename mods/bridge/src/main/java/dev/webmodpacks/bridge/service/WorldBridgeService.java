@@ -1678,19 +1678,16 @@ public class WorldBridgeService {
             out.add("player", playerService.getPlayerStateJson());
             return out;
         }
-        boolean itemPreflighted = false;
         ItemStack preflightStack = player.getMainHandItem();
-        // Tools/wrenches/configurators/memory cards must get their item callbacks before any web GUI
-        // preemption. Only a non-block item is tried here; plain BlockItems still place via the normal path.
+        // Tools/wrenches/configurators/memory cards that override NeoForge onItemUseFirst run before
+        // block GUI interaction (exact vanilla NeoForge order). Plain item placement (useOn / AE2
+        // PartItem) must NEVER preempt block/part GUIs and runs only after block interaction passes.
         if (!preflightStack.isEmpty() && !(preflightStack.getItem() instanceof BlockItem)) {
             boolean prevShift = player.isShiftKeyDown();
             if (shiftDown) player.setShiftKeyDown(true);
             try {
                 UseOnContext preCtx = new UseOnContext(level, player, InteractionHand.MAIN_HAND, preflightStack, earlyHit);
                 InteractionResult preRes = preflightStack.onItemUseFirst(preCtx);
-                if (!preRes.consumesAction()) {
-                    preRes = usePlacementItemOn(preflightStack.getItem(), level, player, preflightStack, earlyHit);
-                }
                 if (preRes.consumesAction()) {
                     out.addProperty("action", "interacted");
                     out.addProperty("message", "Interacted with " + preflightStack.getHoverName().getString() + " (" + preRes.name() + ")");
@@ -1704,7 +1701,6 @@ public class WorldBridgeService {
             } finally {
                 if (shiftDown) player.setShiftKeyDown(prevShift);
             }
-            itemPreflighted = true;
         }
         if (blockId.contains("crafting_table")) {
             out.addProperty("action", "open_crafting");
@@ -2001,7 +1997,11 @@ public class WorldBridgeService {
                 }
             }
 
-            if (!consumed && !itemPreflighted && !held.isEmpty() && !(held.getItem() instanceof BlockItem)) {
+            boolean willOpenExplicitGui = containerService != null
+                && !clickedCenterCable
+                && !shiftDown
+                && containerService.isExplicitWebGui(level, pos, menuFace);
+            if (!consumed && !willOpenExplicitGui && !held.isEmpty() && !(held.getItem() instanceof BlockItem)) {
                 InteractionResult useOnRes = usePlacementItemOn(held.getItem(), level, player, held, hit);
                 if (useOnRes.consumesAction()) {
                     consumed = true;

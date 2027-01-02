@@ -4136,7 +4136,10 @@ export const useGameStore = create<GameStore>((set, get) => ({
     // click (GUI / interaction), the predicted block is rolled back right away.
     let preApplied: AppliedOptimisticEdit[] | null = null;
     const before = get();
-    if (canEditWorld(before.authInfo) && before.world) {
+    const clickedHasInteractiveHost =
+      !opts?.shift &&
+      (Boolean(opts?.partSide) || Boolean(before.world?.blockEntities?.[`${x},${y},${z}`]));
+    if (!clickedHasInteractiveHost && canEditWorld(before.authInfo) && before.world) {
       const itemId = heldItemIdOf(before.player);
       if (itemId) {
         const predicted = predictOptimisticPlacement({

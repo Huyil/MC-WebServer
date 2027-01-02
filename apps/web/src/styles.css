@@ -10121,9 +10121,17 @@ input[type='range'].music-volume:focus-visible {
   flex-direction: column;
   align-items: center;
 }
+.ae2-bus-upgrades.is-wide {
+  flex: 0 0 102px;
+}
 .ae2-bus-upgrade-col {
   display: flex;
   flex-direction: column;
+  gap: 5px;
+}
+.ae2-bus-upgrade-col.is-two-col {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
   gap: 5px;
 }
 

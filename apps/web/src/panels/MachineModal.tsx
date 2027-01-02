@@ -793,11 +793,11 @@ function MachineFloatingItem({ win }: { win: OpenMachineWindow }) {
             </div>
 
             {upgradeSlots.length > 0 && (
-              <div className="ae2-bus-upgrades">
+              <div className={`ae2-bus-upgrades ${upgradeSlots.length > 4 ? 'is-wide' : ''}`}>
                 <div className="ae2-bus-sec-head">
                   <span>升级卡</span>
                 </div>
-                <div className="ae2-bus-upgrade-col">
+                <div className={`ae2-bus-upgrade-col ${upgradeSlots.length > 4 ? 'is-two-col' : ''}`}>
                   {upgradeSlots.map((slot, uIdx) => {
                     const zoneId = `machine-slot:${win.id}:${slot.index}`;
                     const isOver = dragOverSlot === slot.index || hoveredZone === zoneId;
