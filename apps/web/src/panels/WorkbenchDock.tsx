@@ -12,6 +12,22 @@ import { ItemBadge, formatCount } from '../components/ItemBadge';
 import { showItemTooltip, moveItemTooltip, hideItemTooltip } from '../components/ItemTooltip';
 import { clearHotbarSlot } from '../lib/hotbarClear';
 import { isMobileBrowser } from '../lib/mobile-input';
+import { InventoryScrollbar } from '../components/InventoryScrollbar';
+
+type MobileInvLayout = 'flat' | 'slot' | 'three';
+const MOBILE_INV_LAYOUT_KEY = 'wmp_mobile_inv_layout_v1';
+const MOBILE_INV_LAYOUTS: ReadonlyArray<{ id: MobileInvLayout; label: string; hint: string }> = [
+  { id: 'flat', label: '平铺', hint: '平铺：带名称和数量的卡片，按屏幕宽度自动排列' },
+  { id: 'slot', label: '单格', hint: '单格：每个物品占一个紧凑格子，每行 3 个' },
+  { id: 'three', label: '三列', hint: '三列：带名称和数量的卡片，每行 3 个' },
+];
+function loadMobileInvLayout(): MobileInvLayout {
+  try {
+    const saved = window.localStorage.getItem(MOBILE_INV_LAYOUT_KEY);
+    if (saved === 'flat' || saved === 'slot' || saved === 'three') return saved;
+  } catch {}
+  return 'flat';
+}
 
 /**
  * Permanent docked bottom workspace combining:
@@ -49,12 +65,19 @@ export function WorkbenchDock() {
   const { activePayload, hoveredZone } = useItemDragState();
 
   const [invQuery, setInvQuery] = useState('');
+  const invGridRef = useRef<HTMLDivElement>(null);
   const [dragOverSlot, setDragOverSlot] = useState<number | null>(null);
   const [dragOverInv, setDragOverInv] = useState(false);
   const mobileTouch = isMobileBrowser();
   const [mobileCraftOpen, setMobileCraftOpen] = useState(false);
-  const [mobileBackpackHeight, setMobileBackpackHeight] = useState(238);
-  const dockRef = useRef<HTMLElement>(null);
+  const [mobileInvLayout, setMobileInvLayout] = useState<MobileInvLayout>(loadMobileInvLayout);
+  const [mobileLandscape, setMobileLandscape] = useState(() => typeof window !== 'undefined' && window.matchMedia('(max-height: 500px) and (orientation: landscape)').matches);
+  const invRecencyRef = useRef<{ initialized: boolean; counts: Record<string, number>; seq: Map<string, number>; next: number }>({
+    initialized: false,
+    counts: {},
+    seq: new Map(),
+    next: 0,
+  });
   const pullCleanupRef = useRef<(() => void) | null>(null);
   const suppressHotbarClickRef = useRef(false);
   const hotbarPressRef = useRef<{ pointerId: number; slot: number; startX: number; startY: number } | null>(null);
@@ -129,37 +152,24 @@ export function WorkbenchDock() {
     if (!open) setMobileCraftOpen(false);
   }, [open]);
 
-  // Mobile backpack height is bounded by the top edge of the moved 连锁破坏 button.
   useEffect(() => {
-    if (!mobileTouch || !open) return;
-    const measure = () => {
-      const btn = document.querySelector('.mobile-touch-btn[data-mode="ultimine"]');
-      const breakBtn = document.querySelector('.mobile-touch-btn[data-mode="break"]');
-      const dock = dockRef.current;
-      const host = dock?.parentElement;
-      if (!btn || !host) return;
-      const br = btn.getBoundingClientRect();
-      const hr = host.getBoundingClientRect();
-      const breakBottom = breakBtn?.getBoundingClientRect().bottom ?? br.top - 6;
-      // Reach slightly above 连锁破坏 while keeping the visible 破坏 button uncovered.
-      const top = Math.max(br.top - 6, breakBottom + 3);
-      const next = Math.max(150, Math.round(hr.bottom - top));
-      setMobileBackpackHeight((prev) => (Math.abs(prev - next) <= 1 ? prev : next));
-    };
-    measure();
-    const raf = window.requestAnimationFrame(measure);
-    const btn = document.querySelector('.mobile-touch-btn[data-mode="ultimine"]');
-    const ro = btn ? new ResizeObserver(measure) : null;
-    if (btn && ro) ro.observe(btn);
-    window.addEventListener('resize', measure);
-    window.addEventListener('orientationchange', measure);
-    return () => {
-      window.cancelAnimationFrame(raf);
-      ro?.disconnect();
-      window.removeEventListener('resize', measure);
-      window.removeEventListener('orientationchange', measure);
-    };
-  }, [open, mobileTouch]);
+    const mq = window.matchMedia('(max-height: 500px) and (orientation: landscape)');
+    const sync = () => setMobileLandscape(mq.matches);
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  }, []);
+
+  const cycleMobileInvLayout = () => {
+    setMobileInvLayout((prev) => {
+      const idx = MOBILE_INV_LAYOUTS.findIndex((l) => l.id === prev);
+      const next = MOBILE_INV_LAYOUTS[(idx + 1) % MOBILE_INV_LAYOUTS.length].id;
+      try {
+        window.localStorage.setItem(MOBILE_INV_LAYOUT_KEY, next);
+      } catch {}
+      return next;
+    });
+  };
 
   useEffect(() => {
     return () => {
@@ -221,6 +231,28 @@ export function WorkbenchDock() {
 
   const invEntries = useMemo(() => {
     if (!player) return [];
+    // Track acquisition recency per item id. Initial stock shares sequence 0 so it keeps the
+    // existing count order; any later count increase (pickup/craft/transfer) moves it to the top.
+    const rec = invRecencyRef.current;
+    const inventory = player.inventory ?? {};
+    if (!rec.initialized) {
+      if (Object.values(inventory).some((c) => c > 0)) {
+        rec.initialized = true;
+        for (const [id, c] of Object.entries(inventory)) {
+          rec.counts[id] = c;
+          rec.seq.set(id, 0);
+        }
+      }
+    } else {
+      for (const id of Object.keys(rec.counts)) {
+        if (!(id in inventory)) rec.counts[id] = 0;
+      }
+      for (const [id, c] of Object.entries(inventory)) {
+        const prev = rec.counts[id] ?? 0;
+        if (c > prev) rec.seq.set(id, ++rec.next);
+        rec.counts[id] = c;
+      }
+    }
     const q = invQuery.trim().toLowerCase();
     const out: Array<{
       key: string;
@@ -277,9 +309,15 @@ export function WorkbenchDock() {
         if (count > 0) pushEntry(id, count, -1, null);
       }
     }
+    if (mobileTouch) {
+      return out.sort((a, b) => {
+        const recency = (rec.seq.get(b.id) ?? 0) - (rec.seq.get(a.id) ?? 0);
+        return recency !== 0 ? recency : b.count - a.count;
+      });
+    }
     return out.sort((a, b) => (a.stack?.pattern ? 1 : 0) - (b.stack?.pattern ? 1 : 0) || b.count - a.count);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [player, invQuery, itemMap, assetVersion]);
+  }, [player, invQuery, itemMap, assetVersion, mobileTouch]);
 
   const handleDropOnCraftSlot = (e: React.DragEvent, targetIdx: number) => {
     e.preventDefault();
@@ -421,93 +459,97 @@ export function WorkbenchDock() {
           </div>
   );
 
+  const inlineHotbar = mobileTouch && mobileLandscape && open;
+  const layoutInfo = MOBILE_INV_LAYOUTS.find((l) => l.id === mobileInvLayout) ?? MOBILE_INV_LAYOUTS[0];
+  const hotbarStrip = (
+    <div className="dock-hotbar" onPointerDown={beginHotbarPull}>
+      {player.hotbar.map((id, i) => {
+        const count = id ? player.inventory[id] ?? 0 : 0;
+        const slotStack = player.slots?.[i] ?? null;
+        const hotPayload: DragItemPayload | null = id
+          ? { source: 'hotbar', itemId: id, playerSlot: i }
+          : null;
+        const isDragSource = hotbarDragSlot === i;
+        return (
+          <button
+            key={i}
+            className={`hot-slot sm ${player.selectedHotbar === i ? 'selected' : ''}`}
+            style={
+              isDragSource
+                ? { boxShadow: '0 0 0 2px rgba(255, 98, 108, 0.85)', borderColor: 'var(--danger)' }
+                : undefined
+            }
+            onPointerDown={(e) => {
+              if (mobileTouch) {
+                if (e.pointerType === 'touch' || e.pointerType === 'pen') {
+                  hotbarPressRef.current = { pointerId: e.pointerId, slot: i, startX: e.clientX, startY: e.clientY };
+                }
+                return;
+              }
+              if (hotPayload) beginItemPointerDrag(e, hotPayload);
+            }}
+            onPointerUp={(e) => {
+              if (!mobileTouch) return;
+              const press = hotbarPressRef.current;
+              if (!press || press.pointerId !== e.pointerId || press.slot !== i) return;
+              hotbarPressRef.current = null;
+              if (suppressHotbarClickRef.current) return;
+              if (Math.hypot(e.clientX - press.startX, e.clientY - press.startY) > 8) return;
+              // Select directly on pointerup: some mobile browsers do not synthesize click
+              // reliably inside a touch-action:none bar.
+              ignoreNextHotbarClickRef.current = true;
+              window.setTimeout(() => {
+                ignoreNextHotbarClickRef.current = false;
+              }, 650);
+              void selectHotbar(i);
+            }}
+            onPointerCancel={() => {
+              if (hotbarPressRef.current?.slot === i) hotbarPressRef.current = null;
+            }}
+            onClick={() => {
+              if (ignoreNextHotbarClickRef.current) {
+                ignoreNextHotbarClickRef.current = false;
+                return;
+              }
+              if (suppressHotbarClickRef.current) {
+                suppressHotbarClickRef.current = false;
+                return;
+              }
+              void selectHotbar(i);
+            }}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              if (mobileTouch || !id) return;
+              hideItemTooltip();
+              void clearHotbarSlot(i);
+            }}
+            onMouseEnter={(e) => {
+              if (mobileTouch) return;
+              if (id) showItemTooltip({ itemId: id, count, stack: slotStack, hint: `热栏 #${i + 1} · 按 ${i + 1} 切换 · 拖到背包清空 · 可拖至工作台/机器 · 右键清空`, x: e.clientX, y: e.clientY });
+            }}
+            onMouseMove={(e) => {
+              if (!mobileTouch) moveItemTooltip(e.clientX, e.clientY);
+            }}
+            onMouseLeave={() => {
+              if (!mobileTouch) hideItemTooltip();
+            }}
+          >
+            <span className="hot-idx">{i + 1}</span>
+            {id ? <ItemBadge id={id} stack={slotStack} size={28} disableTooltip /> : null}
+            {count > 0 && !slotStack?.pattern ? <span className="slot-count">{formatCount(count)}</span> : null}
+          </button>
+        );
+      })}
+    </div>
+  );
+
   return (
     <section
-      ref={dockRef}
       className={`workbench-dock ${open ? 'expanded' : 'collapsed'}${mobileTouch ? ' mobile-touch-dock' : ''}`}
-      style={mobileTouch && open ? { height: `${mobileBackpackHeight}px` } : undefined}
     >
-      <div className="dock-bar" onPointerDown={beginHotbarPull}>
-        <div className="dock-hotbar">
-          {player.hotbar.map((id, i) => {
-            const count = id ? player.inventory[id] ?? 0 : 0;
-            const slotStack = player.slots?.[i] ?? null;
-            const hotPayload: DragItemPayload | null = id
-              ? { source: 'hotbar', itemId: id, playerSlot: i }
-              : null;
-            const isDragSource = hotbarDragSlot === i;
-            return (
-              <button
-                key={i}
-                className={`hot-slot sm ${player.selectedHotbar === i ? 'selected' : ''}`}
-                style={
-                  isDragSource
-                    ? { boxShadow: '0 0 0 2px rgba(255, 98, 108, 0.85)', borderColor: 'var(--danger)' }
-                    : undefined
-                }
-                onPointerDown={(e) => {
-                  if (mobileTouch) {
-                    if (e.pointerType === 'touch' || e.pointerType === 'pen') {
-                      hotbarPressRef.current = { pointerId: e.pointerId, slot: i, startX: e.clientX, startY: e.clientY };
-                    }
-                    return;
-                  }
-                  if (hotPayload) beginItemPointerDrag(e, hotPayload);
-                }}
-                onPointerUp={(e) => {
-                  if (!mobileTouch) return;
-                  const press = hotbarPressRef.current;
-                  if (!press || press.pointerId !== e.pointerId || press.slot !== i) return;
-                  hotbarPressRef.current = null;
-                  if (suppressHotbarClickRef.current) return;
-                  if (Math.hypot(e.clientX - press.startX, e.clientY - press.startY) > 8) return;
-                  // Select directly on pointerup: some mobile browsers do not synthesize click
-                  // reliably inside a touch-action:none bar.
-                  ignoreNextHotbarClickRef.current = true;
-                  window.setTimeout(() => {
-                    ignoreNextHotbarClickRef.current = false;
-                  }, 650);
-                  void selectHotbar(i);
-                }}
-                onPointerCancel={() => {
-                  if (hotbarPressRef.current?.slot === i) hotbarPressRef.current = null;
-                }}
-                onClick={() => {
-                  if (ignoreNextHotbarClickRef.current) {
-                    ignoreNextHotbarClickRef.current = false;
-                    return;
-                  }
-                  if (suppressHotbarClickRef.current) {
-                    suppressHotbarClickRef.current = false;
-                    return;
-                  }
-                  void selectHotbar(i);
-                }}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  if (mobileTouch || !id) return;
-                  hideItemTooltip();
-                  void clearHotbarSlot(i);
-                }}
-                onMouseEnter={(e) => {
-                  if (mobileTouch) return;
-                  if (id) showItemTooltip({ itemId: id, count, stack: slotStack, hint: `热栏 #${i + 1} · 按 ${i + 1} 切换 · 拖到背包清空 · 可拖至工作台/机器 · 右键清空`, x: e.clientX, y: e.clientY });
-                }}
-                onMouseMove={(e) => {
-                  if (!mobileTouch) moveItemTooltip(e.clientX, e.clientY);
-                }}
-                onMouseLeave={() => {
-                  if (!mobileTouch) hideItemTooltip();
-                }}
-              >
-                <span className="hot-idx">{i + 1}</span>
-                {id ? <ItemBadge id={id} stack={slotStack} size={28} disableTooltip /> : null}
-                {count > 0 && !slotStack?.pattern ? <span className="slot-count">{formatCount(count)}</span> : null}
-              </button>
-            );
-          })}
-        </div>
-
+      {!inlineHotbar && (
+      <div className="dock-bar">
+        {hotbarStrip}
         <div className="dock-bar-actions">
           <button
             className={`mini-btn ${droppedItems.length > 0 ? 'accent' : ''}`}
@@ -521,6 +563,7 @@ export function WorkbenchDock() {
           </button>
         </div>
       </div>
+      )}
 
       {open && (
         <div className="dock-body">
@@ -543,7 +586,14 @@ export function WorkbenchDock() {
           >
             <div className="dock-section-head">
               <span className="dock-section-title">
-                平铺背包 ({invEntries.length} 种 · {usedSlots}/{totalSlots} 格 · Lv.{player.xpLevel})
+                {mobileTouch ? (
+                  <>
+                    背包
+                    <span className="mobile-inv-meta"> {invEntries.length}种 · {usedSlots}/{totalSlots}</span>
+                  </>
+                ) : (
+                  <>平铺背包 ({invEntries.length} 种 · {usedSlots}/{totalSlots} 格 · Lv.{player.xpLevel})</>
+                )}
                 {hasOpenMachine ? ' · 可拖拽/Shift+左键至上方机器' : ''}
                 {hotbarDragSlot !== null ? (
                   <span style={{ color: 'var(--danger)', marginLeft: 6 }}>
@@ -551,6 +601,18 @@ export function WorkbenchDock() {
                   </span>
                 ) : null}
               </span>
+              {mobileTouch && (
+                <button
+                  type="button"
+                  className="mini-btn mobile-inv-layout-toggle"
+                  onClick={cycleMobileInvLayout}
+                  data-layout={mobileInvLayout}
+                  aria-label={`背包布局：${layoutInfo.label}，点击切换`}
+                  title={`切换背包布局（当前：${layoutInfo.hint}）`}
+                >
+                  {layoutInfo.label}
+                </button>
+              )}
               {mobileTouch && (
                 <button
                   type="button"
@@ -569,9 +631,13 @@ export function WorkbenchDock() {
                 value={invQuery}
                 onChange={(e) => setInvQuery(e.target.value)}
               />
+              {inlineHotbar && hotbarStrip}
             </div>
+            <div className="flat-inv-scroll-shell">
             <div
-              className={`flat-inv-grid ${hotbarDragSlot === null && (dragOverInv || (hasOpenMachine && hoveredZone === 'inventory')) ? 'drag-over' : ''}`}
+              ref={invGridRef}
+              data-inv-layout={mobileTouch ? mobileInvLayout : 'flat'}
+              className={`flat-inv-grid inv-layout-${mobileTouch ? mobileInvLayout : 'flat'} ${hotbarDragSlot === null && (dragOverInv || (hasOpenMachine && hoveredZone === 'inventory')) ? 'drag-over' : ''}`}
               onDragOver={(e) => {
                 if (!hasOpenMachine) return;
                 e.preventDefault();
@@ -592,17 +658,21 @@ export function WorkbenchDock() {
                     itemId: id,
                     ...(matchedIdx >= 0 ? { playerSlot: matchedIdx } : {}),
                   };
-                  const hint = ae2Window.open
-                    ? '左键：装备到快捷栏 · Shift+左键 / 拖拽：存入 ME 网络 · 右键：查配方'
-                    : hasOpenMachine
-                      ? `左键：装备到快捷栏 · Shift+左键 / 拖拽：放入机器${hasFilterPanel ? '或过滤器槽位' : ''} · 右键：查配方`
-                      : hasFilterPanel
-                        ? '左键：装备到快捷栏 · 拖拽：放入过滤器槽位或工作台 · 右键：查配方'
-                        : '左键：装备到快捷栏 · 拖拽：工作台 · 右键：查配方';
+                  const isAeVirtual = Boolean(matchedStack?.ae);
+                  const hint = isAeVirtual
+                    ? 'ME 网络库存 · 左键：从 ME 取出并装备到快捷栏（按需消耗）· 右键：查配方'
+                    : ae2Window.open
+                      ? '左键：装备到快捷栏 · Shift+左键 / 拖拽：存入 ME 网络 · 右键：查配方'
+                      : hasOpenMachine
+                        ? `左键：装备到快捷栏 · Shift+左键 / 拖拽：放入机器${hasFilterPanel ? '或过滤器槽位' : ''} · 右键：查配方`
+                        : hasFilterPanel
+                          ? '左键：装备到快捷栏 · 拖拽：放入过滤器槽位或工作台 · 右键：查配方'
+                          : '左键：装备到快捷栏 · 拖拽：工作台 · 右键：查配方';
                   return (
                     <button
                       key={key}
-                      className={`flat-inv-card ${matchedStack?.pattern ? (matchedStack.pattern.isCrafting ? 'is-pat-craft' : 'is-pat-proc') : ''}`}
+                      className={`flat-inv-card ${matchedStack?.ae ? 'is-ae-virtual' : ''} ${matchedStack?.pattern ? (matchedStack.pattern.isCrafting ? 'is-pat-craft' : 'is-pat-proc') : ''}`}
+                      data-ae-virtual={matchedStack?.ae ? 'true' : undefined}
                       onPointerDown={(e) => {
                         if (e.pointerType === 'touch' || e.pointerType === 'pen') {
                           setHoveredInvItem(id);
@@ -630,6 +700,15 @@ export function WorkbenchDock() {
                       }}
                       onClick={(e) => {
                         if (e.shiftKey) {
+                          if (isAeVirtual) {
+                            if (hasOpenMachine) {
+                              void (async () => {
+                                await equipInventoryItem(id);
+                                await transferMachine({ direction: 'to_machine', itemId: id, amount: Math.min(64, count) });
+                              })();
+                            }
+                            return;
+                          }
                           if (ae2Window.open) {
                             void aeStore(id, Math.min(64, count));
                             return;
@@ -667,6 +746,7 @@ export function WorkbenchDock() {
                       }}
                     >
                       <ItemBadge id={id} stack={matchedStack} size={28} disableTooltip />
+                      {isAeVirtual && <span className="ae-inv-badge" title="来自已连接的 ME 网络">ME</span>}
                       <div className="flat-inv-meta">
                         <div className="flat-inv-name">{displayName}</div>
                         <div className="flat-inv-cnt">
@@ -679,6 +759,8 @@ export function WorkbenchDock() {
                   );
                 })
               )}
+            </div>
+            <InventoryScrollbar targetRef={invGridRef} />
             </div>
             {hotbarDragSlot !== null && hotbarClearReady ? (
               <div

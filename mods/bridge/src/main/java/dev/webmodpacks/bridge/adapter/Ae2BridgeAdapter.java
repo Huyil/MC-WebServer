@@ -58,6 +58,10 @@ public class Ae2BridgeAdapter {
     private final MinecraftServer server;
     private final BridgeConfig config;
     private final PlayerContextService playerService;
+    private long virtualInvCacheAt = 0L;
+    private String virtualInvCacheKey = "";
+    private JsonArray virtualInvCache = new JsonArray();
+    private FtbChunksBridgeAdapter chunksAdapter;
     private final Map<String, Object> planCache = new LinkedHashMap<>(MAX_PLAN_CACHE, 0.75f, true) {
         @Override
         protected boolean removeEldestEntry(Map.Entry<String, Object> eldest) {
@@ -78,7 +82,11 @@ public class Ae2BridgeAdapter {
             }
         } catch (Throwable ignored) {}
         if (idStr.contains("fluid")) return "fluid";
-        if (idStr.contains("chemical") || idStr.contains("gas") || idStr.contains("infuse") || idStr.contains("pigment") || idStr.contains("slurry")) {
+        if (idStr.contains("flux") || idStr.contains("energy") || idStr.endsWith(":fe") || idStr.endsWith(":gteu")) {
+            return "energy";
+        }
+        if (idStr.contains("source") || idStr.contains("arseng")) return "source";
+        if (idStr.contains("chemical") || idStr.contains("gas") || idStr.contains("infuse") || idStr.contains("pigment") || idStr.contains("slurry") || idStr.contains("radioactive")) {
             return "chemical";
         }
         if (idStr.contains("item") || aeKeyOrType.getClass().getSimpleName().equals("AEItemKey")) {
@@ -175,28 +183,16 @@ public class Ae2BridgeAdapter {
         this.playerService = playerService;
     }
 
+    public void setChunksAdapter(FtbChunksBridgeAdapter chunksAdapter) {
+        this.chunksAdapter = chunksAdapter;
+    }
+
     public boolean isAvailable() {
         return ModList.get().isLoaded("ae2");
     }
 
     private ServerLevel activeLevel() {
         return playerService.isLoggedIn() ? playerService.resolveStandingLevel() : server.overworld();
-    }
-
-    private Object resolveGrid() {
-        if (!isAvailable()) return null;
-        ServerLevel level = activeLevel();
-        WebSessionContext ctx = playerService.getSessionManager().current();
-        BlockPos target = ctx.hasAe2Pos
-            ? new BlockPos(ctx.ae2X, ctx.ae2Y, ctx.ae2Z)
-            : (config.hasAe2Pos ? new BlockPos(config.ae2X, config.ae2Y, config.ae2Z) : findNearbyAe2Block(level));
-        if (target == null) return null;
-
-        Object grid = resolveGridAt(level, target);
-        if (grid != null) return grid;
-
-        BlockPos rescanned = findNearbyAe2Block(level);
-        return rescanned != null ? resolveGridAt(level, rescanned) : null;
     }
 
     private Object resolveGridAt(ServerLevel level, BlockPos target) {
@@ -219,59 +215,319 @@ public class Ae2BridgeAdapter {
         }
     }
 
-    private int countActiveWirelessAccessPoints(Object grid) {
-        if (grid == null) return 0;
+    private Object resolveGrid() {
+        WebSessionContext ctx = playerService.getSessionManager().current();
+        ctx.ae2AccessError = null;
+        if (!isAvailable()) {
+            ctx.ae2AccessError = "AE2 未加载";
+            return null;
+        }
+        ServerLevel level = activeLevel();
+        String dim = level.dimension().location().toString();
+
+        // A direct terminal is only valid when this session actually right-clicked it via world.use.
+        if (ctx.ae2DirectTerminal && ctx.hasAe2Pos && dim.equals(ctx.ae2Dimension)) {
+            BlockPos anchor = new BlockPos(ctx.ae2X, ctx.ae2Y, ctx.ae2Z);
+            Object grid = resolveGridAt(level, anchor);
+            if (grid != null) {
+                if (authorizeDirectTerminal(ctx, level, anchor)) return grid;
+                return null;
+            }
+            ctx.ae2DirectTerminal = false;
+            ctx.hasAe2Pos = false;
+        }
+
+        // A server-selected network anchor (wireless access point / controller / terminal / chest).
+        if (ctx.hasAe2Pos && dim.equals(ctx.ae2Dimension)) {
+            BlockPos anchor = new BlockPos(ctx.ae2X, ctx.ae2Y, ctx.ae2Z);
+            Object grid = resolveGridAt(level, anchor);
+            if (grid != null) {
+                if (authorizeRemoteWap(ctx, level, grid, anchor)) return grid;
+                return null;
+            }
+            ctx.hasAe2Pos = false;
+        }
+
+        if (config.hasAe2Pos) {
+            BlockPos anchor = new BlockPos(config.ae2X, config.ae2Y, config.ae2Z);
+            Object grid = resolveGridAt(level, anchor);
+            if (grid != null) {
+                if (authorizeRemoteWap(ctx, level, grid, anchor)) return grid;
+                return null;
+            }
+        }
+
+        // Remote access is identified by an active wireless access point near the Web view.
+        // Never pick an arbitrary AE2 block: that is what mixed different teams' ME networks together.
+        // No implicit proximity search: the player must explicitly right-click a WAP to bind a
+        // remote network (or right-click a terminal for direct access). This prevents nearby
+        // networks from being mixed together on a multiplayer server.
+        ctx.ae2AccessError = "请先右键本队 AE2 无线访问点绑定 ME 网络，或直接右键打开本队 ME 终端";
+        return null;
+    }
+
+    private Object requireGrid() {
+        WebSessionContext ctx = playerService.getSessionManager().current();
+        Object grid = resolveGrid();
+        if (grid == null) {
+            throw new IllegalStateException(ctx.ae2AccessError != null && !ctx.ae2AccessError.isBlank()
+                ? ctx.ae2AccessError : "未绑定 AE2 ME 网络");
+        }
+        return grid;
+    }
+
+    private boolean authorizeDirectTerminal(WebSessionContext ctx, ServerLevel level, BlockPos terminalPos) {
+        if (chunksAdapter != null && playerService.isLoggedIn()) {
+            String deny = chunksAdapter.checkBlockModifyPermission(level, terminalPos, false);
+            if (deny != null) {
+                ctx.ae2AccessError = "无权使用该 ME 终端所在区域：" + deny;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean authorizeRemoteWap(WebSessionContext ctx, ServerLevel level, Object grid, BlockPos anchor) {
+        List<Object> waps = activeWirelessAccessPoints(grid);
+        if (waps.isEmpty()) {
+            ctx.ae2AccessError = "远程使用 ME 终端需要网络中至少有 1 个通电的无线访问点 (ae2:wireless_access_point)，或请直接右键世界中的 ME 终端方块";
+            return false;
+        }
+        BlockPos wapPos = null;
+        if (isWirelessAccessPoint(level, anchor)) {
+            wapPos = anchor;
+        } else {
+            double best = Double.MAX_VALUE;
+            for (Object wap : waps) {
+                BlockPos p = blockPosOf(wap);
+                if (p == null) continue;
+                double d = p.distSqr(anchor);
+                if (d < best) { best = d; wapPos = p; }
+            }
+        }
+        if (wapPos == null) wapPos = anchor;
+        if (!playerService.isLoggedIn()) {
+            ctx.ae2AccessError = "请先登录服务器账号后再使用远程 ME 终端";
+            return false;
+        }
+        if (chunksAdapter != null) {
+            String deny = chunksAdapter.checkBlockModifyPermission(level, wapPos, false);
+            if (deny != null) {
+                ctx.ae2AccessError = "该无线访问点所在区域无权访问：" + deny;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean isWirelessAccessPoint(ServerLevel level, BlockPos pos) {
+        if (level == null || pos == null) return false;
+        ResourceLocation key = BuiltInRegistries.BLOCK.getKey(level.getBlockState(pos).getBlock());
+        return "ae2".equals(key.getNamespace()) && "wireless_access_point".equals(key.getPath());
+    }
+
+    private BlockPos blockPosOf(Object blockEntity) {
+        if (blockEntity == null) return null;
+        try {
+            Object p = blockEntity.getClass().getMethod("getBlockPos").invoke(blockEntity);
+            return p instanceof BlockPos bp ? bp : null;
+        } catch (Throwable ignored) { return null; }
+    }
+
+    private boolean isActiveWap(Object wap) {
+        if (wap == null) return false;
+        try {
+            return Boolean.TRUE.equals(wap.getClass().getMethod("isActive").invoke(wap));
+        } catch (Throwable ignored) { return false; }
+    }
+
+    private List<Object> activeWirelessAccessPoints(Object grid) {
+        List<Object> out = new ArrayList<>();
+        if (grid == null) return out;
         try {
             Class<?> wapCls = Class.forName("appeng.blockentity.networking.WirelessAccessPointBlockEntity");
             try {
                 Object active = grid.getClass().getMethod("getActiveMachines", Class.class).invoke(grid, wapCls);
-                if (active instanceof Collection<?> col) return col.size();
-            } catch (Throwable ignored) {}
-            Object all = grid.getClass().getMethod("getMachines", Class.class).invoke(grid, wapCls);
-            if (all instanceof Collection<?> col) {
-                int count = 0;
-                for (Object wap : col) {
-                    try {
-                        if (Boolean.TRUE.equals(wap.getClass().getMethod("isActive").invoke(wap))) count++;
-                    } catch (Throwable ignored) {}
+                if (active instanceof Collection<?> col) {
+                    for (Object o : col) if (o != null) out.add(o);
                 }
-                return count;
-            }
+            } catch (Throwable ignored) {}
+            if (!out.isEmpty()) return out;
+            try {
+                Object all = grid.getClass().getMethod("getMachines", Class.class).invoke(grid, wapCls);
+                if (all instanceof Collection<?> col) {
+                    for (Object wap : col) if (isActiveWap(wap)) out.add(wap);
+                }
+            } catch (Throwable ignored) {}
         } catch (Throwable ignored) {}
-        return 0;
+        return out;
     }
 
-    private BlockPos findNearbyAe2Block(ServerLevel level) {
-        net.minecraft.world.phys.Vec3 stand = playerService.isLoggedIn() ? playerService.getStandingPos() : null;
-        int cx = stand != null ? (int) Math.floor(stand.x) : config.islandCenterX;
-        int cy = stand != null ? (int) Math.floor(stand.y) : config.islandCenterY;
-        int cz = stand != null ? (int) Math.floor(stand.z) : config.islandCenterZ;
-        BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
-        for (int dy = -10; dy <= 10; dy++) {
-            for (int dx = -24; dx <= 24; dx++) {
-                for (int dz = -24; dz <= 24; dz++) {
-                    cursor.set(cx + dx, cy + dy, cz + dz);
-                    if (level.getChunkSource().getChunkNow(cursor.getX() >> 4, cursor.getZ() >> 4) == null) continue;
-                    ResourceLocation key = BuiltInRegistries.BLOCK.getKey(level.getBlockState(cursor).getBlock());
-                    if ("ae2".equals(key.getNamespace())) {
-                        String p = key.getPath();
-                        if (p.contains("controller") || p.contains("drive") || p.contains("terminal")
-                            || p.contains("wireless_access_point") || p.contains("cable_bus") || p.contains("pattern_provider")) {
-                            BlockPos found = cursor.immutable();
-                            if (resolveGridAt(level, found) != null) {
-                                WebSessionContext ctx = playerService.getSessionManager().current();
-                                ctx.hasAe2Pos = true;
-                                ctx.ae2X = found.getX();
-                                ctx.ae2Y = found.getY();
-                                ctx.ae2Z = found.getZ();
-                                return found;
-                            }
+    private int countActiveWirelessAccessPoints(Object grid) {
+        return activeWirelessAccessPoints(grid).size();
+    }
+
+    private static final Class<?> FAST_ENTRY_IFACE;
+    private static final Method FAST_ENTRY_KEY;
+    private static final Method FAST_ENTRY_LONG;
+    static {
+        Class<?> iface = null;
+        Method keyM = null, longM = null;
+        try {
+            iface = Class.forName("it.unimi.dsi.fastutil.objects.Object2LongMap$Entry");
+            keyM = iface.getMethod("getKey");
+            longM = iface.getMethod("getLongValue");
+        } catch (Throwable ignored) {}
+        FAST_ENTRY_IFACE = iface;
+        FAST_ENTRY_KEY = keyM;
+        FAST_ENTRY_LONG = longM;
+    }
+
+    private static Object fastEntryKey(Object entry) throws Exception {
+        return FAST_ENTRY_KEY.invoke(entry);
+    }
+
+    private static long fastEntryLong(Object entry) throws Exception {
+        return ((Number) FAST_ENTRY_LONG.invoke(entry)).longValue();
+    }
+
+    private static Object collectAvailableStacks(Object storageSvc) {
+        if (storageSvc == null) return null;
+        // StorageService.getCachedInventory() is the canonical, auto-refreshing aggregate. The
+        // NetworkStorage no-arg getAvailableStacks() default returns an empty counter, so never use it.
+        try {
+            Object cached = storageSvc.getClass().getMethod("getCachedInventory").invoke(storageSvc);
+            if (cached instanceof Iterable<?> it && it.iterator().hasNext()) return cached;
+        } catch (Throwable ignored) {}
+        try {
+            Object inv = storageSvc.getClass().getMethod("getInventory").invoke(storageSvc);
+            Class<?> keyCounterCls = Class.forName("appeng.api.stacks.KeyCounter");
+            Object kc = keyCounterCls.getConstructor().newInstance();
+            Class.forName("appeng.api.storage.MEStorage").getMethod("getAvailableStacks", keyCounterCls).invoke(inv, kc);
+            return kc;
+        } catch (Throwable t) {
+            try { return storageSvc.getClass().getMethod("getCachedInventory").invoke(storageSvc); } catch (Throwable ignored) { return null; }
+        }
+    }
+
+    private static void invalidateStorageCache(Object grid) {
+        if (grid == null) return;
+        try {
+            Object svc = grid.getClass().getMethod("getStorageService").invoke(grid);
+            svc.getClass().getMethod("invalidateCache").invoke(svc);
+        } catch (Throwable ignored) {}
+    }
+
+    private boolean isGridPowered(Object grid) {
+        if (grid == null) return false;
+        try {
+            Object energySvc = grid.getClass().getMethod("getEnergyService").invoke(grid);
+            return Boolean.TRUE.equals(energySvc.getClass().getMethod("isNetworkPowered").invoke(energySvc));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** True only when the player has an explicitly bound ME network and it is receiving power. */
+    public boolean isNetworkPoweredForUse() {
+        try {
+            WebSessionContext ctx = playerService.getSessionManager().current();
+            if (ctx == null || !ctx.loggedIn) return false;
+            if (!ctx.hasAe2Pos && !config.hasAe2Pos) return false;
+            return isGridPowered(resolveGrid());
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** Pickup priority: insert a newly collected stack into ME first. Returns the inserted count. */
+    public int insertPickedUpStack(ServerPlayer player, ItemStack stack) {
+        if (player == null || stack == null || stack.isEmpty()) return 0;
+        try {
+            WebSessionContext ctx = playerService.getSessionManager().current();
+            if (ctx == null || !ctx.loggedIn) return 0;
+            Object grid = resolveGrid();
+            if (!isGridPowered(grid)) return 0;
+            long inserted = meInsert(grid, player, stack, false);
+            int n = (int) Math.max(0, Math.min(inserted, stack.getCount()));
+            if (n > 0) {
+                virtualInvCacheAt = 0L;
+                invalidateStorageCache(grid);
+            }
+            return n;
+        } catch (Throwable t) {
+            WebModpacksBridgeMod.LOGGER.debug("[AE2Bridge] pickup insert skipped: {}", t.toString());
+            return 0;
+        }
+    }
+
+    /** Withdraw a real item stack from ME on demand (used when equipping a virtual AE backpack entry). */
+    public ItemStack withdrawItemStack(String itemId, int amount) {
+        if (itemId == null || amount <= 0) return ItemStack.EMPTY;
+        try {
+            WebSessionContext ctx = playerService.getSessionManager().current();
+            if (ctx == null || !ctx.loggedIn) return ItemStack.EMPTY;
+            Object grid = resolveGrid();
+            if (!isGridPowered(grid)) return ItemStack.EMPTY;
+            ResourceLocation rl = ResourceLocation.tryParse(itemId);
+            Item item = rl != null ? BuiltInRegistries.ITEM.get(rl) : Items.AIR;
+            if (item == Items.AIR) return ItemStack.EMPTY;
+            int cap = Math.max(1, Math.min(amount, item.getDefaultMaxStackSize()));
+            long extracted = meExtract(grid, playerService.resolvePlayer(activeLevel()), itemId, cap, false);
+            if (extracted <= 0) return ItemStack.EMPTY;
+            virtualInvCacheAt = 0L;
+            invalidateStorageCache(grid);
+            return new ItemStack(item, (int) Math.min(extracted, cap));
+        } catch (Throwable t) {
+            WebModpacksBridgeMod.LOGGER.debug("[AE2Bridge] withdrawItemStack({}) failed: {}", itemId, t.toString());
+            return ItemStack.EMPTY;
+        }
+    }
+
+    /**
+     * Virtual backpack entries: item keys currently stored in the bound, powered ME network.
+     * These are display-only overlays appended after the real player inventory slots; the items
+     * stay in ME until the player equips/uses them, at which point they are extracted on demand.
+     */
+    public JsonArray getVirtualInventorySlots() {
+        WebSessionContext ctx = playerService.getSessionManager().current();
+        String key = ctx != null && ctx.sessionId != null ? ctx.sessionId : "";
+        long now = System.currentTimeMillis();
+        if (now - virtualInvCacheAt < 350L && key.equals(virtualInvCacheKey)) {
+            return virtualInvCache.deepCopy();
+        }
+        JsonArray arr = new JsonArray();
+        try {
+            if (ctx != null && ctx.loggedIn && (ctx.hasAe2Pos || config.hasAe2Pos)) {
+                Object grid = resolveGrid();
+                if (isGridPowered(grid)) {
+                    Object storageSvc = grid.getClass().getMethod("getStorageService").invoke(grid);
+                    Object counter = collectAvailableStacks(storageSvc);
+                    if (counter instanceof Iterable<?> iterable) {
+                        int count = 0;
+                        for (Object entry : iterable) {
+                            if (count >= 512) break;
+                            Object aeKey = fastEntryKey(entry);
+                            long amount = fastEntryLong(entry);
+                            if (aeKey == null || amount <= 0) continue;
+                            if (!"item".equals(classifyKeyKind(aeKey))) continue;
+                            JsonObject slotObj = new JsonObject();
+                            slotObj.addProperty("id", extractKeyId(aeKey));
+                            slotObj.addProperty("count", amount);
+                            slotObj.addProperty("ae", true);
+                            arr.add(slotObj);
+                            count++;
                         }
                     }
                 }
             }
+        } catch (Throwable t) {
+            WebModpacksBridgeMod.LOGGER.debug("[AE2Bridge] virtual inventory scan failed: {}", t.toString());
         }
-        return null;
+        virtualInvCache = arr;
+        virtualInvCacheAt = now;
+        virtualInvCacheKey = key;
+        return arr.deepCopy();
     }
 
     @SuppressWarnings({ "rawtypes", "unchecked" })
@@ -331,15 +587,14 @@ public class Ae2BridgeAdapter {
         if (grid == null || targetItemId == null) return 0;
         try {
             Object storageSvc = grid.getClass().getMethod("getStorageService").invoke(grid);
-            Object inv = storageSvc.getClass().getMethod("getInventory").invoke(storageSvc);
-            Object counter = Class.forName("appeng.api.storage.MEStorage").getMethod("getAvailableStacks").invoke(inv);
+            Object counter = collectAvailableStacks(storageSvc);
             if (counter instanceof Iterable<?> iterable) {
                 for (Object entry : iterable) {
-                    Object key = entry.getClass().getMethod("getKey").invoke(entry);
+                    Object key = fastEntryKey(entry);
                     if (key != null && key.getClass().getSimpleName().equals("AEItemKey")) {
                         Item item = (Item) key.getClass().getMethod("getItem").invoke(key);
                         if (targetItemId.equals(BuiltInRegistries.ITEM.getKey(item).toString())) {
-                            return ((Number) entry.getClass().getMethod("getLongValue").invoke(entry)).longValue();
+                            return fastEntryLong(entry);
                         }
                     }
                 }
@@ -348,10 +603,22 @@ public class Ae2BridgeAdapter {
         return 0;
     }
 
+    private static Long safeLongMetric(Object target, String method) {
+        if (target == null) return null;
+        try {
+            Object v = target.getClass().getMethod(method).invoke(target);
+            return v instanceof Number n ? n.longValue() : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     public JsonObject getNetworkStatusJson() {
         JsonObject out = new JsonObject();
         out.addProperty("available", isAvailable());
         Object grid = resolveGrid();
+        WebSessionContext statusCtx = playerService.getSessionManager().current();
+        if (statusCtx != null && statusCtx.ae2AccessError != null) out.addProperty("error", statusCtx.ae2AccessError);
         if (grid == null) {
             out.addProperty("online", false);
             out.addProperty("storedEnergyAe", 0);
@@ -392,6 +659,8 @@ public class Ae2BridgeAdapter {
         long itemUsedBytes = 0, itemTotalBytes = 0, itemUsedTypes = 0, itemTotalTypes = 0;
         long fluidUsedBytes = 0, fluidTotalBytes = 0, fluidUsedTypes = 0, fluidTotalTypes = 0;
         long chemUsedBytes = 0, chemTotalBytes = 0, chemUsedTypes = 0, chemTotalTypes = 0;
+        long energyUsedBytes = 0, energyTotalBytes = 0, energyUsedTypes = 0, energyTotalTypes = 0;
+        long sourceUsedBytes = 0, sourceTotalBytes = 0, sourceUsedTypes = 0, sourceTotalTypes = 0;
         long otherUsedBytes = 0, otherTotalBytes = 0, otherUsedTypes = 0, otherTotalTypes = 0;
         long blankPatternCount = 0;
         Set<String> craftableSet = new HashSet<>();
@@ -419,94 +688,129 @@ public class Ae2BridgeAdapter {
             }
         } catch (Throwable ignored) {}
 
-        // Scan real installed storage cells across ME Drives & ME Chests (fixed MEChestBlockEntity class name!)
+        // Discover every IChestOrDrive host through the AE2 grid API. This covers core drives/chests
+        // plus addon hosts (ExtendedAE Ex Drive, ExpandedAE Colorable Drive, MEGA Cell Dock, ...).
         try {
-            Class<?> storageCellsCls = Class.forName("appeng.api.storage.StorageCells");
-            Method getCellInv = storageCellsCls.getMethod("getCellInventory", ItemStack.class, Class.forName("appeng.api.storage.cells.ISaveProvider"));
-            for (String machineClsName : new String[] {
-                "appeng.blockentity.storage.DriveBlockEntity",
-                "appeng.blockentity.storage.MEChestBlockEntity"
-            }) {
-                try {
-                    Class<?> mCls = Class.forName(machineClsName);
-                    Object machines = grid.getClass().getMethod("getMachines", Class.class).invoke(grid, mCls);
-                    if (!(machines instanceof Collection<?> col)) continue;
-                    for (Object m : col) {
-                        Object inv = m.getClass().getMethod("getInternalInventory").invoke(m);
-                        if (inv == null) continue;
-                        int slots = ((Number) inv.getClass().getMethod("size").invoke(inv)).intValue();
-                        Method getStack = inv.getClass().getMethod("getStackInSlot", int.class);
-                        for (int si = 0; si < slots; si++) {
-                            Object stObj = getStack.invoke(inv, si);
-                            if (!(stObj instanceof ItemStack st) || st.isEmpty()) continue;
-                            Object cellInv = getCellInv.invoke(null, st, null);
+            Class<?> chestOrDrive = Class.forName("appeng.api.implementations.blockentities.IChestOrDrive");
+            Method getCellCount = chestOrDrive.getMethod("getCellCount");
+            Method getCellInventory = chestOrDrive.getMethod("getCellInventory", int.class);
+            Set<Object> seenHosts = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+            for (Class<?> machineClass : grid.getClass().getMethod("getMachineClasses").invoke(grid) instanceof Iterable<?> it ? (Iterable<Class<?>>) it : java.util.List.<Class<?>>of()) {
+                if (machineClass == null || !chestOrDrive.isAssignableFrom(machineClass)) continue;
+                Object machines = grid.getClass().getMethod("getMachines", Class.class).invoke(grid, machineClass);
+                if (!(machines instanceof Collection<?> col)) continue;
+                for (Object host : col) {
+                    if (host == null || !seenHosts.add(host)) continue;
+                    int cellCount;
+                    try {
+                        cellCount = ((Number) getCellCount.invoke(host)).intValue();
+                    } catch (Throwable t) {
+                        WebModpacksBridgeMod.LOGGER.debug("[AE2Bridge] cell count unavailable for {}: {}", host.getClass().getName(), t.toString());
+                        continue;
+                    }
+                    for (int si = 0; si < cellCount; si++) {
+                        try {
+                            Object cellInv = getCellInventory.invoke(host, si);
                             if (cellInv == null) continue;
-                            long uBytes = ((Number) cellInv.getClass().getMethod("getUsedBytes").invoke(cellInv)).longValue();
-                            long tBytes = ((Number) cellInv.getClass().getMethod("getTotalBytes").invoke(cellInv)).longValue();
-                            long uTypes = ((Number) cellInv.getClass().getMethod("getStoredItemTypes").invoke(cellInv)).longValue();
-                            long tTypes = ((Number) cellInv.getClass().getMethod("getTotalItemTypes").invoke(cellInv)).longValue();
-                            realUsedBytes += uBytes;
-                            realTotalBytes += tBytes;
-                            realUsedTypes += uTypes;
-                            realTotalTypes += tTypes;
-                            String cellKind = "item";
+                            Object metricsInv = cellInv;
                             try {
-                                Object kt = st.getItem().getClass().getMethod("getKeyType").invoke(st.getItem());
-                                cellKind = classifyKeyKind(kt);
-                            } catch (Throwable ignored) {
-                                String cid = BuiltInRegistries.ITEM.getKey(st.getItem()).toString().toLowerCase();
-                                if (cid.contains("fluid")) cellKind = "fluid";
-                                else if (cid.contains("chemical") || cid.contains("gas") || cid.contains("infuse")) cellKind = "chemical";
+                                Object original = chestOrDrive.getMethod("getOriginalCellInventory", int.class).invoke(host, si);
+                                if (original != null) metricsInv = original;
+                            } catch (Throwable ignored) {}
+                            Long uBytes = safeLongMetric(metricsInv, "getUsedBytes");
+                            Long tBytes = safeLongMetric(metricsInv, "getTotalBytes");
+                            Long uTypes = safeLongMetric(metricsInv, "getStoredItemTypes");
+                            Long tTypes = safeLongMetric(metricsInv, "getTotalItemTypes");
+                            if ((uBytes == null || tBytes == null) && metricsInv != cellInv) {
+                                if (uBytes == null) uBytes = safeLongMetric(cellInv, "getUsedBytes");
+                                if (tBytes == null) tBytes = safeLongMetric(cellInv, "getTotalBytes");
+                                if (uTypes == null) uTypes = safeLongMetric(cellInv, "getStoredItemTypes");
+                                if (tTypes == null) tTypes = safeLongMetric(cellInv, "getTotalItemTypes");
                             }
+                            boolean metricsAvailable = uBytes != null && tBytes != null && uTypes != null && tTypes != null;
+                            long usedBytes = uBytes != null ? uBytes : 0L;
+                            long totalBytes = tBytes != null ? tBytes : 0L;
+                            long usedTypes = uTypes != null ? uTypes : 0L;
+                            long totalTypes = tTypes != null ? tTypes : 0L;
+
+                            ItemStack st = ItemStack.EMPTY;
+                            try {
+                                Object internal = host.getClass().getMethod("getInternalInventory").invoke(host);
+                                Object stackObj = internal.getClass().getMethod("getStackInSlot", int.class).invoke(internal, si);
+                                if (stackObj instanceof ItemStack is) st = is;
+                            } catch (Throwable ignored) {}
+                            if (st.isEmpty()) {
+                                try {
+                                    Object cellItem = chestOrDrive.getMethod("getCellItem", int.class).invoke(host, si);
+                                    if (cellItem instanceof Item item && item != Items.AIR) st = new ItemStack(item);
+                                } catch (Throwable ignored) {}
+                            }
+                            String itemId = st.isEmpty() ? host.getClass().getSimpleName() + "#" + si : BuiltInRegistries.ITEM.getKey(st.getItem()).toString();
+                            String cellKind = "item";
+                            if (!st.isEmpty()) {
+                                try {
+                                    Object kt = st.getItem().getClass().getMethod("getKeyType").invoke(st.getItem());
+                                    cellKind = classifyKeyKind(kt);
+                                } catch (Throwable ignored) {
+                                    String cid = itemId.toLowerCase();
+                                    if (cid.contains("flux") || cid.contains("energy")) cellKind = "energy";
+                                    else if (cid.contains("source")) cellKind = "source";
+                                    else if (cid.contains("fluid")) cellKind = "fluid";
+                                    else if (cid.contains("chemical") || cid.contains("gas") || cid.contains("infuse") || cid.contains("radioactive")) cellKind = "chemical";
+                                }
+                            }
+                            realUsedBytes += usedBytes;
+                            realTotalBytes += totalBytes;
+                            realUsedTypes += usedTypes;
+                            realTotalTypes += totalTypes;
                             switch (cellKind) {
                                 case "fluid" -> {
-                                    fluidUsedBytes += uBytes;
-                                    fluidTotalBytes += tBytes;
-                                    fluidUsedTypes += uTypes;
-                                    fluidTotalTypes += tTypes;
+                                    fluidUsedBytes += usedBytes; fluidTotalBytes += totalBytes; fluidUsedTypes += usedTypes; fluidTotalTypes += totalTypes;
                                 }
                                 case "chemical" -> {
-                                    chemUsedBytes += uBytes;
-                                    chemTotalBytes += tBytes;
-                                    chemUsedTypes += uTypes;
-                                    chemTotalTypes += tTypes;
+                                    chemUsedBytes += usedBytes; chemTotalBytes += totalBytes; chemUsedTypes += usedTypes; chemTotalTypes += totalTypes;
+                                }
+                                case "energy" -> {
+                                    energyUsedBytes += usedBytes; energyTotalBytes += totalBytes; energyUsedTypes += usedTypes; energyTotalTypes += totalTypes;
+                                }
+                                case "source" -> {
+                                    sourceUsedBytes += usedBytes; sourceTotalBytes += totalBytes; sourceUsedTypes += usedTypes; sourceTotalTypes += totalTypes;
                                 }
                                 case "other" -> {
-                                    otherUsedBytes += uBytes;
-                                    otherTotalBytes += tBytes;
-                                    otherUsedTypes += uTypes;
-                                    otherTotalTypes += tTypes;
+                                    otherUsedBytes += usedBytes; otherTotalBytes += totalBytes; otherUsedTypes += usedTypes; otherTotalTypes += totalTypes;
                                 }
                                 default -> {
-                                    itemUsedBytes += uBytes;
-                                    itemTotalBytes += tBytes;
-                                    itemUsedTypes += uTypes;
-                                    itemTotalTypes += tTypes;
+                                    itemUsedBytes += usedBytes; itemTotalBytes += totalBytes; itemUsedTypes += usedTypes; itemTotalTypes += totalTypes;
                                 }
                             }
                             JsonObject cellObj = new JsonObject();
-                            cellObj.addProperty("itemId", BuiltInRegistries.ITEM.getKey(st.getItem()).toString());
+                            cellObj.addProperty("itemId", itemId);
                             cellObj.addProperty("kind", cellKind);
-                            cellObj.addProperty("usedBytes", uBytes);
-                            cellObj.addProperty("totalBytes", tBytes);
-                            cellObj.addProperty("usedTypes", uTypes);
-                            cellObj.addProperty("totalTypes", tTypes);
+                            cellObj.addProperty("usedBytes", usedBytes);
+                            cellObj.addProperty("totalBytes", totalBytes);
+                            cellObj.addProperty("usedTypes", usedTypes);
+                            cellObj.addProperty("totalTypes", totalTypes);
+                            cellObj.addProperty("metricsAvailable", metricsAvailable);
                             cellsArr.add(cellObj);
+                        } catch (Throwable t) {
+                            // One broken/addon cell must never abort the remaining cells or hosts.
+                            WebModpacksBridgeMod.LOGGER.debug("[AE2Bridge] cell scan skipped {}[{}]: {}", host.getClass().getName(), si, t.toString());
                         }
                     }
-                } catch (Throwable ignored) {}
+                }
             }
-        } catch (Throwable ignored) {}
+        } catch (Throwable t) {
+            WebModpacksBridgeMod.LOGGER.debug("[AE2Bridge] storage host discovery failed: {}", t.toString());
+        }
 
         Set<String> seenItemIds = new HashSet<>();
         try {
             Object storageSvc = grid.getClass().getMethod("getStorageService").invoke(grid);
-            Object inv = storageSvc.getClass().getMethod("getInventory").invoke(storageSvc);
-            Object counter = Class.forName("appeng.api.storage.MEStorage").getMethod("getAvailableStacks").invoke(inv);
+            Object counter = collectAvailableStacks(storageSvc);
             if (counter instanceof Iterable<?> iterable) {
                 for (Object entry : iterable) {
-                    Object key = entry.getClass().getMethod("getKey").invoke(entry);
-                    long amount = ((Number) entry.getClass().getMethod("getLongValue").invoke(entry)).longValue();
+                    Object key = fastEntryKey(entry);
+                    long amount = fastEntryLong(entry);
                     if (key != null && amount > 0) {
                         String kind = classifyKeyKind(key);
                         String idStr = extractKeyId(key);
@@ -593,7 +897,7 @@ public class Ae2BridgeAdapter {
                                                 int eCount = 0;
                                                 for (Object ke : kit) {
                                                     if (eCount >= 80) break;
-                                                    Object ak = ke.getClass().getMethod("getKey").invoke(ke);
+                                                    Object ak = fastEntryKey(ke);
                                                     if (ak == null) continue;
                                                     long active = ((Number) getWaitingM.invoke(logic, ak)).longValue();
                                                     long stored = ((Number) getStoredM.invoke(logic, ak)).longValue();
@@ -710,6 +1014,12 @@ public class Ae2BridgeAdapter {
         storageByType.add("item", buildBucketJson(itemUsedBytes, itemTotalBytes, itemUsedTypes, itemTotalTypes));
         storageByType.add("fluid", buildBucketJson(fluidUsedBytes, fluidTotalBytes, fluidUsedTypes, fluidTotalTypes));
         storageByType.add("chemical", buildBucketJson(chemUsedBytes, chemTotalBytes, chemUsedTypes, chemTotalTypes));
+        if (energyTotalBytes > 0 || energyUsedBytes > 0) {
+            storageByType.add("energy", buildBucketJson(energyUsedBytes, energyTotalBytes, energyUsedTypes, energyTotalTypes));
+        }
+        if (sourceTotalBytes > 0 || sourceUsedBytes > 0) {
+            storageByType.add("source", buildBucketJson(sourceUsedBytes, sourceTotalBytes, sourceUsedTypes, sourceTotalTypes));
+        }
         if (otherTotalBytes > 0 || otherUsedBytes > 0) {
             storageByType.add("other", buildBucketJson(otherUsedBytes, otherTotalBytes, otherUsedTypes, otherTotalTypes));
         }
@@ -723,12 +1033,7 @@ public class Ae2BridgeAdapter {
     public JsonObject storeFromPlayer(JsonObject params) {
         String itemId = params.get("itemId").getAsString();
         int amount = Math.max(1, params.get("amount").getAsInt());
-        Object grid = resolveGrid();
-        if (grid == null) throw new IllegalStateException("No AE2 ME network bound on server");
-        boolean direct = params.has("directTerminal") && params.get("directTerminal").getAsBoolean();
-        if (!direct && countActiveWirelessAccessPoints(grid) <= 0) {
-            throw new IllegalStateException("远程使用 ME 终端需要网络中至少有 1 个通电的无线访问点 (ae2:wireless_access_point)，或请直接右键世界中的 ME 终端方块");
-        }
+        Object grid = requireGrid();
 
         ServerPlayer player = playerService.resolvePlayer(activeLevel());
         int available = playerService.countItem(player, itemId);
@@ -749,12 +1054,7 @@ public class Ae2BridgeAdapter {
     public JsonObject extractToPlayer(JsonObject params) {
         String itemId = params.get("itemId").getAsString();
         int amount = Math.max(1, params.get("amount").getAsInt());
-        Object grid = resolveGrid();
-        if (grid == null) throw new IllegalStateException("No AE2 ME network bound on server");
-        boolean direct = params.has("directTerminal") && params.get("directTerminal").getAsBoolean();
-        if (!direct && countActiveWirelessAccessPoints(grid) <= 0) {
-            throw new IllegalStateException("远程使用 ME 终端需要网络中至少有 1 个通电的无线访问点 (ae2:wireless_access_point)，或请直接右键世界中的 ME 终端方块");
-        }
+        Object grid = requireGrid();
 
         ServerPlayer player = playerService.resolvePlayer(activeLevel());
         long extracted = meExtract(grid, player, itemId, amount, false);
@@ -769,8 +1069,7 @@ public class Ae2BridgeAdapter {
         String itemId = params.get("itemId").getAsString();
         long amount = Math.max(1L, Math.min(10_000_000L, params.get("amount").getAsLong()));
         long t0 = System.currentTimeMillis();
-        Object grid = resolveGrid();
-        if (grid == null) throw new IllegalStateException("未绑定 AE2 ME 网络");
+        Object grid = requireGrid();
 
         ServerLevel level = activeLevel();
         ServerPlayer player = playerService.resolvePlayer(level);
@@ -830,6 +1129,62 @@ public class Ae2BridgeAdapter {
                 stepsArr.add(so);
             }
 
+            // ae2ct-compatible dependency data: every pattern used by the simulated plan with
+            // its outputs, inputs and execution count. Frontend builds the pre-submit tree from this.
+            JsonArray recipesArr = new JsonArray();
+            try {
+                Object patternTimesObj = craftingPlan.getClass().getMethod("patternTimes").invoke(craftingPlan);
+                if (patternTimesObj instanceof Map<?, ?> patternTimes) {
+                    int recipeCount = 0;
+                    for (Map.Entry<?, ?> pe : patternTimes.entrySet()) {
+                        if (recipeCount >= 256) break;
+                        Object details = pe.getKey();
+                        Object timesObj = pe.getValue();
+                        if (details == null || !(timesObj instanceof Number timesNum)) continue;
+                        long times = timesNum.longValue();
+                        if (times <= 0) continue;
+                        JsonObject ro = new JsonObject();
+                        ro.addProperty("times", times);
+                        JsonArray outs = new JsonArray();
+                        try {
+                            Object outputsObj = details.getClass().getMethod("getOutputs").invoke(details);
+                            if (outputsObj instanceof Iterable<?> outputs) {
+                                for (Object gs : outputs) {
+                                    JsonObject g = genericStackJson(gs);
+                                    if (g != null) outs.add(g);
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                        JsonArray ins = new JsonArray();
+                        try {
+                            Object inputsObj = details.getClass().getMethod("getInputs").invoke(details);
+                            if (inputsObj instanceof Object[] inputs) {
+                                for (Object input : inputs) {
+                                    if (input == null) continue;
+                                    try {
+                                        Object possibleObj = input.getClass().getMethod("getPossibleInputs").invoke(input);
+                                        Object multObj = input.getClass().getMethod("getMultiplier").invoke(input);
+                                        long mult = multObj instanceof Number n ? n.longValue() : 1L;
+                                        if (possibleObj instanceof Object[] possible && possible.length > 0 && possible[0] != null) {
+                                            JsonObject g = genericStackJson(possible[0]);
+                                            if (g != null) {
+                                                g.addProperty("amount", mult);
+                                                ins.add(g);
+                                            }
+                                        }
+                                    } catch (Throwable ignored) {}
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                        if (outs.isEmpty() && ins.isEmpty()) continue;
+                        ro.add("outputs", outs);
+                        ro.add("inputs", ins);
+                        recipesArr.add(ro);
+                        recipeCount++;
+                    }
+                }
+            } catch (Throwable ignored) {}
+
             JsonArray missingArr = new JsonArray();
             for (Map.Entry<String, Long> me : missMap.entrySet()) {
                 if (me.getValue() <= 0) continue;
@@ -852,6 +1207,7 @@ public class Ae2BridgeAdapter {
             plan.addProperty("bytesRequired", bytesReq);
             plan.addProperty("simulationMs", Math.max(1L, System.currentTimeMillis() - t0));
             plan.add("steps", stepsArr);
+            plan.add("recipes", recipesArr);
             plan.add("missing", missingArr);
             return plan;
         } catch (Throwable t) {
@@ -859,12 +1215,30 @@ public class Ae2BridgeAdapter {
         }
     }
 
+    private JsonObject genericStackJson(Object gs) {
+        if (gs == null) return null;
+        try {
+            Object key = gs.getClass().getMethod("what").invoke(gs);
+            Object amountObj = gs.getClass().getMethod("amount").invoke(gs);
+            if (key == null) return null;
+            long amount = amountObj instanceof Number n ? n.longValue() : 0L;
+            if (amount <= 0) return null;
+            JsonObject o = new JsonObject();
+            o.addProperty("id", extractKeyId(key));
+            o.addProperty("kind", classifyKeyKind(key));
+            o.addProperty("amount", amount);
+            return o;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     private void readKeyCounterInto(Object kc, Map<String, Long> target) {
         if (!(kc instanceof Iterable<?> it)) return;
         for (Object entry : it) {
             try {
-                Object ak = entry.getClass().getMethod("getKey").invoke(entry);
-                long val = ((Number) entry.getClass().getMethod("getLongValue").invoke(entry)).longValue();
+                Object ak = fastEntryKey(entry);
+                long val = fastEntryLong(entry);
                 if (ak != null && val > 0) {
                     target.merge(extractKeyId(ak), val, Long::sum);
                 }
@@ -873,8 +1247,7 @@ public class Ae2BridgeAdapter {
     }
 
     public JsonObject submitCraft(JsonObject params) {
-        Object grid = resolveGrid();
-        if (grid == null) throw new IllegalStateException("未绑定 AE2 ME 网络");
+        Object grid = requireGrid();
         ServerLevel level = activeLevel();
         ServerPlayer player = playerService.resolvePlayer(level);
 
@@ -933,8 +1306,7 @@ public class Ae2BridgeAdapter {
     }
 
     public JsonObject cancelCraft(JsonObject params) {
-        Object grid = resolveGrid();
-        if (grid == null) throw new IllegalStateException("未绑定 AE2 ME 网络");
+        Object grid = requireGrid();
         String cpuId = params.has("cpuId") && !params.get("cpuId").isJsonNull() ? params.get("cpuId").getAsString() : "";
         boolean toggleSuspend = params.has("toggleSuspend") && params.get("toggleSuspend").getAsBoolean();
         try {
@@ -980,12 +1352,7 @@ public class Ae2BridgeAdapter {
     }
 
     public JsonObject craftFromGrid(JsonObject params) {
-        Object grid = resolveGrid();
-        if (grid == null) throw new IllegalStateException("未绑定 AE2 ME 网络");
-        boolean direct = params.has("directTerminal") && params.get("directTerminal").getAsBoolean();
-        if (!direct && countActiveWirelessAccessPoints(grid) <= 0) {
-            throw new IllegalStateException("远程使用 ME 合成终端需要网络中至少有 1 个通电的无线访问点");
-        }
+        Object grid = requireGrid();
 
         ServerLevel level = activeLevel();
         ServerPlayer player = playerService.resolvePlayer(level);
@@ -1213,8 +1580,7 @@ public class Ae2BridgeAdapter {
     }
 
     public JsonObject encodePattern(JsonObject params) {
-        Object grid = resolveGrid();
-        if (grid == null) throw new IllegalStateException("未绑定 AE2 ME 网络");
+        Object grid = requireGrid();
         ServerLevel level = activeLevel();
         ServerPlayer player = playerService.resolvePlayer(level);
 
@@ -1602,8 +1968,7 @@ public class Ae2BridgeAdapter {
     }
 
     public JsonObject transferPattern(JsonObject params) {
-        Object grid = resolveGrid();
-        if (grid == null) throw new IllegalStateException("未绑定 AE2 ME 网络");
+        Object grid = requireGrid();
         ServerLevel level = activeLevel();
         ServerPlayer player = playerService.resolvePlayer(level);
 
@@ -1704,9 +2069,22 @@ public class Ae2BridgeAdapter {
         return out;
     }
 
+    private void authorizePriorityAccess(ServerLevel level, BlockPos pos, boolean isEdit) {
+        Object bound = requireGrid();
+        Object atPos = resolveGridAt(level, pos);
+        if (atPos != null && atPos != bound) {
+            throw new SecurityException("该方块不属于当前绑定的 ME 网络");
+        }
+        if (playerService.isLoggedIn() && chunksAdapter != null) {
+            String deny = chunksAdapter.checkBlockModifyPermission(level, pos, isEdit);
+            if (deny != null) throw new SecurityException(deny);
+        }
+    }
+
     public JsonObject priorityGet(JsonObject params) {
         BlockPos pos = readPriorityPos(params);
         if (pos == null) return priorityFailure("坐标参数无效");
+        authorizePriorityAccess(activeLevel(), pos, false);
         BlockEntity be = activeLevel().getBlockEntity(pos);
         if (be == null) return priorityFailure("该位置没有方块实体");
         try {
@@ -1742,6 +2120,7 @@ public class Ae2BridgeAdapter {
         }
         int clamped = (int) Math.max(PRIORITY_MIN, Math.min(PRIORITY_MAX, raw));
 
+        authorizePriorityAccess(activeLevel(), pos, true);
         BlockEntity be = activeLevel().getBlockEntity(pos);
         if (be == null) return priorityFailure("该位置没有方块实体");
         try {

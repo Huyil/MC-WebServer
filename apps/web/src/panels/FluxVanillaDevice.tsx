@@ -237,7 +237,9 @@ function FluxVanillaCard({
   onAction: (method: string, params: Record<string, unknown>) => Promise<void>;
 }) {
   useGameStore((s) => s.assetVersion);
-  const scale = useGameStore((s) => s.vanillaGuiScale);
+  const defaultScale = useGameStore((s) => s.vanillaGuiScale);
+  const ownScale = useGameStore((s) => s.vanillaWindowScales[winId]);
+  const scale = ownScale ?? defaultScale;
   const iconUrl = clientAssets.getGuiTextureUrl(FLUX_PANEL.icon);
   const frameUrl = clientAssets.getGuiTextureUrl(FLUX_PANEL.frame);
 
@@ -1989,6 +1991,7 @@ function FluxVanillaCard({
   return (
     <VanillaWindow
       windowId={winId}
+      theme="dark"
       x={x}
       y={y}
       zIndex={zIndex}

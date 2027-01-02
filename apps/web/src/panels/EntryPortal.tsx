@@ -3,6 +3,7 @@ import type { ServerProbeResult } from '@wmp/protocol';
 import { useGameStore } from '../store/gameStore';
 import { PlayerHeadAvatar } from '../components/PlayerHeadAvatar';
 import { ItemBadge } from '../components/ItemBadge';
+import { MicrosoftDeviceLogin } from '../components/MicrosoftDeviceLogin';
 import { getOrCreateGuestIdentity } from '../lib/guest';
 import { gatewayClient } from '../lib/ws-client';
 import { clientAssets } from '../lib/assets';
@@ -45,6 +46,8 @@ export function EntryPortal() {
   const authInfo = useGameStore((s) => s.authInfo);
   const handshake = useGameStore((s) => s.handshake);
   const connected = useGameStore((s) => s.connected);
+  const connectionState = useGameStore((s) => s.connectionState);
+  const reconnectNow = useGameStore((s) => s.reconnectNow);
   const assetVersion = useGameStore((s) => s.assetVersion);
   const fetchSavedAccounts = useGameStore((s) => s.fetchSavedAccounts);
   const fetchServerPresets = useGameStore((s) => s.fetchServerPresets);
@@ -62,6 +65,7 @@ export function EntryPortal() {
   const [selectedServer, setSelectedServer] = useState<string>(activeServer || 'mc.huyil.cn:7017');
   const [customList, setCustomList] = useState<CustomServerEntry[]>(() => loadCustomServers());
   const [showAddAccount, setShowAddAccount] = useState(false);
+  const [addAccountTab, setAddAccountTab] = useState<'yggdrasil' | 'microsoft'>('yggdrasil');
   const [showAddServer, setShowAddServer] = useState(false);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -189,7 +193,13 @@ export function EntryPortal() {
       ];
 
   const activeAccount = savedAccounts.find((a) => a.active || (authInfo?.loggedIn && authInfo.uuid === a.uuid));
-  const connLabel = connected ? (handshake?.mode === 'live' ? '已连接真服' : '预览模式') : '未连接网关';
+  const connLabel = connected
+    ? handshake?.mode === 'live'
+      ? '已连接真服'
+      : '预览模式'
+    : connectionState.attempt > 0
+      ? `离线 · 自动重连中 (第 ${connectionState.attempt} 次)`
+      : '正在连接服务器…';
 
   return (
     <div className="entry-portal">
@@ -208,7 +218,7 @@ export function EntryPortal() {
                 <span className="entry-tag">v{APP_VERSION}</span>
               </div>
               <div className="entry-sub">
-                选择皮肤站账号与后端 MC 服务器进入空岛世界 · 未登录将以临时访客进入，可在出生点领地内建造（{guest.guestName}）
+                选择皮肤站账号与后端 MC 服务器进入空岛世界 · 未登录将以访客进入，出生点编辑由服务器配置决定（{guest.guestName}）
               </div>
             </div>
           </div>
@@ -218,6 +228,16 @@ export function EntryPortal() {
             <div className={`entry-status-conn ${connected ? (handshake?.mode === 'live' ? 'live' : 'mock') : 'off'}`}>
               <span className="entry-dot" /> {connLabel}
               {handshake?.loaderVersion ? ` · ${handshake.loaderVersion}` : ''}
+              {!connected && (
+                <button
+                  type="button"
+                  className="mini-btn"
+                  style={{ marginLeft: 6, padding: '1px 6px', fontSize: 10.5 }}
+                  onClick={reconnectNow}
+                >
+                  立即重连
+                </button>
+              )}
             </div>
           </div>
         </header>
@@ -263,9 +283,24 @@ export function EntryPortal() {
                       <div className="entry-row-info">
                         <div className="entry-row-name">
                           {acc.name}
+                          <span
+                            style={{
+                              fontSize: 10.5,
+                              padding: '1px 5px',
+                              borderRadius: 4,
+                              marginLeft: 6,
+                              background: acc.provider === 'microsoft' ? 'rgba(34, 197, 94, 0.18)' : 'rgba(56, 189, 248, 0.16)',
+                              color: acc.provider === 'microsoft' ? '#86efac' : '#7dd3fc',
+                              border: acc.provider === 'microsoft' ? '1px solid rgba(34, 197, 94, 0.35)' : '1px solid rgba(56, 189, 248, 0.3)',
+                            }}
+                          >
+                            {acc.provider === 'microsoft' ? '微软正版' : '皮肤站'}
+                          </span>
                           {isActive && <span className="entry-active-tag">● 当前账号</span>}
                         </div>
-                        <div className="entry-row-sub">{acc.uuid.slice(0, 18)}…</div>
+                        <div className="entry-row-sub" title={acc.uuid}>
+                          {acc.uuid.slice(0, 18)}…
+                        </div>
                       </div>
                       <div className="entry-row-actions">
                         {!isActive && (
@@ -306,35 +341,72 @@ export function EntryPortal() {
             )}
 
             {showAddAccount && (
-              <form className="entry-form" onSubmit={(e) => void handleAddAccount(e)}>
-                <div className="entry-form-title">
-                  添加皮肤站账号（通过 {selectedServer} 绑定认证源验证）
-                </div>
-                <input
-                  className="text-input"
-                  placeholder="邮箱 / 用户名"
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  required
-                />
-                <input
-                  className="text-input"
-                  type="password"
-                  placeholder="密码"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  required
-                />
-                {loginErr && <div className="text-err" style={{ fontSize: 12 }}>{loginErr}</div>}
-                <div className="entry-form-actions">
-                  <button type="button" className="mini-btn" onClick={() => setShowAddAccount(false)}>
-                    取消
+              <div className="entry-form">
+                <div style={{ display: 'flex', gap: 6, marginBottom: 4 }}>
+                  <button
+                    type="button"
+                    className={`mini-btn ${addAccountTab === 'yggdrasil' ? 'accent' : ''}`}
+                    onClick={() => {
+                      setAddAccountTab('yggdrasil');
+                      setLoginErr(null);
+                    }}
+                  >
+                    皮肤站账号
                   </button>
-                  <button type="submit" className="mini-btn accent" disabled={loginBusy}>
-                    {loginBusy ? '验证中…' : '登录并保存'}
+                  <button
+                    type="button"
+                    className={`mini-btn ${addAccountTab === 'microsoft' ? 'accent' : ''}`}
+                    onClick={() => {
+                      setAddAccountTab('microsoft');
+                      setLoginErr(null);
+                    }}
+                  >
+                    微软正版（设备码）
                   </button>
                 </div>
-              </form>
+
+                {addAccountTab === 'yggdrasil' ? (
+                  <form style={{ display: 'flex', flexDirection: 'column', gap: 8 }} onSubmit={(e) => void handleAddAccount(e)}>
+                    <div className="entry-form-title">
+                      添加皮肤站账号（通过 {selectedServer} 绑定认证源验证）
+                    </div>
+                    <input
+                      className="text-input"
+                      placeholder="邮箱 / 用户名"
+                      value={username}
+                      onChange={(e) => setUsername(e.target.value)}
+                      required
+                    />
+                    <input
+                      className="text-input"
+                      type="password"
+                      placeholder="密码"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      required
+                    />
+                    {loginErr && <div className="text-err" style={{ fontSize: 12 }}>{loginErr}</div>}
+                    <div className="entry-form-actions">
+                      <button type="button" className="mini-btn" onClick={() => setShowAddAccount(false)}>
+                        取消
+                      </button>
+                      <button type="submit" className="mini-btn accent" disabled={loginBusy}>
+                        {loginBusy ? '验证中…' : '登录并保存'}
+                      </button>
+                    </div>
+                  </form>
+                ) : (
+                  <MicrosoftDeviceLogin
+                    compact
+                    serverAddress={selectedServer}
+                    onCancel={() => setShowAddAccount(false)}
+                    onSuccess={() => {
+                      setShowAddAccount(false);
+                      void fetchSavedAccounts();
+                    }}
+                  />
+                )}
+              </div>
             )}
           </section>
 

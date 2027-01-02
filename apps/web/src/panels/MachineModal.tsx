@@ -14,9 +14,10 @@ import {
 import { ItemBadge, formatCount } from '../components/ItemBadge';
 import { FloatingWindow } from '../components/FloatingWindow';
 import { CreateFilterPanel } from './CreateFilterModal';
-import { showItemTooltip, moveItemTooltip, hideItemTooltip } from '../components/ItemTooltip';
+import { showItemTooltip, showTextTooltip, moveItemTooltip, hideItemTooltip } from '../components/ItemTooltip';
 import { VanillaGui, type VanillaGuiBar, type VanillaGuiLabel, type VanillaGuiSlot } from '../components/VanillaGui';
 import { VanillaWindow } from '../components/VanillaWindow';
+import { MekMachineTools } from '../components/MekMachineTools';
 import { isMobileBrowser } from '../lib/mobile-input';
 import {
   buildMachineVanillaLayout,
@@ -169,176 +170,40 @@ function Ae2PriorityControl({
   );
 }
 
-const MEK_UPGRADE_LABEL: Record<string, string> = {
-  'mekanism:upgrade_speed': '速度',
-  'mekanism:upgrade_energy': '能量',
-  'mekanism:upgrade_chemical': '化学品',
-  'mekanism:upgrade_muffling': '降噪',
-  'mekanism:upgrade_anchor': '锚',
-  'mekanism:upgrade_filter': '过滤',
-  'mekanism:upgrade_stone_generator': '造石机',
-};
-
-/** Mekanism-style upgrade tab attached to the top-right edge of the machine GUI (mekanism:gui/upgrade.png). */
-function MekUpgradeTab({
-  winId,
-  machine,
-  width,
-  scale,
-}: {
-  winId: string;
-  machine: MachineMenuState;
-  width: number;
-  scale: number;
-}) {
-  useGameStore((s) => s.assetVersion);
-  const player = useGameStore((s) => s.player);
-  const transferMachine = useGameStore((s) => s.transferMachine);
-  const pushToast = useGameStore((s) => s.pushToast);
-  const [busy, setBusy] = useState(false);
-
-  const upgradeUrl = clientAssets.getGuiTextureUrl('mekanism:gui/upgrade.png');
-  const holderUrl = clientAssets.getGuiTextureUrl('mekanism:gui/holder_right.png');
-  const upgradeInfos = (machine.upgrades ?? []).filter((u) => u.supported);
-  const installedTotal = upgradeInfos.reduce((sum, u) => sum + u.count, 0);
-  const installable = player
-    ? upgradeInfos.reduce(
-        (sum, u) => sum + Math.min(player.inventory[u.id] ?? 0, Math.max(0, u.max - u.count)),
-        0,
-      )
-    : 0;
-  const installedText = upgradeInfos
-    .filter((u) => u.count > 0)
-    .map((u) => `${MEK_UPGRADE_LABEL[u.id] ?? u.id.replace('mekanism:upgrade_', '')} ${u.count}/${u.max}`)
-    .join('、');
-
-  const handleInstall = async (uninstall: boolean) => {
-    if (busy) return;
-    const st = useGameStore.getState();
-    const curMenu = st.openMachines.find((w) => w.id === winId)?.menu ?? machine;
-    const curPlayer = st.player;
-    const infos = (curMenu.upgrades ?? []).filter((u) => u.supported);
-    if (infos.length === 0) {
-      pushToast('info', '该机器没有升级槽位');
-      return;
-    }
-    if (!curPlayer) return;
-    setBusy(true);
-    try {
-      if (uninstall) {
-        const before = infos.reduce((sum, u) => sum + u.count, 0);
-        if (before <= 0) {
-          pushToast('info', '没有已安装的升级插件');
-          return;
-        }
-        for (const u of infos) {
-          if (u.count > 0) {
-            await transferMachine({ machineId: winId, direction: 'to_player', itemId: u.id, amount: u.count });
-          }
-        }
-        const afterMenu = useGameStore.getState().openMachines.find((w) => w.id === winId)?.menu ?? curMenu;
-        const after = (afterMenu.upgrades ?? [])
-          .filter((u) => u.supported)
-          .reduce((sum, u) => sum + u.count, 0);
-        const removed = Math.max(0, before - after);
-        if (removed > 0) pushToast('success', `已卸载 ${removed} 个升级插件`);
-        else pushToast('error', '升级插件未能卸载');
-      } else {
-        const plan = infos
-          .map((u) => ({
-            id: u.id,
-            amount: Math.min(curPlayer.inventory[u.id] ?? 0, Math.max(0, u.max - u.count)),
-          }))
-          .filter((p) => p.amount > 0);
-        if (plan.length === 0) {
-          pushToast('info', '背包中没有可安装的升级插件');
-          return;
-        }
-        const before = infos.reduce((sum, u) => sum + u.count, 0);
-        for (const step of plan) {
-          await transferMachine({ machineId: winId, direction: 'to_machine', itemId: step.id, amount: step.amount });
-        }
-        const afterMenu = useGameStore.getState().openMachines.find((w) => w.id === winId)?.menu ?? curMenu;
-        const after = (afterMenu.upgrades ?? [])
-          .filter((u) => u.supported)
-          .reduce((sum, u) => sum + u.count, 0);
-        const installed = Math.max(0, after - before);
-        if (installed > 0) pushToast('success', `已安装 ${installed} 个升级插件`);
-        else pushToast('error', '升级插件未能安装（已达上限或机器不支持）');
-      }
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <button
-      type="button"
-      className={`vg-upgrade-tab ${busy ? 'busy' : ''}`}
-      style={{
-        left: width * scale,
-        top: 6 * scale,
-        width: 26 * scale,
-        height: 26 * scale,
-        ...(holderUrl
-          ? {
-              borderStyle: 'solid',
-              borderWidth: 4 * scale,
-              borderImageSource: `url("${holderUrl}")`,
-              borderImageSlice: '4 fill',
-              borderImageWidth: `${4 * scale}px`,
-              borderImageRepeat: 'stretch',
-            }
-          : {}),
-      }}
-      title={[
-        '安装/升级插件',
-        upgradeInfos.length === 0
-          ? '该机器没有升级槽位'
-          : `已安装：${installedText || '无'}（共 ${installedTotal} 个）`,
-        `背包可安装升级：${installable} 个`,
-        '左键：安装背包中的升级插件；Shift+左键：卸载全部已安装升级',
-      ].join('\n')}
-      aria-label="安装/升级插件"
-      onClick={(e) => void handleInstall(e.shiftKey)}
-    >
-      {upgradeUrl && (
-        <img
-          className="vg-upgrade-icon"
-          src={upgradeUrl}
-          alt=""
-          draggable={false}
-          style={{ width: 18 * scale, height: 18 * scale, imageRendering: 'pixelated' }}
-        />
-      )}
-      {installable > 0 && (
-        <span className="vg-upgrade-badge" style={{ fontSize: Math.max(8, Math.round(6.5 * scale)) }}>
-          {installable > 99 ? '99+' : installable}
-        </span>
-      )}
-    </button>
-  );
-}
-
 function MachineFloatingItem({ win }: { win: OpenMachineWindow }) {
   const player = useGameStore((s) => s.player);
   const itemMap = useGameStore((s) => s.itemMap);
   const transferMachine = useGameStore((s) => s.transferMachine);
+  const machineAction = useGameStore((s) => s.machineAction);
   const updateMachineMenu = useGameStore((s) => s.updateMachineMenu);
   const closeMachine = useGameStore((s) => s.closeMachine);
   const uiRenderMode = useGameStore((s) => s.uiRenderMode);
-  const vanillaGuiScale = useGameStore((s) => s.vanillaGuiScale);
+  const defaultVanillaScale = useGameStore((s) => s.vanillaGuiScale);
+  const ownVanillaScale = useGameStore((s) => s.vanillaWindowScales[win.id]);
+  const vanillaGuiScale = ownVanillaScale ?? defaultVanillaScale;
   const { hoveredZone } = useItemDragState();
   // Filter slots embedded beside container slots for dual-purpose hosts such as the Create Basin.
   const embeddedFilter = useGameStore((s) => s.createFilterEmbedded[win.id] ?? null);
   const hasEmbeddedFilter = Boolean(embeddedFilter && embeddedFilter.kind === 'block');
+  const machine = win.menu;
 
   const [dragOverSlot, setDragOverSlot] = useState<number | null>(null);
   const [dragOverFluid, setDragOverFluid] = useState<number | null>(null);
   const [dragOverList, setDragOverList] = useState(false);
+  const [dumpBusy, setDumpBusy] = useState(false);
+  const canDumpChemicals = Boolean(machine.actions?.some((a) => a.id === 'dump_chemical'));
+  const hasChemicals = Boolean(machine.chemicals?.some((c) => c.amount > 0));
+  const handleDumpChemicals = async () => {
+    if (dumpBusy || !canDumpChemicals) return;
+    setDumpBusy(true);
+    try {
+      await machineAction({ machineId: win.id, action: 'dump_chemical' });
+    } finally {
+      setDumpBusy(false);
+    }
+  };
   const [filterQuery, setFilterQuery] = useState('');
   const mobileTouch = isMobileBrowser();
-  const machine = win.menu;
 
   useEffect(() => {
     const { x, y, z } = machine.pos;
@@ -586,12 +451,64 @@ function MachineFloatingItem({ win }: { win: OpenMachineWindow }) {
   const vanillaLayout = (() => {
     if (uiRenderMode !== 'vanilla') return null;
     if (isPureStorage) {
+      const count = Math.min(54, machine.slots.length);
+      const cols = Math.min(9, Math.max(1, count));
+      const rows = Math.max(1, Math.ceil(count / 9));
       const positions = new Map<number, { x: number; y: number }>();
       machine.slots.slice(0, 54).forEach((s, i) => {
         positions.set(s.index, { x: 7 + (i % 9) * 18, y: 17 + Math.floor(i / 9) * 18 });
       });
+      const isCreateStorage =
+        machine.blockId.startsWith('create:') || machine.blockId.startsWith('create_enchantment_industry:');
+      const isMekStorage =
+        machine.blockId.startsWith('mekanism:') || machine.blockId.startsWith('mekanismgenerators:');
+      if (isCreateStorage) {
+        return {
+          layout: {
+            width: Math.max(96, 14 + cols * 18),
+            height: 24 + rows * 18,
+            texture: null,
+            bgVariant: 'none' as const,
+            windowTheme: 'frameless' as const,
+            slotTexture: null,
+            titleColor: '#f8fafc',
+            titleShadow: true,
+            guiClassName: 'vg-theme-create',
+          },
+          positions,
+          bars: [] as VanillaGuiBar[],
+          labels: [] as VanillaGuiLabel[],
+          slotRoles: new Map<number, string>(),
+        };
+      }
+      if (isMekStorage) {
+        return {
+          layout: {
+            width: 176,
+            height: 24 + rows * 18,
+            texture: 'mekanism:gui/inner_screen.png',
+            textureSlice: 4,
+            bgVariant: 'dark' as const,
+            windowTheme: 'dark' as const,
+            slotTexture: MEK_SLOT_TEXTURE,
+            titleColor: '#e2e8f0',
+            titleShadow: true,
+            guiClassName: 'vg-theme-mek',
+          },
+          positions,
+          bars: [] as VanillaGuiBar[],
+          labels: [] as VanillaGuiLabel[],
+          slotRoles: new Map<number, string>(),
+        };
+      }
       return {
-        layout: { ...VANILLA_GENERIC_54, slotTexture: null },
+        layout: {
+          ...VANILLA_GENERIC_54,
+          slotTexture: null,
+          windowTheme: 'light' as const,
+          titleColor: '#404040',
+          titleShadow: false,
+        },
         positions,
         bars: [] as VanillaGuiBar[],
         labels: [] as VanillaGuiLabel[],
@@ -762,6 +679,7 @@ function MachineFloatingItem({ win }: { win: OpenMachineWindow }) {
     return (
       <VanillaWindow
         windowId={win.id}
+        theme={layout.windowTheme ?? 'dark'}
         x={win.x}
         y={win.y}
         zIndex={win.zIndex}
@@ -772,23 +690,60 @@ function MachineFloatingItem({ win }: { win: OpenMachineWindow }) {
       >
         <div style={embeddedFilterPanel ? { display: 'flex', alignItems: 'flex-start', gap: 8 } : undefined}>
         <VanillaGui
-          texture={layout.texture ?? null}
+          texture={layout.texture}
           textureRect={layout.textureRect}
           textureSlice={layout.textureSlice}
           bgRegions={layout.regions}
+          bgVariant={layout.bgVariant}
           slotTexture={layout.slotTexture}
+          className={layout.guiClassName}
           width={layout.width}
           height={layout.height}
           scale={scale}
           slots={machineSlots}
           bars={interactiveBars}
           labels={[
-            { x: 8, y: 6, text: labelOf(machine.blockId, machine.title), color: '#404040', shadow: false, size: 1 },
+            {
+              x: 8,
+              y: 6,
+              text: labelOf(machine.blockId, machine.title),
+              color: layout.titleColor ?? '#404040',
+              shadow: layout.titleShadow ?? false,
+              size: 1,
+            },
             ...labels,
           ]}
         >
+          {canDumpChemicals && (layout.buttons ?? []).filter((b) => b.id === 'dump_chemical').map((b) => {
+            const url = b.texture ? clientAssets.getGuiTextureUrl(b.texture) : null;
+            return (
+              <button
+                key={b.id}
+                type="button"
+                className="vg-machine-btn"
+                style={{
+                  left: b.x * scale,
+                  top: b.y * scale,
+                  width: b.w * scale,
+                  height: b.h * scale,
+                }}
+                aria-label={b.title ?? '清空化学品槽'}
+                disabled={dumpBusy || !hasChemicals}
+                onMouseEnter={(e) => showTextTooltip({ title: b.title ?? '清空化学品槽', lines: ['只清空储罐，不返还物品'], x: e.clientX, y: e.clientY })}
+                onMouseMove={(e) => moveItemTooltip(e.clientX, e.clientY)}
+                onMouseLeave={hideItemTooltip}
+                onClick={() => void handleDumpChemicals()}
+              >
+                {url ? (
+                  <img src={url} alt="" draggable={false} style={{ width: b.w * scale, height: b.h * scale, imageRendering: 'pixelated' }} />
+                ) : (
+                  <span style={{ fontSize: Math.max(7, 5.5 * scale) }}>清空</span>
+                )}
+              </button>
+            );
+          })}
           {showPriority && <Ae2PriorityControl pos={machine.pos} width={layout.width} scale={scale} />}
-          {isMek && <MekUpgradeTab winId={win.id} machine={machine} width={layout.width} scale={scale} />}
+          {isMek && <MekMachineTools winId={win.id} machine={machine} width={layout.width} height={layout.height} scale={scale} variant="overlay" />}
         </VanillaGui>
         {embeddedFilterPanel}
         </div>
@@ -816,6 +771,7 @@ function MachineFloatingItem({ win }: { win: OpenMachineWindow }) {
     >
       <div style={hasEmbeddedFilter ? { display: 'flex', flexWrap: 'wrap', alignItems: 'flex-start', gap: 12 } : undefined}>
         <div style={hasEmbeddedFilter ? { flex: '1 1 360px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 8 } : undefined}>
+      {isMek && <MekMachineTools winId={win.id} machine={machine} variant="inline" />}
       {hasMeters && (
         <div className="machine-meters" style={{ marginBottom: 8 }}>
           {machine.energy && (
@@ -862,8 +818,21 @@ function MachineFloatingItem({ win }: { win: OpenMachineWindow }) {
               <div key={`chem-${i}`} className="meter-card">
                 <div className="meter-head">
                   <span>⚗ 化学品 #{i + 1}: {labelOf(ch.id, ch.name)}</span>
-                  <span>
-                    {ch.amount} / {ch.capacity} mB
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <span>
+                      {ch.amount} / {ch.capacity} mB
+                    </span>
+                    {canDumpChemicals && (
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        disabled={dumpBusy || !hasChemicals}
+                        title="清空化学品储罐（不返还物品）"
+                        onClick={() => void handleDumpChemicals()}
+                      >
+                        {dumpBusy ? '清空中…' : '清空'}
+                      </button>
+                    )}
                   </span>
                 </div>
                 <div className="progress-track">

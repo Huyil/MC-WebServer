@@ -9,6 +9,8 @@ import {
   BACKGROUND_FPS_MAX,
   WORLD_RADIUS_STEPS,
   WORLD_RADIUS_DEFAULT,
+  DEFAULT_HOME_COMMAND,
+  normalizeHomeCommand,
   formatUltimineShape,
 } from '../store/gameStore';
 import { soundManager } from '../lib/sounds';
@@ -56,6 +58,9 @@ export function AccountMenu({ open, onOpenChange }: AccountMenuProps) {
   const setIconScale = useGameStore((s) => s.setIconScale);
   const uiScale = useGameStore((s) => s.uiScale);
   const setUiScale = useGameStore((s) => s.setUiScale);
+  const cameraFov = useGameStore((s) => s.cameraFov);
+  const setCameraFov = useGameStore((s) => s.setCameraFov);
+  const teleportToIsland = useGameStore((s) => s.teleportToIsland);
   const kineticFps = useGameStore((s) => s.kineticFps);
   const setKineticFps = useGameStore((s) => s.setKineticFps);
   const backgroundFps = useGameStore((s) => s.backgroundFps);
@@ -70,9 +75,12 @@ export function AccountMenu({ open, onOpenChange }: AccountMenuProps) {
   const setTeamsModalOpen = useGameStore((s) => s.setTeamsModalOpen);
   const keybindings = useGameStore((s) => s.keybindings);
   const keybindingsPanelOpen = useGameStore((s) => s.ui.keybindings);
+  const homeCommand = useGameStore((s) => s.homeCommand);
+  const setHomeCommand = useGameStore((s) => s.setHomeCommand);
 
   const [refreshing, setRefreshing] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
+  const [teleportingIsland, setTeleportingIsland] = useState(false);
   const [uiModePref, setUiModePref] = useState<UiModePreference>(() => getUiModePreference());
   const chooseUiMode = (mode: UiModePreference) => {
     if (mode === uiModePref) return;
@@ -224,6 +232,16 @@ export function AccountMenu({ open, onOpenChange }: AccountMenuProps) {
     }
   };
 
+  const handleTeleportIsland = async () => {
+    if (teleportingIsland) return;
+    setTeleportingIsland(true);
+    try {
+      await teleportToIsland();
+    } finally {
+      setTeleportingIsland(false);
+    }
+  };
+
   const openLogin = () => {
     onOpenChange(false);
     togglePanel('login');
@@ -289,7 +307,9 @@ export function AccountMenu({ open, onOpenChange }: AccountMenuProps) {
                   )}
                 </div>
                 <div className="account-card-sub" title={uuid ? `UUID: ${uuid}` : undefined}>
-                  {loggedIn ? `UUID ${shortUuid(uuid)}` : 'UUID —'}
+                  {loggedIn
+                    ? `${authInfo?.provider === 'microsoft' ? '微软正版' : '皮肤站'} · UUID ${shortUuid(uuid)}`
+                    : 'UUID —'}
                 </div>
                 <div className={`account-card-state ${loggedIn ? 'logged-in' : 'guest'}`}>
                   <span className="account-state-dot" />
@@ -330,6 +350,15 @@ export function AccountMenu({ open, onOpenChange }: AccountMenuProps) {
                   {loggingOut ? '退出中…' : '退出登录'}
                 </button>
               )}
+              <button
+                type="button"
+                className="menu-action island"
+                onClick={() => void handleTeleportIsland()}
+                disabled={teleportingIsland || !connected || !player}
+                title="主动把视角传送到岛屿（优先使用服务器保存的岛屿坐标，否则使用玩家当前位置）；平时连接不会自动传送"
+              >
+                {teleportingIsland ? '传送中…' : '传送到岛屿'}
+              </button>
             </div>
             <div className="account-menu-hint">从入口进入世界后若仍显示未登录，点「刷新登录」重新校验并恢复会话。</div>
           </section>
@@ -521,6 +550,31 @@ export function AccountMenu({ open, onOpenChange }: AccountMenuProps) {
                 disabled={uiScaleIdx >= UI_SCALE_STEPS.length - 1}
                 onClick={() => stepUiScale(1)}
                 aria-label="放大 UI"
+              >
+                +
+              </button>
+            </div>
+
+            <div className="icon-scale-row stepper-row" title="调整 3D 视野角度（30°–110°）。坐标、朝向、缩放和 FOV 会随本地视图一起保存并在下次启动恢复">
+              <span className="radius-label">视野 FOV</span>
+              <button
+                type="button"
+                className="scale-btn"
+                disabled={cameraFov <= 30}
+                onClick={() => setCameraFov(cameraFov - 1)}
+                aria-label="缩小视野角度"
+              >
+                −
+              </button>
+              <button type="button" className="scale-val" onClick={() => setCameraFov(48)} title="点击重置为默认 48°">
+                {cameraFov}°
+              </button>
+              <button
+                type="button"
+                className="scale-btn"
+                disabled={cameraFov >= 110}
+                onClick={() => setCameraFov(cameraFov + 1)}
+                aria-label="扩大视野角度"
               >
                 +
               </button>
@@ -718,8 +772,41 @@ export function AccountMenu({ open, onOpenChange }: AccountMenuProps) {
               <span className="mode-val">{panKeys || 'WASD'} 平移</span>
             </button>
 
+            <div
+              className="home-command-row"
+              title={`手机触控左下角「回家」按钮执行的快捷指令；按下先弹出确认浮窗，默认 ${DEFAULT_HOME_COMMAND}`}
+            >
+              <span className="radius-label">🏠 回家指令</span>
+              <input
+                type="text"
+                className="text-input home-command-input"
+                value={homeCommand}
+                placeholder={DEFAULT_HOME_COMMAND}
+                spellCheck={false}
+                autoCapitalize="off"
+                autoCorrect="off"
+                onChange={(e) => setHomeCommand(e.target.value)}
+                onBlur={() => setHomeCommand(normalizeHomeCommand(homeCommand))}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') e.currentTarget.blur();
+                }}
+                aria-label="手机回家快捷指令"
+              />
+              <button
+                type="button"
+                className="mini-btn"
+                onClick={() => setHomeCommand(DEFAULT_HOME_COMMAND)}
+                title={`恢复默认 ${DEFAULT_HOME_COMMAND}`}
+              >
+                默认
+              </button>
+            </div>
+            <div className="account-menu-hint menu-subhint">
+              手机触控「回家」小按钮会先弹出确认浮窗，确认后执行上方快捷指令（默认 {DEFAULT_HOME_COMMAND}；可改成 /spawn、/tpa 等）。
+            </div>
+
             <div className="camera-hint">
-              左键{player?.creative ? '破坏' : '长按挖掘'} · 右键使用/放置 · Shift+右键拖拽选朝向放置 · 中键吸取/拖拽平移 · Alt+中键旋转 · {panKeys || 'WASD'} 平移 · 1–9 热栏
+              左键{player?.creative ? '破坏' : '长按挖掘'} · 右键使用/放置 · Shift+右键拖拽选朝向放置 · Alt+右键指挥角色移动 · 中键旋转/吸取 · Ctrl+中键平移 · Shift+中键上下移动 · {panKeys || 'WASD'} 平移 · 1–9 热栏
             </div>
           </section>
         </div>

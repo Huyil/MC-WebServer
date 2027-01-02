@@ -137,10 +137,50 @@ function loadVolume(): number {
 export interface SoundPlayOptions {
   volume?: number;
   pitch?: number;
+  /** Random pitch jitter range (+/- half-range, default 0.16; pass 0 for exact pitch ticks). */
+  pitchJitter?: number;
+  /** Minimum ms between consecutive triggers of the same resolved event (prevents burst clipping). */
+  minIntervalMs?: number;
+  /** Max audible distance used for lowpass damping on positional one-shots (default 28). */
+  maxDistance?: number;
   /** Explicit stereo pan -1 (full left) .. 1 (full right); overrides position. */
   pan?: number;
   /** World position used to compute stereo pan relative to the camera/listener. */
   position?: { x: number; y: number; z: number };
+}
+
+export interface AmbientLoopTarget {
+  key: string;
+  eventId: string;
+  volume: number;
+  pitch?: number;
+  mode?: 'loop' | 'grain';
+  maxDistance?: number;
+  position: { x: number; y: number; z: number };
+}
+
+interface AmbientLoopVoice {
+  key: string;
+  eventId: string;
+  src: AudioBufferSourceNode;
+  filter: BiquadFilterNode | null;
+  gain: GainNode;
+  panner: StereoPannerNode | null;
+  stopping: boolean;
+}
+
+interface AmbientGrainVoice {
+  key: string;
+  eventId: string;
+  url: string;
+  buf: AudioBuffer;
+  targetGain: number;
+  pitch: number;
+  maxDistance: number;
+  position: { x: number; y: number; z: number };
+  timer: number | null;
+  stopping: boolean;
+  activeGains: Set<GainNode>;
 }
 
 export interface SoundVoiceDiagnostics {
@@ -160,13 +200,20 @@ export interface SoundVoiceDiagnostics {
 class SoundManager {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
-  private listener = { x: 0, y: 0, z: 0, rx: 1, rz: 0, valid: false };
+  private compressor: DynamicsCompressorNode | null = null;
+  private listener = { x: 0, y: 0, z: 0, rx: 1, rz: 0, fx: 0, fz: 1, hasForward: false, valid: false };
   private voiceCount = 0;
   private lastVoice: SoundVoiceDiagnostics | null = null;
   private pack: SoundPack | null = null;
   private bufferCache = new Map<string, Promise<AudioBuffer | null>>();
+  private loopBufferCache = new Map<string, AudioBuffer>();
   private decodeFailed = new Set<string>();
   private fallbackAudios = new Set<HTMLAudioElement>();
+  private ambientLoops = new Map<string, AmbientLoopVoice>();
+  private ambientGrains = new Map<string, AmbientGrainVoice>();
+  private ambientStarting = new Set<string>();
+  private lastPickedByEvent = new Map<string, string>();
+  private lastPlayedAtByEvent = new Map<string, number>();
   private loadingPromise: Promise<void> | null = null;
   private loadedVersion = '';
   private failedAt = 0;
@@ -239,7 +286,23 @@ class SoundManager {
           master.channelCountMode = 'explicit';
           master.channelInterpretation = 'speakers';
         } catch {}
-        master.connect(this.ctx.destination);
+        let outputTarget: AudioNode = this.ctx.destination;
+        if (typeof this.ctx.createDynamicsCompressor === 'function') {
+          try {
+            const comp = this.ctx.createDynamicsCompressor();
+            comp.threshold.value = -14;
+            comp.knee.value = 18;
+            comp.ratio.value = 4;
+            comp.attack.value = 0.008;
+            comp.release.value = 0.18;
+            comp.connect(this.ctx.destination);
+            this.compressor = comp;
+            outputTarget = comp;
+          } catch {
+            this.compressor = null;
+          }
+        }
+        master.connect(outputTarget);
         this.masterGain = master;
       } catch {
         return null;
@@ -248,13 +311,106 @@ class SoundManager {
     return this.ctx;
   }
 
-  /** Camera/listener pose used to pan positional sound effects (right vector in world XZ). */
-  setListener(pos: { x: number; y: number; z: number }, right: { x: number; z: number }): void {
-    this.listener = { x: pos.x, y: pos.y, z: pos.z, rx: right.x, rz: right.z, valid: true };
+  /** Camera/listener pose used to pan & filter positional sound effects (right & forward vectors in world XZ). */
+  setListener(
+    pos: { x: number; y: number; z: number },
+    right: { x: number; z: number },
+    forward?: { x: number; z: number },
+  ): void {
+    this.listener = {
+      x: pos.x,
+      y: pos.y,
+      z: pos.z,
+      rx: right.x,
+      rz: right.z,
+      fx: forward?.x ?? 0,
+      fz: forward?.z ?? 1,
+      hasForward: Boolean(forward),
+      valid: true,
+    };
   }
 
   clearListener(): void {
     this.listener.valid = false;
+  }
+
+  private computeSpatialFilterHz(pos: { x: number; y: number; z: number }, maxDistance = 26): number {
+    const l = this.listener;
+    if (!l.valid) return 16000;
+    const dx = pos.x - l.x;
+    const dy = pos.y - l.y;
+    const dz = pos.z - l.z;
+    const dist = Math.hypot(dx, dy, dz);
+    const t = Math.max(0, Math.min(1, dist / Math.max(1, maxDistance)));
+    // Smooth exponential air-absorption curve: 16 kHz up close -> 1.4 kHz at maxDistance
+    let hz = 16000 * Math.pow(1400 / 16000, t);
+    if (l.hasForward) {
+      const hLen = Math.hypot(dx, dz);
+      const fLen = Math.hypot(l.fx, l.fz);
+      if (hLen > 0.25 && fLen > 0.01) {
+        const dot = (dx * l.fx + dz * l.fz) / (hLen * fLen);
+        if (dot < 0) {
+          // Subtle behind-the-head warmth (up to 32% damping directly behind listener)
+          hz *= 1 - 0.32 * Math.min(1, -dot);
+        }
+      }
+    }
+    return Math.max(600, Math.min(18000, hz));
+  }
+
+  /**
+   * Builds a seamlessly loopable buffer by trimming near-silent edges and
+   * applying an equal-power cosine/sine overlap-add crossfade between tail and head.
+   */
+  private buildSeamlessLoopBuffer(ctx: AudioContext, url: string, src: AudioBuffer): AudioBuffer {
+    const cached = this.loopBufferCache.get(url);
+    if (cached) return cached;
+    const sr = src.sampleRate;
+    const total = src.length;
+    const channels = src.numberOfChannels;
+    if (total < Math.floor(sr * 0.2)) {
+      this.loopBufferCache.set(url, src);
+      return src;
+    }
+
+    // Trim near-silent leading/trailing edges while keeping at least 60% of the source
+    const ch0 = src.getChannelData(0);
+    const thresh = 0.002;
+    const maxTrim = Math.floor(total * 0.2);
+    let start = 0;
+    while (start < maxTrim && Math.abs(ch0[start]) < thresh) start++;
+    let end = total;
+    while (end > total - maxTrim && end > start + Math.floor(sr * 0.15) && Math.abs(ch0[end - 1]) < thresh) end--;
+    const trimmedLen = Math.max(Math.floor(sr * 0.15), end - start);
+    const xfade = Math.min(Math.floor(trimmedLen * 0.25), Math.floor(sr * 0.45));
+    const outLen = trimmedLen - xfade;
+    if (xfade < 16 || outLen < Math.floor(sr * 0.12)) {
+      this.loopBufferCache.set(url, src);
+      return src;
+    }
+
+    try {
+      const out = ctx.createBuffer(channels, outLen, sr);
+      for (let ch = 0; ch < channels; ch++) {
+        const sData = src.getChannelData(ch);
+        const oData = out.getChannelData(ch);
+        for (let i = 0; i < outLen; i++) {
+          if (i < xfade) {
+            const p = i / xfade;
+            const wIn = Math.sin(p * Math.PI * 0.5);
+            const wOut = Math.cos(p * Math.PI * 0.5);
+            oData[i] = sData[start + i] * wIn + sData[start + outLen + i] * wOut;
+          } else {
+            oData[i] = sData[start + i];
+          }
+        }
+      }
+      this.loopBufferCache.set(url, out);
+      return out;
+    } catch {
+      this.loopBufferCache.set(url, src);
+      return src;
+    }
   }
 
   private computePan(opts?: SoundPlayOptions): number {
@@ -290,6 +446,8 @@ class SoundManager {
       masterChannelInterpretation: this.masterGain?.channelInterpretation ?? '',
       masterConnected: Boolean(this.masterGain),
       voicesPlayed: this.voiceCount,
+      ambientLoopCount: this.ambientLoops.size + this.ambientGrains.size,
+      compressor: Boolean(this.compressor),
       lastVoice: this.lastVoice,
       listener: { ...this.listener },
     };
@@ -342,6 +500,287 @@ class SoundManager {
     this.enabled = v;
     try { localStorage.setItem('wmp_sound_enabled_v2', v ? '1' : '0'); } catch {}
     if (v) this.attachGestureUnlockers();
+    else this.stopAllAmbientLoops();
+  }
+
+  stopAllAmbientLoops(): void {
+    for (const voice of this.ambientLoops.values()) {
+      try {
+        voice.src.stop();
+      } catch {}
+      try {
+        voice.src.disconnect();
+        voice.filter?.disconnect();
+        voice.gain.disconnect();
+        voice.panner?.disconnect();
+      } catch {}
+    }
+    this.ambientLoops.clear();
+    for (const gv of this.ambientGrains.values()) {
+      gv.stopping = true;
+      if (gv.timer !== null) {
+        window.clearTimeout(gv.timer);
+        gv.timer = null;
+      }
+      for (const g of gv.activeGains) {
+        try {
+          g.gain.cancelScheduledValues(this.ctx?.currentTime ?? 0);
+          g.gain.value = 0;
+        } catch {}
+      }
+      gv.activeGains.clear();
+    }
+    this.ambientGrains.clear();
+    this.ambientStarting.clear();
+  }
+
+  private scheduleGrain(gv: AmbientGrainVoice): void {
+    if (gv.stopping || !this.enabled || this.volume <= 0) return;
+    const ctx = this.ctx;
+    if (!ctx || ctx.state !== 'running') {
+      gv.timer = window.setTimeout(() => this.scheduleGrain(gv), 250);
+      return;
+    }
+    const jitter = 0.94 + Math.random() * 0.12;
+    const rate = Math.max(0.5, Math.min(2, gv.pitch * jitter));
+    const grainGainVal = Math.max(0, Math.min(1, gv.targetGain * (0.85 + Math.random() * 0.23)));
+    const pan = this.computePan({ position: gv.position });
+    const hz = this.computeSpatialFilterHz(gv.position, gv.maxDistance);
+    const dur = Math.max(0.12, gv.buf.duration / rate);
+
+    if (grainGainVal > 0.004) {
+      try {
+        const src = ctx.createBufferSource();
+        src.buffer = gv.buf;
+        src.playbackRate.value = rate;
+        const filter = typeof ctx.createBiquadFilter === 'function' ? ctx.createBiquadFilter() : null;
+        if (filter) {
+          filter.type = 'lowpass';
+          filter.frequency.value = hz;
+        }
+        const gain = ctx.createGain();
+        const t0 = ctx.currentTime;
+        const fade = Math.min(0.14, dur * 0.22);
+        gain.gain.setValueAtTime(0, t0);
+        gain.gain.linearRampToValueAtTime(grainGainVal, t0 + fade);
+        gain.gain.setValueAtTime(grainGainVal, Math.max(t0 + fade, t0 + dur - fade));
+        gain.gain.linearRampToValueAtTime(0, t0 + dur);
+        gv.activeGains.add(gain);
+
+        let node: AudioNode = src;
+        if (filter) {
+          node.connect(filter);
+          node = filter;
+        }
+        node.connect(gain);
+        const out: AudioNode = this.masterGain ?? ctx.destination;
+        let panner: StereoPannerNode | null = null;
+        if (typeof ctx.createStereoPanner === 'function') {
+          try {
+            panner = ctx.createStereoPanner();
+            panner.pan.value = pan;
+            gain.connect(panner);
+            panner.connect(out);
+          } catch {
+            panner = null;
+          }
+        }
+        if (!panner) gain.connect(out);
+        src.onended = () => {
+          gv.activeGains.delete(gain);
+          try {
+            src.disconnect();
+            filter?.disconnect();
+            gain.disconnect();
+            panner?.disconnect();
+          } catch {}
+        };
+        src.start(t0);
+      } catch {}
+    }
+
+    const nextMs = Math.max(90, Math.round(dur * 1000 * (0.62 + Math.random() * 0.33)));
+    gv.timer = window.setTimeout(() => this.scheduleGrain(gv), nextMs);
+  }
+
+  syncAmbientLoops(targets: AmbientLoopTarget[]): void {
+    const hidden = typeof document !== 'undefined' && document.hidden;
+    const active = this.enabled && this.volume > 0 && !hidden;
+    const ctx = this.ctx;
+    const pack = this.pack;
+    const want = new Map<string, AmbientLoopTarget>();
+    if (active) {
+      for (const t of targets.slice(0, 4)) want.set(t.key, t);
+    }
+
+    // Fade out and dispose continuous loops no longer wanted
+    for (const [key, voice] of this.ambientLoops) {
+      const target = want.get(key);
+      if (!target || (target.mode ?? 'loop') !== 'loop' || target.eventId !== voice.eventId) {
+        this.ambientLoops.delete(key);
+        if (!voice.stopping) {
+          voice.stopping = true;
+          try {
+            if (ctx) {
+              const now = ctx.currentTime;
+              voice.gain.gain.cancelScheduledValues(now);
+              voice.gain.gain.setTargetAtTime(0, now, 0.07);
+              window.setTimeout(() => {
+                try {
+                  voice.src.stop();
+                } catch {}
+                try {
+                  voice.src.disconnect();
+                  voice.filter?.disconnect();
+                  voice.gain.disconnect();
+                  voice.panner?.disconnect();
+                } catch {}
+              }, 260);
+            } else {
+              voice.src.stop();
+            }
+          } catch {}
+        }
+      }
+    }
+
+    // Stop grain emitters no longer wanted
+    for (const [key, gv] of this.ambientGrains) {
+      const target = want.get(key);
+      if (!target || (target.mode ?? 'loop') !== 'grain' || target.eventId !== gv.eventId) {
+        this.ambientGrains.delete(key);
+        gv.stopping = true;
+        if (gv.timer !== null) {
+          window.clearTimeout(gv.timer);
+          gv.timer = null;
+        }
+        if (ctx) {
+          const now = ctx.currentTime;
+          for (const g of gv.activeGains) {
+            try {
+              g.gain.cancelScheduledValues(now);
+              g.gain.setTargetAtTime(0, now, 0.06);
+            } catch {}
+          }
+        }
+      }
+    }
+
+    if (!active || !ctx || ctx.state !== 'running' || !pack) return;
+    const now = ctx.currentTime;
+
+    for (const [key, target] of want) {
+      const targetGain = Math.max(0, Math.min(1, target.volume * this.volume));
+      const pitch = Math.max(0.5, Math.min(2, target.pitch ?? 1));
+      const maxDist = target.maxDistance ?? 26;
+      const pan = this.computePan({ position: target.position });
+      const hz = this.computeSpatialFilterHz(target.position, maxDist);
+      const mode = target.mode ?? 'loop';
+
+      if (mode === 'grain') {
+        const existingGrain = this.ambientGrains.get(key);
+        if (existingGrain) {
+          existingGrain.targetGain = targetGain;
+          existingGrain.pitch = pitch;
+          existingGrain.maxDistance = maxDist;
+          existingGrain.position = target.position;
+          continue;
+        }
+      } else {
+        const existing = this.ambientLoops.get(key);
+        if (existing) {
+          try {
+            existing.gain.gain.setTargetAtTime(targetGain, now, 0.08);
+            existing.src.playbackRate.setTargetAtTime(pitch, now, 0.08);
+            existing.panner?.pan.setTargetAtTime(pan, now, 0.08);
+            existing.filter?.frequency.setTargetAtTime(hz, now, 0.08);
+          } catch {}
+          continue;
+        }
+      }
+
+      if (this.ambientStarting.has(key) || targetGain <= 0.005) continue;
+      const resolvedId = this.resolveEvent(target.eventId, pack.events);
+      if (!resolvedId) continue;
+      const list = pack.events[resolvedId];
+      const pick = list?.[Math.floor(Math.random() * list.length)];
+      if (!pick) continue;
+      const url = pack.urlFor(pick);
+      this.ambientStarting.add(key);
+      void this.fetchBuffer(url).then((buf) => {
+        this.ambientStarting.delete(key);
+        if (!buf || !this.enabled || this.volume <= 0) return;
+        const c = this.ctx;
+        if (!c || c.state !== 'running') return;
+        if (mode === 'grain') {
+          if (this.ambientGrains.has(key)) return;
+          const gv: AmbientGrainVoice = {
+            key,
+            eventId: target.eventId,
+            url,
+            buf,
+            targetGain,
+            pitch,
+            maxDistance: maxDist,
+            position: target.position,
+            timer: null,
+            stopping: false,
+            activeGains: new Set(),
+          };
+          this.ambientGrains.set(key, gv);
+          this.scheduleGrain(gv);
+          return;
+        }
+        if (this.ambientLoops.has(key)) return;
+        try {
+          const seamless = this.buildSeamlessLoopBuffer(c, url, buf);
+          const src = c.createBufferSource();
+          src.buffer = seamless;
+          src.loop = true;
+          src.playbackRate.value = pitch;
+          const filter = typeof c.createBiquadFilter === 'function' ? c.createBiquadFilter() : null;
+          if (filter) {
+            filter.type = 'lowpass';
+            filter.frequency.value = hz;
+          }
+          const gain = c.createGain();
+          const t0 = c.currentTime;
+          gain.gain.setValueAtTime(0, t0);
+          gain.gain.setTargetAtTime(targetGain, t0, 0.12);
+          let node: AudioNode = src;
+          if (filter) {
+            node.connect(filter);
+            node = filter;
+          }
+          node.connect(gain);
+          const out: AudioNode = this.masterGain ?? c.destination;
+          let panner: StereoPannerNode | null = null;
+          if (typeof c.createStereoPanner === 'function') {
+            try {
+              panner = c.createStereoPanner();
+              panner.pan.value = pan;
+              gain.connect(panner);
+              panner.connect(out);
+            } catch {
+              panner = null;
+            }
+          }
+          if (!panner) gain.connect(out);
+          // Start at a random phase so multiple loops never pulse in lockstep
+          const offset = seamless.duration > 0.2 ? Math.random() * seamless.duration : 0;
+          src.start(0, offset);
+          this.ambientLoops.set(key, {
+            key,
+            eventId: target.eventId,
+            src,
+            filter,
+            gain,
+            panner,
+            stopping: false,
+          });
+        } catch {}
+      });
+    }
   }
 
   setVolume(v: number): void {
@@ -426,6 +865,7 @@ class SoundManager {
     this.failedAt = 0;
     this.failedVersion = '';
     this.bufferCache.clear();
+    this.loopBufferCache.clear();
     this.decodeFailed.clear();
     this.setStatus({
       status: 'ready',
@@ -496,14 +936,39 @@ class SoundManager {
     if (!this.enabled || this.volume <= 0 || !pack) return;
     const resolvedId = this.resolveEvent(eventId, pack.events);
     if (!resolvedId) return;
+
+    // Per-event cooldown avoids phase-cancelling bursts when multiple machines/blocks fire on the same tick
+    const minInterval =
+      typeof opts?.minIntervalMs === 'number'
+        ? opts.minIntervalMs
+        : opts?.position && !resolvedId.startsWith('minecraft:ui.')
+          ? 45
+          : 0;
+    if (minInterval > 0) {
+      const nowMs = performance.now();
+      const prevMs = this.lastPlayedAtByEvent.get(resolvedId) ?? -Infinity;
+      if (nowMs - prevMs < minInterval) return;
+      this.lastPlayedAtByEvent.set(resolvedId, nowMs);
+    }
+
     const list = pack.events[resolvedId];
     if (!list || list.length === 0) return;
-    const pick = list[Math.floor(Math.random() * list.length)];
+    let pick: string | undefined;
+    if (list.length === 1) {
+      pick = list[0];
+    } else {
+      const last = this.lastPickedByEvent.get(resolvedId);
+      const candidates = last ? list.filter((x) => x !== last) : list;
+      const pool = candidates.length > 0 ? candidates : list;
+      pick = pool[Math.floor(Math.random() * pool.length)];
+    }
     if (!pick) return;
+    this.lastPickedByEvent.set(resolvedId, pick);
     const url = pack.urlFor(pick);
     const gainVal = Math.max(0, Math.min(1, this.volume * (opts?.volume ?? 1)));
     if (gainVal <= 0) return;
-    const jitter = (Math.random() - 0.5) * 0.16;
+    const jitterRange = typeof opts?.pitchJitter === 'number' ? opts.pitchJitter : 0.16;
+    const jitter = jitterRange > 0 ? (Math.random() - 0.5) * jitterRange : 0;
     const rate = Math.max(0.5, Math.min(2, (opts?.pitch ?? 1) + jitter));
     const pan = this.computePan(opts);
 
@@ -517,9 +982,28 @@ class SoundManager {
             const src = ctx.createBufferSource();
             src.buffer = buf;
             src.playbackRate.value = rate;
+            let node: AudioNode = src;
+            if (opts?.position && typeof ctx.createBiquadFilter === 'function') {
+              const dist = this.listener.valid
+                ? Math.hypot(
+                    opts.position.x - this.listener.x,
+                    opts.position.y - this.listener.y,
+                    opts.position.z - this.listener.z,
+                  )
+                : 0;
+              if (dist > 4) {
+                try {
+                  const filter = ctx.createBiquadFilter();
+                  filter.type = 'lowpass';
+                  filter.frequency.value = this.computeSpatialFilterHz(opts.position, opts.maxDistance ?? 28);
+                  node.connect(filter);
+                  node = filter;
+                } catch {}
+              }
+            }
             const gain = ctx.createGain();
             gain.gain.value = gainVal;
-            src.connect(gain);
+            node.connect(gain);
             const out: AudioNode = this.masterGain ?? ctx.destination;
             let panned = false;
             if (typeof ctx.createStereoPanner === 'function') {
@@ -587,27 +1071,43 @@ class SoundManager {
     } catch {}
   }
 
-  playBlockSound(blockId: string, kind: 'break' | 'place' | 'hit', opts?: { position?: { x: number; y: number; z: number } }): void {
+  private classifyMaterial(blockId: string): string {
     const id = blockId.toLowerCase();
-    let mat = 'stone';
     if (id.includes('grass') || id.includes('dirt') || id.includes('leaves') || id.includes('sapling') || id.includes('flower') || id.includes('fern') || id.includes('peony')) {
-      mat = 'grass';
-    } else if (id.includes('oak') || id.includes('spruce') || id.includes('birch') || id.includes('wood') || id.includes('log') || id.includes('planks') || id.includes('chest') || id.includes('crafting_table') || id.includes('door')) {
-      mat = 'wood';
-    } else if (id.includes('glass') || id.includes('ice')) {
-      mat = 'glass';
-    } else if (id.includes('sand') || id.includes('dust')) {
-      mat = 'sand';
-    } else if (id.includes('gravel')) {
-      mat = 'gravel';
-    } else if (id.includes('wool') || id.includes('carpet')) {
-      mat = 'wool';
-    } else if (id.includes('iron') || id.includes('gold') || id.includes('copper') || id.includes('metal') || id.includes('mekanism') || id.includes('ae2')) {
-      mat = 'metal';
+      return 'grass';
     }
+    if (id.includes('oak') || id.includes('spruce') || id.includes('birch') || id.includes('wood') || id.includes('log') || id.includes('planks') || id.includes('chest') || id.includes('crafting_table') || id.includes('door')) {
+      return 'wood';
+    }
+    if (id.includes('glass') || id.includes('ice')) return 'glass';
+    if (id.includes('sand') || id.includes('dust')) return 'sand';
+    if (id.includes('gravel')) return 'gravel';
+    if (id.includes('wool') || id.includes('carpet')) return 'wool';
+    if (id.includes('iron') || id.includes('gold') || id.includes('copper') || id.includes('metal') || id.includes('mekanism') || id.includes('ae2')) {
+      return 'metal';
+    }
+    return 'stone';
+  }
+
+  playBlockSound(blockId: string, kind: 'break' | 'place' | 'hit', opts?: { position?: { x: number; y: number; z: number } }): void {
+    const mat = this.classifyMaterial(blockId);
     // resolveEvent() falls back through glass/metal aliases and stone when a material variant is missing.
     this.playEvent(`minecraft:block.${mat}.${kind}`, {
       volume: kind === 'hit' ? 0.35 : 0.72,
+      ...(opts?.position ? { position: opts.position } : {}),
+    });
+  }
+
+  playFootstepSound(
+    blockId: string,
+    opts?: { position?: { x: number; y: number; z: number }; volume?: number; pitch?: number },
+  ): void {
+    const mat = this.classifyMaterial(blockId);
+    this.playEvent(`minecraft:block.${mat}.hit`, {
+      volume: opts?.volume ?? 0.22,
+      pitch: opts?.pitch ?? 0.92,
+      pitchJitter: 0.14,
+      minIntervalMs: 140,
       ...(opts?.position ? { position: opts.position } : {}),
     });
   }

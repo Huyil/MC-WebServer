@@ -21,6 +21,8 @@ import type {
   ItemDef,
   JadeInspectResult,
   MachineMenuState,
+  PlayerControlMode,
+  PlayerControlState,
   PlayerState,
   QuestBookData,
   QuestCheckmarkParams,
@@ -446,6 +448,39 @@ export class PreviewMockBridge {
   private readonly questBook: QuestBookData;
   private entitySeq = 1000;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
+  private controlTimer: ReturnType<typeof setInterval> | null = null;
+  private savedCameraView: { x: number; y: number; z: number; yaw: number; pitch: number; radius: number; fov: number; dimension: string } | null = null;
+  private readonly mockControl: {
+    controlling: boolean;
+    mode: PlayerControlMode;
+    yaw: number;
+    pitch: number;
+    forward: number;
+    strafe: number;
+    jump: boolean;
+    sneak: boolean;
+    sprint: boolean;
+    seq: number;
+    target: { x: number; y: number; z: number } | null;
+    moving: boolean;
+    lastTickAt: number;
+    lastPlayersSig: string;
+  } = {
+    controlling: false,
+    mode: 'off',
+    yaw: 0,
+    pitch: 0,
+    forward: 0,
+    strafe: 0,
+    jump: false,
+    sneak: false,
+    sprint: false,
+    seq: 0,
+    target: null,
+    moving: false,
+    lastTickAt: 0,
+    lastPlayersSig: '',
+  };
 
   constructor(
     private readonly config: GatewayConfig,
@@ -461,6 +496,9 @@ export class PreviewMockBridge {
       onlineInGame: false,
       loggedIn: true,
       creative: false,
+      executionMode: 'shadow',
+      controlling: false,
+      controlMode: 'off',
       mode: 'place',
       selectedHotbar: 0,
       hotbar: [
@@ -526,12 +564,123 @@ export class PreviewMockBridge {
     this.questBook = this.buildStarterQuests();
     this.recomputeQuestProgress();
     this.startLoop();
+    this.controlTimer = setInterval(() => this.tickMockControl(), 50);
   }
 
   stop(): void {
     if (this.tickTimer) {
       clearInterval(this.tickTimer);
       this.tickTimer = null;
+    }
+    if (this.controlTimer) {
+      clearInterval(this.controlTimer);
+      this.controlTimer = null;
+    }
+  }
+
+  /** Offline-preview only: simple planar movement so the entity-control UI can be tried without a live server. */
+  private tickMockControl(): void {
+    const ctrl = this.mockControl;
+    const now = Date.now();
+    const dt = Math.max(0.001, Math.min(0.1, (now - (ctrl.lastTickAt || now)) / 1000));
+    ctrl.lastTickAt = now;
+    let arrived = false;
+    if (ctrl.controlling) {
+      let dx = 0;
+      let dz = 0;
+      if (ctrl.mode === 'firstPerson') {
+        const yawRad = (ctrl.yaw * Math.PI) / 180;
+        const sin = Math.sin(yawRad);
+        const cos = Math.cos(yawRad);
+        let forward = Math.max(-1, Math.min(1, ctrl.forward));
+        let strafe = Math.max(-1, Math.min(1, ctrl.strafe));
+        const len = Math.hypot(forward, strafe);
+        if (len > 1) {
+          forward /= len;
+          strafe /= len;
+        }
+        dx = -sin * forward - cos * strafe;
+        dz = cos * forward - sin * strafe;
+        const speed = ctrl.sneak ? 1.3 : ctrl.sprint && forward > 0.1 ? 5.612 : 4.317;
+        this.player.position.x = Math.round((this.player.position.x + dx * speed * dt) * 1000) / 1000;
+        this.player.position.z = Math.round((this.player.position.z + dz * speed * dt) * 1000) / 1000;
+      } else if (ctrl.mode === 'follow' && ctrl.moving && ctrl.target) {
+        const tx = ctrl.target.x + 0.5 - this.player.position.x;
+        const tz = ctrl.target.z + 0.5 - this.player.position.z;
+        const dist = Math.hypot(tx, tz);
+        if (dist <= 0.25) {
+          ctrl.moving = false;
+          ctrl.target = null;
+          arrived = true;
+        } else {
+          const step = Math.min(dist, 4.317 * dt);
+          this.player.position.x = Math.round((this.player.position.x + (tx / dist) * step) * 1000) / 1000;
+          this.player.position.z = Math.round((this.player.position.z + (tz / dist) * step) * 1000) / 1000;
+          ctrl.yaw = Math.round(((Math.atan2(-tx, tz) * 180) / Math.PI) * 10) / 10;
+        }
+      }
+      this.player.controlling = true;
+      this.player.controlMode = ctrl.mode;
+      const state: PlayerControlState = {
+        controlling: true,
+        mode: ctrl.mode,
+        uuid: this.player.uuid,
+        x: this.player.position.x,
+        y: this.player.position.y,
+        z: this.player.position.z,
+        yaw: ctrl.mode === 'follow' ? ctrl.yaw : Math.round(ctrl.yaw * 100) / 100,
+        pitch: ctrl.pitch,
+        dimension: this.player.dimension,
+        moving: ctrl.moving,
+        seq: ctrl.seq,
+        onGround: true,
+        ...(arrived ? { arrived: true } : {}),
+      };
+      this.emit('player.moved', state);
+      if (arrived) {
+        // One-shot RTS command finished: return to idle like the real bridge does.
+        ctrl.controlling = false;
+        ctrl.mode = 'off';
+        ctrl.moving = false;
+        ctrl.target = null;
+        this.player.controlling = false;
+        this.player.controlMode = 'off';
+        this.emit('player.moved', {
+          controlling: false,
+          mode: 'off',
+          uuid: this.player.uuid,
+          x: this.player.position.x,
+          y: this.player.position.y,
+          z: this.player.position.z,
+          yaw: ctrl.yaw,
+          pitch: ctrl.pitch,
+          dimension: this.player.dimension,
+          moving: false,
+          seq: ctrl.seq,
+        } satisfies PlayerControlState);
+      }
+    }
+    const avatar = {
+      uuid: this.player.uuid,
+      name: this.player.name,
+      x: this.player.position.x,
+      y: this.player.position.y,
+      z: this.player.position.z,
+      yaw: Math.round(ctrl.yaw * 10) / 10,
+      bodyYaw: Math.round(ctrl.yaw * 10) / 10,
+      headYaw: Math.round(ctrl.yaw * 10) / 10,
+      pitch: Math.round(ctrl.pitch * 10) / 10,
+      dimension: this.player.dimension,
+      heldItem: this.player.hotbar[this.player.selectedHotbar] ?? null,
+      sneaking: ctrl.controlling && ctrl.mode === 'firstPerson' && ctrl.sneak,
+      sprinting: ctrl.controlling && ctrl.mode === 'follow' && ctrl.moving,
+      elytraFlying: false,
+      swinging: false,
+    };
+    const sig = JSON.stringify(avatar);
+    if (ctrl.controlling || sig !== ctrl.lastPlayersSig) {
+      ctrl.lastPlayersSig = sig;
+      this.emit('world.players', [avatar]);
     }
   }
 
@@ -1357,8 +1506,21 @@ export class PreviewMockBridge {
       case 'world.ultimineCycleShape':
         return { available: true, shape: 'shapeless' };
 
-      case 'world.cameraSync':
+      case 'world.cameraSync': {
+        const p = params as Record<string, unknown>;
+        const x = Number(p.x), y = Number(p.y), z = Number(p.z);
+        if ([x, y, z].every(Number.isFinite)) {
+          this.savedCameraView = {
+            x, y, z,
+            yaw: Number.isFinite(Number(p.yaw)) ? Number(p.yaw) : 0,
+            pitch: Number.isFinite(Number(p.pitch)) ? Number(p.pitch) : 0,
+            radius: Number.isFinite(Number(p.radius)) ? Number(p.radius) : 28,
+            fov: Number.isFinite(Number(p.fov)) ? Number(p.fov) : 48,
+            dimension: typeof p.dimension === 'string' ? p.dimension : this.player.dimension,
+          };
+        }
         return { ok: true };
+      }
 
       case 'world.pickup': {
         const p = params as WorldPickupParams;
@@ -1657,6 +1819,133 @@ export class PreviewMockBridge {
 
       case 'player.state':
         return this.player;
+
+      case 'player.control': {
+        const action = String(params.action ?? 'enter');
+        const ctrl = this.mockControl;
+        if (action === 'exit') {
+          ctrl.controlling = false;
+          ctrl.mode = 'off';
+          ctrl.moving = false;
+          ctrl.target = null;
+          ctrl.forward = 0;
+          ctrl.strafe = 0;
+          ctrl.jump = false;
+          ctrl.sneak = false;
+          ctrl.sprint = false;
+          this.player.controlling = false;
+          this.player.controlMode = 'off';
+          this.emit('player.moved', {
+            controlling: false,
+            mode: 'off',
+            uuid: this.player.uuid,
+            x: this.player.position.x,
+            y: this.player.position.y,
+            z: this.player.position.z,
+            yaw: ctrl.yaw,
+            pitch: ctrl.pitch,
+            dimension: this.player.dimension,
+            moving: false,
+            seq: ctrl.seq,
+          } satisfies PlayerControlState);
+          return { ok: true, controlling: false, mode: 'off' };
+        }
+        if (!this.player.loggedIn) throw new Error('请先登录账号再控制角色');
+        ctrl.mode = params.mode === 'firstPerson' ? 'firstPerson' : 'follow';
+        ctrl.controlling = true;
+        ctrl.moving = false;
+        ctrl.target = null;
+        ctrl.forward = 0;
+        ctrl.strafe = 0;
+        ctrl.jump = false;
+        ctrl.sneak = false;
+        ctrl.sprint = false;
+        ctrl.seq = 0;
+        if (typeof params.yaw === 'number' && Number.isFinite(params.yaw)) ctrl.yaw = params.yaw;
+        if (typeof params.pitch === 'number' && Number.isFinite(params.pitch)) ctrl.pitch = params.pitch;
+        this.player.controlling = true;
+        this.player.controlMode = ctrl.mode;
+        this.emit('player.moved', {
+          controlling: true,
+          mode: ctrl.mode,
+          uuid: this.player.uuid,
+          x: this.player.position.x,
+          y: this.player.position.y,
+          z: this.player.position.z,
+          yaw: ctrl.yaw,
+          pitch: ctrl.pitch,
+          dimension: this.player.dimension,
+          moving: false,
+          seq: ctrl.seq,
+          onGround: true,
+        } satisfies PlayerControlState);
+        return { ok: true, controlling: true, mode: ctrl.mode };
+      }
+
+      case 'player.moveTo': {
+        const ctrl = this.mockControl;
+        if (!this.player.loggedIn) throw new Error('请先登录账号再指挥角色移动');
+        if (ctrl.controlling && ctrl.mode === 'firstPerson') throw new Error('第一视角下请使用 WASD 移动');
+        const tx = Number(params.x ?? this.player.position.x);
+        const ty = Number(params.y ?? this.player.position.y);
+        const tz = Number(params.z ?? this.player.position.z);
+        const dist = Math.hypot(tx - this.player.position.x, tz - this.player.position.z);
+        if (dist > 128) return { ok: false, message: '无法到达该位置（超出 128 格范围）' };
+        if (dist < 0.05) return { ok: true, pathLength: 0, arrived: true, message: '已在该位置' };
+        if (!ctrl.controlling) {
+          ctrl.controlling = true;
+          ctrl.mode = 'follow';
+          ctrl.forward = 0;
+          ctrl.strafe = 0;
+          ctrl.jump = false;
+          ctrl.sneak = false;
+          ctrl.sprint = false;
+          this.player.controlling = true;
+          this.player.controlMode = 'follow';
+        }
+        ctrl.target = { x: tx, y: ty, z: tz };
+        ctrl.moving = true;
+        return { ok: true, pathLength: Math.ceil(dist), arrived: false };
+      }
+
+      case 'player.stopMove': {
+        const ctrl = this.mockControl;
+        if (!ctrl.controlling || ctrl.mode !== 'follow') return { ok: true, stopped: false };
+        ctrl.controlling = false;
+        ctrl.mode = 'off';
+        ctrl.moving = false;
+        ctrl.target = null;
+        this.player.controlling = false;
+        this.player.controlMode = 'off';
+        this.emit('player.moved', {
+          controlling: false,
+          mode: 'off',
+          uuid: this.player.uuid,
+          x: this.player.position.x,
+          y: this.player.position.y,
+          z: this.player.position.z,
+          yaw: ctrl.yaw,
+          pitch: ctrl.pitch,
+          dimension: this.player.dimension,
+          moving: false,
+          seq: ctrl.seq,
+        } satisfies PlayerControlState);
+        return { ok: true, stopped: true };
+      }
+
+      case 'player.input': {
+        const ctrl = this.mockControl;
+        if (!ctrl.controlling || ctrl.mode !== 'firstPerson') return { ok: false, ignored: true };
+        ctrl.forward = Number(params.forward ?? 0);
+        ctrl.strafe = Number(params.strafe ?? 0);
+        ctrl.jump = Boolean(params.jump);
+        ctrl.sneak = Boolean(params.sneak);
+        ctrl.sprint = Boolean(params.sprint);
+        if (typeof params.yaw === 'number' && Number.isFinite(params.yaw)) ctrl.yaw = params.yaw;
+        if (typeof params.pitch === 'number' && Number.isFinite(params.pitch)) ctrl.pitch = params.pitch;
+        if (typeof params.seq === 'number' && Number.isFinite(params.seq)) ctrl.seq = params.seq;
+        return { ok: true, seq: ctrl.seq };
+      }
 
       case 'player.setMode': {
         const m = params.mode;
@@ -2083,7 +2372,9 @@ export class PreviewMockBridge {
           clientToken: 'mock-client-token',
           yggdrasilUrl: 'https://littleskin.cn/api/yggdrasil',
           session: { uuid: this.player.uuid, name: this.player.name, skinUrl: null, loggedIn: true },
-          spawn: { x: this.player.position.x, y: this.player.position.y, z: this.player.position.z, dimension: this.player.dimension },
+          spawn: this.savedCameraView
+            ? { ...this.savedCameraView }
+            : { x: this.player.position.x, y: this.player.position.y, z: this.player.position.z, dimension: this.player.dimension },
           player: this.player,
         };
       }
@@ -2103,7 +2394,9 @@ export class PreviewMockBridge {
           restored: true,
           hasSavedLocation: true,
           session: { uuid: this.player.uuid, name: this.player.name, skinUrl: null, loggedIn: true },
-          spawn: { x: this.player.position.x, y: this.player.position.y, z: this.player.position.z, dimension: this.player.dimension },
+          spawn: this.savedCameraView
+            ? { ...this.savedCameraView }
+            : { x: this.player.position.x, y: this.player.position.y, z: this.player.position.z, dimension: this.player.dimension },
           player: this.player,
         };
       }

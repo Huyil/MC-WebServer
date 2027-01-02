@@ -3,9 +3,11 @@ import { useGameStore, type KeyAction } from './store/gameStore';
 import { WorldCanvas } from './engine/WorldCanvas';
 import { ItemBadge, formatCount } from './components/ItemBadge';
 import { ItemTooltipOverlay } from './components/ItemTooltip';
+import { DirectTlsConfirmModal } from './components/DirectTlsConfirmModal';
 import { DragGhostOverlay } from './components/DragGhostOverlay';
 import { AccountMenu } from './components/AccountMenu';
 import { StatusHud } from './components/StatusHud';
+import { PlayerControlHud } from './components/PlayerControlHud';
 import { getLocalizedNameFromMap } from './lib/i18n';
 import { JeiPanel, JeiRecipePopover, mobileJeiRegionWidth } from './panels/JeiPanel';
 import { WorkbenchDock } from './panels/WorkbenchDock';
@@ -33,8 +35,6 @@ import { isMobileBrowser } from './lib/mobile-input';
 
 export function App() {
   const init = useGameStore((s) => s.init);
-  const loading = useGameStore((s) => s.loading);
-  const error = useGameStore((s) => s.error);
   const handshake = useGameStore((s) => s.handshake);
   const activeServer = useGameStore((s) => s.activeServer);
   const player = useGameStore((s) => s.player);
@@ -49,12 +49,14 @@ export function App() {
   const mapVisible = useGameStore((s) => s.mapVisible);
   const authInfo = useGameStore((s) => s.authInfo);
   const keybindings = useGameStore((s) => s.keybindings);
+  const playerControlMode = useGameStore((s) => s.playerControlMode);
+  const enterPlayerControl = useGameStore((s) => s.enterPlayerControl);
+  const exitPlayerControl = useGameStore((s) => s.exitPlayerControl);
   const clientLogs = useGameStore((s) => s.clientLogs);
   const [logsOpen, setLogsOpen] = useState(false);
   const [musicOpen, setMusicOpen] = useState(false);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const logErrorCount = clientLogs.reduce((n, l) => n + (l.level === 'error' ? 1 : 0), 0);
-  const toasts = useGameStore((s) => s.toasts);
   const mobileTouchUi = isMobileBrowser();
   const [viewportWidth, setViewportWidth] = useState(() => (typeof window === 'undefined' ? 0 : window.innerWidth));
 
@@ -113,6 +115,17 @@ export function App() {
       if (e.key === kb.openCommand) {
         e.preventDefault();
         openChat('/');
+        return;
+      }
+
+      // Toggle first-person gameplay (default V). Works even when browser Esc only releases pointer lock.
+      const firstPersonKey = kb.toggleFirstPerson ? kb.toggleFirstPerson.toLowerCase() : '';
+      if (firstPersonKey && k === firstPersonKey) {
+        if (e.repeat) return;
+        e.preventDefault();
+        const st = useGameStore.getState();
+        if (st.playerControlMode === 'firstPerson') void st.exitPlayerControl();
+        else void st.enterPlayerControl('firstPerson');
         return;
       }
 
@@ -271,6 +284,27 @@ export function App() {
             </button>
           )}
 
+          {player?.loggedIn && (
+            <button
+              className={`nav-btn first-person-toggle ${playerControlMode === 'firstPerson' ? 'active is-first-person' : ''}`}
+              disabled={player.executionMode !== 'shadow'}
+              aria-pressed={playerControlMode === 'firstPerson'}
+              onClick={() => {
+                if (playerControlMode === 'firstPerson') void exitPlayerControl();
+                else void enterPlayerControl('firstPerson');
+              }}
+              title={
+                playerControlMode === 'firstPerson'
+                  ? `退出第一视角（${(keybindings.toggleFirstPerson || 'V').toUpperCase()} / Esc）`
+                  : player.executionMode !== 'shadow'
+                    ? '真实 MC 客户端正在在线游玩，无法由网页接管该角色'
+                    : `进入第一视角游玩（${(keybindings.toggleFirstPerson || 'V').toUpperCase()}）：WASD 移动 · 空格跳跃 · Shift 潜行 · Ctrl 疾跑 · 鼠标转视角`
+              }
+            >
+              {playerControlMode === 'firstPerson' ? '👁 退出第一视角' : '👁 第一视角'}
+            </button>
+          )}
+
           {/* 账号入口：账号信息 + 控制面板 */}
           <AccountMenu open={accountMenuOpen} onOpenChange={setAccountMenuOpen} />
         </nav>
@@ -293,10 +327,8 @@ export function App() {
         </div>
 
         <div className="viewport-overlay">
-            {loading && <div className="center-banner">正在连接 Web Modpacks v{APP_VERSION} 网关...</div>}
-            {error && <div className="center-banner error">{error}</div>}
-
             <StatusHud />
+            <PlayerControlHud />
 
             {jade && (
               <div className="jade-hud">
@@ -334,14 +366,6 @@ export function App() {
             <DropsWidget />
 
             <ChatOverlay />
-
-            <div className="toast-stack">
-              {toasts.map((t) => (
-                <div key={t.id} className={`toast ${t.level}`}>
-                  {t.message}
-                </div>
-              ))}
-            </div>
         </div>
 
         <div className="dock-region">
@@ -375,6 +399,7 @@ export function App() {
       {logsOpen && <LogPanel onClose={() => setLogsOpen(false)} />}
       {musicOpen && <MusicPlayerPanel onClose={() => setMusicOpen(false)} />}
       {!enteredWorld && <EntryPortal />}
+      <DirectTlsConfirmModal />
       <ItemTooltipOverlay />
       <DragGhostOverlay />
     </div>

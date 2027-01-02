@@ -1,4 +1,4 @@
-export type AeKeyKind = 'item' | 'fluid' | 'chemical' | 'other';
+export type AeKeyKind = 'item' | 'fluid' | 'chemical' | 'energy' | 'source' | 'other';
 
 export interface AeItemEntry {
   id: string;
@@ -57,6 +57,7 @@ export interface AeCellSummary {
   totalBytes: number;
   usedTypes: number;
   totalTypes: number;
+  metricsAvailable?: boolean;
 }
 
 export interface AeNetworkStatus {
@@ -82,11 +83,14 @@ export interface AeNetworkStatus {
     item: AeStorageBucket;
     fluid: AeStorageBucket;
     chemical: AeStorageBucket;
+    energy?: AeStorageBucket;
+    source?: AeStorageBucket;
     other?: AeStorageBucket;
   };
   cells?: AeCellSummary[];
   hasWirelessAccessPoint?: boolean;
   wirelessAccessPoints?: number;
+  error?: string;
   directTerminal?: boolean;
   blankPatternCount?: number;
   items: AeItemEntry[];
@@ -133,6 +137,12 @@ export interface AePlanStep {
   missing: number;
 }
 
+export interface AeCraftRecipeStep {
+  times: number;
+  outputs: Array<{ id: string; kind?: AeKeyKind; amount: number }>;
+  inputs: Array<{ id: string; kind?: AeKeyKind; amount: number }>;
+}
+
 export interface AeCraftPlan {
   planId: string;
   itemId: string;
@@ -141,6 +151,8 @@ export interface AeCraftPlan {
   bytesRequired: number;
   simulationMs: number;
   steps: AePlanStep[];
+  /** ae2ct-style pattern dependency data for the pre-submit crafting tree. */
+  recipes?: AeCraftRecipeStep[];
   missing: Array<{ itemId: string; amount: number }>;
 }
 

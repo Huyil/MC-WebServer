@@ -14,6 +14,7 @@ export interface WorldChunkMeshEntry {
   cx: number;
   cz: number;
   hash: number;
+  solid: THREE.Mesh | null;
   opaque: THREE.Mesh | null;
   transparent: THREE.Mesh | null;
   unknown: THREE.Mesh | null;
@@ -55,6 +56,7 @@ export interface WorldChunkMeshScene {
   pickTargets: THREE.Object3D[];
   atlasTexture: THREE.Texture | null;
   atlasImageEl: HTMLImageElement | null;
+  worldSolidMaterial: THREE.MeshBasicMaterial | null;
   worldOpaqueMaterial: THREE.MeshBasicMaterial | null;
   worldTransparentMaterial: THREE.MeshBasicMaterial | null;
   worldUnknownMaterial: THREE.MeshBasicMaterial | null;
@@ -121,6 +123,10 @@ function syncWorldAtlasTexture(ctx: WorldChunkMeshScene): void {
   tex.needsUpdate = true;
   ctx.atlasTexture = tex;
   ctx.atlasImageEl = atlasImg;
+  if (ctx.worldSolidMaterial) {
+    ctx.worldSolidMaterial.map = tex;
+    ctx.worldSolidMaterial.needsUpdate = true;
+  }
   if (ctx.worldOpaqueMaterial) {
     ctx.worldOpaqueMaterial.map = tex;
     ctx.worldOpaqueMaterial.needsUpdate = true;
@@ -136,6 +142,16 @@ function ensureWorldMaterials(ctx: WorldChunkMeshScene): void {
     ctx.worldUnknownMaterial = new THREE.MeshBasicMaterial({ vertexColors: true });
   }
   if (!ctx.atlasTexture) return;
+  if (!ctx.worldSolidMaterial) {
+    // Solid opaque blocks have no alpha cutouts -> omit alphaTest so GPU Early-Z stays enabled!
+    ctx.worldSolidMaterial = new THREE.MeshBasicMaterial({
+      map: ctx.atlasTexture,
+      vertexColors: true,
+    });
+  } else if (ctx.worldSolidMaterial.map !== ctx.atlasTexture) {
+    ctx.worldSolidMaterial.map = ctx.atlasTexture;
+    ctx.worldSolidMaterial.needsUpdate = true;
+  }
   if (!ctx.worldOpaqueMaterial) {
     ctx.worldOpaqueMaterial = new THREE.MeshBasicMaterial({
       map: ctx.atlasTexture,
@@ -165,11 +181,12 @@ function ensureWorldMaterials(ctx: WorldChunkMeshScene): void {
 }
 
 function disposeChunkEntry(ctx: WorldChunkMeshScene, entry: WorldChunkMeshEntry): void {
-  for (const mesh of [entry.opaque, entry.transparent, entry.unknown]) {
+  for (const mesh of [entry.solid, entry.opaque, entry.transparent, entry.unknown]) {
     if (!mesh) continue;
     ctx.worldGroup.remove(mesh);
     mesh.geometry.dispose();
   }
+  entry.solid = null;
   entry.opaque = null;
   entry.transparent = null;
   entry.unknown = null;
@@ -180,6 +197,14 @@ function attachChunkGeometry(
   entry: WorldChunkMeshEntry,
   built: WorldChunkGeometry,
 ): void {
+  if (ctx.atlasTexture && ctx.worldSolidMaterial && built.solid.getAttribute('position').count > 0) {
+    const mesh = new THREE.Mesh(built.solid, ctx.worldSolidMaterial);
+    ctx.worldGroup.add(mesh);
+    entry.solid = mesh;
+  } else {
+    built.solid.dispose();
+  }
+
   if (ctx.atlasTexture && ctx.worldOpaqueMaterial && built.opaque.getAttribute('position').count > 0) {
     const mesh = new THREE.Mesh(built.opaque, ctx.worldOpaqueMaterial);
     ctx.worldGroup.add(mesh);
@@ -217,6 +242,7 @@ function attachChunkGeometry(
 function refreshPickTargets(ctx: WorldChunkMeshScene): void {
   const targets: THREE.Object3D[] = [];
   for (const entry of ctx.worldChunks.values()) {
+    if (entry.solid) targets.push(entry.solid);
     if (entry.opaque) targets.push(entry.opaque);
     if (entry.transparent) targets.push(entry.transparent);
     if (entry.unknown) targets.push(entry.unknown);
@@ -284,6 +310,7 @@ export function syncWorldBlockMeshes(
         cx: chunk.cx,
         cz: chunk.cz,
         hash,
+        solid: null,
         opaque: null,
         transparent: null,
         unknown: null,
@@ -362,6 +389,7 @@ export function syncWorldBlockMeshes(
         cx: chunk.cx,
         cz: chunk.cz,
         hash,
+        solid: null,
         opaque: null,
         transparent: null,
         unknown: null,
@@ -389,9 +417,11 @@ export function disposeWorldBlockMeshes(ctx: WorldChunkMeshScene): void {
   ctx.worldChunks.clear();
   ctx.pickTargets = [];
   ctx.worldMeshMeta = null;
+  ctx.worldSolidMaterial?.dispose();
   ctx.worldOpaqueMaterial?.dispose();
   ctx.worldTransparentMaterial?.dispose();
   ctx.worldUnknownMaterial?.dispose();
+  ctx.worldSolidMaterial = null;
   ctx.worldOpaqueMaterial = null;
   ctx.worldTransparentMaterial = null;
   ctx.worldUnknownMaterial = null;

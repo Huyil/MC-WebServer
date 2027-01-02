@@ -31,6 +31,40 @@ export interface ItemStack {
   tooltip?: ItemTooltipData;
   /** Optional decoded AE2 encoded pattern metadata */
   pattern?: EncodedPatternInfo;
+  /** True for virtual entries mirrored from the bound, powered ME network (not physical inventory). */
+  ae?: boolean;
+}
+
+export type PlayerControlMode = 'off' | 'follow' | 'firstPerson';
+
+/** Authoritative state of the logged-in shadow player while a Web session is driving it. */
+export interface PlayerControlState {
+  controlling: boolean;
+  mode: PlayerControlMode;
+  uuid: string;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  pitch: number;
+  dimension: string;
+  moving: boolean;
+  /** True when the entity stays controlled after arriving (persistent selection); false for one-shot commands. */
+  selected?: boolean;
+  arrived?: boolean;
+  stuck?: boolean;
+  onGround?: boolean;
+  /** Last movement input sequence processed by the server (echoed for client prediction reconciliation). */
+  seq?: number;
+}
+
+export interface PlayerControlResult {
+  ok: boolean;
+  controlling?: boolean;
+  mode?: PlayerControlMode;
+  arrived?: boolean;
+  pathLength?: number;
+  message?: string;
 }
 
 export interface PlayerState {
@@ -46,23 +80,34 @@ export interface PlayerState {
   sessionId?: string;
   skinUrl?: string | null;
   teamName?: string | null;
+  /** guest = temporary visitor, shadow = headless real ServerPlayer, proxy = FakePlayer bound to an online client. */
+  executionMode?: 'guest' | 'shadow' | 'proxy' | string;
+  realClientOnline?: boolean;
+  /** True while this Web session is driving its shadow player entity. */
+  controlling?: boolean;
+  controlMode?: PlayerControlMode;
   mode: InteractionMode;
   selectedHotbar: number;
   /** 9 hotbar slots storing item IDs (or null) */
   hotbar: Array<string | null>;
   /** Aggregated inventory counts by item ID for fast UI & crafting */
   inventory: Record<string, number>;
-  /** Unified web backpack view when available from live server: slots 0..35 main inventory + 36..62 ender chest (same storage, no distinction) */
+  /** Unified web backpack view when available from live server: slots 0..35 main inventory + 36..62 ender chest (same storage, no distinction), followed by virtual `ae:true` entries when a powered ME network is bound */
   slots?: Array<ItemStack | null>;
+  /** True when a bound ME network is online and receiving power, so virtual AE entries are live. */
+  aeInventoryLinked?: boolean;
   dimension: string;
   position: { x: number; y: number; z: number };
   xpLevel: number;
 }
 
+export type AuthProvider = 'yggdrasil' | 'microsoft';
+
 export interface SavedAccountSummary {
   uuid: string;
   name: string;
   skinUrl?: string | null;
+  provider?: AuthProvider;
   yggdrasilUrl?: string;
   updatedAt?: number;
   active: boolean;
@@ -71,6 +116,7 @@ export interface SavedAccountSummary {
 export interface AuthInfoResult {
   yggdrasilUrl: string | null;
   serverBound: boolean;
+  microsoftAuthEnabled?: boolean;
   onlineMode?: boolean;
   allowGuestSpectator?: boolean;
   guestBuildEnabled?: boolean;
@@ -81,6 +127,7 @@ export interface AuthInfoResult {
   guestBuildMinZ?: number;
   guestBuildMaxZ?: number;
   loggedIn: boolean;
+  provider?: AuthProvider;
   spectator?: boolean;
   isOp?: boolean;
   opLevel?: number;
@@ -93,11 +140,20 @@ export interface AuthInfoResult {
 export interface AuthLoginResult {
   ok: boolean;
   error?: string;
+  expired?: boolean;
+  restored?: boolean;
+  refreshed?: boolean;
+  provider?: AuthProvider;
+  accessToken?: string;
+  clientToken?: string;
+  refreshToken?: string;
+  yggdrasilUrl?: string;
   hasSavedLocation?: boolean;
   session?: {
     uuid: string;
     name: string;
     skinUrl: string | null;
+    provider?: AuthProvider;
     loggedIn: boolean;
     spectator?: boolean;
     isOp?: boolean;
@@ -105,6 +161,22 @@ export interface AuthLoginResult {
   };
   spawn?: { x: number; y: number; z: number; dimension: string };
   player?: PlayerState;
+}
+
+export interface MsDeviceStartResult {
+  ok: boolean;
+  error?: string;
+  flowId?: string;
+  userCode?: string;
+  verificationUri?: string;
+  verificationUriComplete?: string;
+  expiresIn?: number;
+  interval?: number;
+}
+
+export interface MsDevicePollResult extends AuthLoginResult {
+  status?: 'pending' | 'complete' | 'expired' | 'declined' | 'error';
+  interval?: number;
 }
 
 export interface ChatMessage {

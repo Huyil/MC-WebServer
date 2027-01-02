@@ -146,10 +146,19 @@ function shadeFromNormal(nx: number, ny: number, nz: number): number {
   return 0.74;
 }
 
+interface AtlasTexRect {
+  u0: number;
+  v0: number;
+  u1: number;
+  v1: number;
+  wPx: number;
+  hPx: number;
+}
+
 function lookupAtlasRect(
   atlas: BlockAtlasIndex | null,
   texKey: string,
-): { u0: number; v0: number; u1: number; v1: number } | null {
+): AtlasTexRect | null {
   if (!atlas || !texKey) return null;
   const clean = texKey;
   const colonIdx = clean.indexOf(':');
@@ -164,14 +173,37 @@ function lookupAtlasRect(
     atlas.textures[`create:block/${shortName}`] ||
     atlas.textures['minecraft:block/stone'];
   if (!entry) return null;
-  const padU = entry.w * 0.015;
-  const padV = entry.h * 0.015;
   return {
-    u0: entry.u + padU,
-    v0: 1 - (entry.v + entry.h) + padV,
-    u1: entry.u + entry.w - padU,
-    v1: 1 - entry.v - padV,
+    u0: entry.u,
+    v0: 1 - (entry.v + entry.h),
+    u1: entry.u + entry.w,
+    v1: 1 - entry.v,
+    wPx: entry.w * atlas.width,
+    hPx: entry.h * atlas.height,
   };
+}
+
+function shrinkRawUv(
+  rawUv: [number, number, number, number],
+  rect: AtlasTexRect,
+  epsPx = 0.005,
+): [number, number, number, number] {
+  const [ru0, rv0, ru1, rv1] = rawUv;
+  const spanU = (Math.abs(ru1 - ru0) / 16) * rect.wPx;
+  const spanV = (Math.abs(rv1 - rv0) / 16) * rect.hPx;
+  const shrinkU = spanU > 1e-6 ? Math.min(0.05, epsPx / spanU) : 0;
+  const shrinkV = spanV > 1e-6 ? Math.min(0.05, epsPx / spanV) : 0;
+  return [
+    ru0 + (ru1 - ru0) * shrinkU,
+    rv0 + (rv1 - rv0) * shrinkV,
+    ru1 - (ru1 - ru0) * shrinkU,
+    rv1 - (rv1 - rv0) * shrinkV,
+  ];
+}
+
+function clampObjUv(t: number, sizePx: number, epsPx = 0.005): number {
+  const pad = sizePx > 0 ? Math.min(0.05, epsPx / sizePx) : 0;
+  return Math.max(pad, Math.min(1 - pad, t));
 }
 
 /** Preserve [0, 1] inclusive UVs so UV=1.0 never wraps back to 0.0 */
@@ -269,7 +301,7 @@ export function buildElementKineticGeometry(
         );
         const shade = shadeFromNormal(fNorm[0], fNorm[1], fNorm[2]);
 
-        const rawUv = face.uv ?? [0, 0, 16, 16];
+        const rawUv = shrinkRawUv(face.uv ?? [0, 0, 16, 16], rect);
         let cornerUvs: [number, number][] = [
           [rawUv[0] / 16, rawUv[3] / 16],
           [rawUv[2] / 16, rawUv[3] / 16],
@@ -386,7 +418,9 @@ export function buildObjKineticGeometry(
       const uWrap = wrapUv01(part.uvs[i * 2] ?? 0);
       const vWrap = wrapUv01(part.uvs[i * 2 + 1] ?? 0);
       if (rect) {
-        uvs.push(rect.u0 + uWrap * (rect.u1 - rect.u0), rect.v1 - vWrap * (rect.v1 - rect.v0));
+        const uC = clampObjUv(uWrap, rect.wPx);
+        const vC = clampObjUv(vWrap, rect.hPx);
+        uvs.push(rect.u0 + uC * (rect.u1 - rect.u0), rect.v1 - vC * (rect.v1 - rect.v0));
       } else {
         uvs.push(0, 0);
       }
@@ -442,7 +476,9 @@ export function buildStaticObjGeometry(
       const uWrap = wrapUv01(part.uvs[i * 2] ?? 0);
       const vWrap = wrapUv01(part.uvs[i * 2 + 1] ?? 0);
       if (rect) {
-        uvs.push(rect.u0 + uWrap * (rect.u1 - rect.u0), rect.v1 - vWrap * (rect.v1 - rect.v0));
+        const uC = clampObjUv(uWrap, rect.wPx);
+        const vC = clampObjUv(vWrap, rect.hPx);
+        uvs.push(rect.u0 + uC * (rect.u1 - rect.u0), rect.v1 - vC * (rect.v1 - rect.v0));
       } else {
         uvs.push(0, 0);
       }
@@ -554,7 +590,7 @@ function buildPartialGeometry(partialKey: string, atlas: BlockAtlasIndex | null)
         : normal;
       const shade = shadeFromNormal(fNorm[0], fNorm[1], fNorm[2]);
 
-      const rawUv = face.uv ?? [0, 0, 16, 16];
+      const rawUv = shrinkRawUv(face.uv ?? [0, 0, 16, 16], rect);
       let cornerUvs: [number, number][] = [
         [rawUv[0] / 16, rawUv[3] / 16],
         [rawUv[2] / 16, rawUv[3] / 16],

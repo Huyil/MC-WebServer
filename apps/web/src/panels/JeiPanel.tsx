@@ -212,6 +212,10 @@ function ingredientHint(spec: IngredientSpec, itemMap: Map<string, ItemDef>): st
  */
 export function JeiRecipePopover() {
   const player = useGameStore((s) => s.player);
+  const authInfo = useGameStore((s) => s.authInfo);
+  const jeiGiveMode = useGameStore((s) => s.jeiGiveMode);
+  const isOp = Boolean(authInfo?.loggedIn && (authInfo?.isOp || player?.isOp));
+  const canGive = isOp ? jeiGiveMode : Boolean(player?.creative);
   const itemMap = useGameStore((s) => s.itemMap);
   const recipesByOutput = useGameStore((s) => s.recipesByOutput);
   const recipesByInput = useGameStore((s) => s.recipesByInput);
@@ -334,11 +338,11 @@ export function JeiRecipePopover() {
           </div>
           <div className="jei-detail-id">{selectedItem}</div>
         </div>
-        {player?.creative && (
+        {canGive && (
           <button
             className="mini-btn accent"
             onClick={(e) => void creativeGive(selectedItem, { count: 64, dropOnGround: e.shiftKey })}
-            title="创造模式：左键放入背包 · Shift+左键丢到地上"
+            title="取物模式：左键放入背包一组 · Shift+左键丢到地上"
           >
             +64
           </button>
@@ -715,12 +719,19 @@ export function mobileJeiRegionWidth(viewportWidth: number): number {
 export function JeiPanel() {
   const catalog = useGameStore((s) => s.catalog);
   const player = useGameStore((s) => s.player);
+  const authInfo = useGameStore((s) => s.authInfo);
+  const jeiGiveMode = useGameStore((s) => s.jeiGiveMode);
+  const isOp = Boolean(authInfo?.loggedIn && (authInfo?.isOp || player?.isOp));
+  // OP: the explicit JEI switch controls give vs recipe. Non-OP creative keeps the legacy give behavior.
+  const opGiveMode = Boolean(isOp && jeiGiveMode);
+  const canGive = isOp ? opGiveMode : Boolean(player?.creative);
   const itemMap = useGameStore((s) => s.itemMap);
   const selectedItem = useGameStore((s) => s.jeiSelectedItem);
   const bookmarks = useGameStore((s) => s.bookmarks);
   const keybindings = useGameStore((s) => s.keybindings);
 
   const openJeiRecipe = useGameStore((s) => s.openJeiRecipe);
+  const setJeiGiveMode = useGameStore((s) => s.setJeiGiveMode);
   const toggleBookmark = useGameStore((s) => s.toggleBookmark);
   const creativeGive = useGameStore((s) => s.creativeGive);
   const togglePanel = useGameStore((s) => s.togglePanel);
@@ -891,7 +902,7 @@ export function JeiPanel() {
       return;
     }
     hoveredItemRef.current = id;
-    showItemTooltip({ itemId: id, hint: '滑动查看物品信息 · 单击查看配方', x: e.clientX, y: e.clientY });
+    showItemTooltip({ itemId: id, hint: canGive ? '滑动查看物品信息 · 单击获取一组' : '滑动查看物品信息 · 单击查看配方', x: e.clientX, y: e.clientY });
   };
 
   const handleGridPointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -917,7 +928,7 @@ export function JeiPanel() {
           <div className="panel-sub">
             {filtered.length.toLocaleString()} / {(catalog?.items.length ?? 0).toLocaleString()} 物品 ·{' '}
             {(catalog?.recipes.length ?? 0).toLocaleString()} 配方
-            {player?.creative ? ' · 创造：左键拿取' : ''}
+            {canGive ? ' · 取物：点击拿一组' : ''}
           </div>
         </div>
         <button
@@ -930,6 +941,26 @@ export function JeiPanel() {
           ×
         </button>
       </div>
+
+      {isOp && (
+        <div className="jei-mode-row">
+          <button
+            type="button"
+            className={`jei-mode-toggle mini-btn ${opGiveMode ? 'accent' : ''}`}
+            aria-pressed={opGiveMode}
+            aria-label={`JEI 点击模式：当前${opGiveMode ? '获取物品' : '查看配方'}，点击切换`}
+            onClick={() => setJeiGiveMode(!opGiveMode)}
+            title={
+              opGiveMode
+                ? '当前：点击/点按物品直接获取一组；再点此按钮切回查看配方'
+                : '当前：点击物品查看配方；点此按钮切换为直接获取一组（Shift+点击丢出）'
+            }
+          >
+            <span className="jei-mode-toggle-text">JEI：{opGiveMode ? '获取物品' : '查看配方'}</span>
+            <span className="jei-mode-toggle-swap" aria-hidden="true">⇄</span>
+          </button>
+        </div>
+      )}
 
       {bookmarks.length > 0 && (
         <div className="bookmark-strip">
@@ -994,8 +1025,8 @@ export function JeiPanel() {
                   hoveredItemRef.current = item.id;
                   showItemTooltip({
                     itemId: item.id,
-                    hint: player?.creative
-                      ? `左键放入背包 · Shift+左键丢出 · 拖拽生成虚影 · 右键/${keybindings.jeiRecipe.toUpperCase()}查配方 · ${keybindings.jeiUses.toUpperCase()}查用途 · ${keybindings.jeiBookmark.toUpperCase()}收藏`
+                    hint: canGive
+                      ? `点击/左键放入背包一组 · Shift+左键丢出 · 右键/${keybindings.jeiRecipe.toUpperCase()}查配方 · ${keybindings.jeiUses.toUpperCase()}查用途 · ${keybindings.jeiBookmark.toUpperCase()}收藏`
                       : `左键/${keybindings.jeiRecipe.toUpperCase()}查配方 · 拖拽生成虚影 · 右键/${keybindings.jeiUses.toUpperCase()}查用途 · ${keybindings.jeiBookmark.toUpperCase()}收藏`,
                     x: e.clientX,
                     y: e.clientY,
@@ -1011,15 +1042,15 @@ export function JeiPanel() {
                   hideItemTooltip();
                 }}
                 onClick={(e) => {
-                  if (Date.now() - lastTouchAtRef.current < 800) {
+                  const touchTap = Date.now() - lastTouchAtRef.current < 800;
+                  if (touchTap) {
                     const wasSliding = suppressTouchClickRef.current;
                     suppressTouchClickRef.current = false;
                     hideItemTooltip();
                     if (wasSliding) return;
-                    openJeiRecipe(item.id, 'recipes');
-                    return;
                   }
-                  if (player?.creative) {
+                  if (canGive) {
+                    // Touch tap / mouse click both give one full stack in give mode.
                     void creativeGive(item.id, { count: 64, dropOnGround: e.shiftKey });
                   } else {
                     openJeiRecipe(item.id, 'recipes');
@@ -1027,7 +1058,7 @@ export function JeiPanel() {
                 }}
                 onContextMenu={(e) => {
                   e.preventDefault();
-                  openJeiRecipe(item.id, player?.creative ? 'recipes' : 'uses');
+                  openJeiRecipe(item.id, canGive ? 'recipes' : 'uses');
                 }}
               >
                 <ItemBadge id={item.id} size={JEI_ICON_SIZE} disableTooltip />

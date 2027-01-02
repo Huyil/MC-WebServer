@@ -28,11 +28,17 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.item.ItemStack;
 import net.neoforged.bus.api.SubscribeEvent;
+import net.neoforged.neoforge.common.util.TriState;
+import net.neoforged.neoforge.event.entity.player.ItemEntityPickupEvent;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
 import net.neoforged.neoforge.event.ServerChatEvent;
+import net.neoforged.neoforge.event.entity.living.LivingIncomingDamageEvent;
+import net.neoforged.neoforge.event.entity.player.PlayerEvent;
 import net.neoforged.neoforge.event.level.BlockEvent;
 import net.neoforged.neoforge.event.server.ServerStartedEvent;
 import net.neoforged.neoforge.event.server.ServerStoppingEvent;
@@ -96,9 +102,11 @@ public class WebModpacksBridgeMod {
         this.chatService = new ChatBridgeService(server, playerService);
         this.webAvatarService = new WebAvatarService(server, playerService);
         this.ae2Adapter = new Ae2BridgeAdapter(server, config, playerService);
+        this.playerService.setAe2Adapter(this.ae2Adapter);
         this.fluxAdapter = new FluxNetworksBridgeAdapter(server, config, playerService);
         this.questsAdapter = new FtbQuestsBridgeAdapter(server, config, playerService);
         this.chunksAdapter = new FtbChunksBridgeAdapter(server, config, playerService);
+        this.ae2Adapter.setChunksAdapter(this.chunksAdapter);
         this.worldService.setChunksAdapter(this.chunksAdapter);
         this.worldService.setFluxAdapter(this.fluxAdapter);
         this.fluxAdapter.setChunksAdapter(this.chunksAdapter);
@@ -110,7 +118,7 @@ public class WebModpacksBridgeMod {
 
         boolean sharedAttached = false;
         if (config.shareMcPort) {
-            this.sharedPortBridge = new McSharedPortBridge(config, dispatcher, wsRegistry, server.getServerDirectory().resolve("config"));
+            this.sharedPortBridge = new McSharedPortBridge(config, dispatcher, wsRegistry, server.getServerDirectory().resolve("config"), server);
             sharedAttached = this.sharedPortBridge.attach(server);
         }
         if (config.enableStandalonePort || !sharedAttached) {
@@ -121,7 +129,9 @@ public class WebModpacksBridgeMod {
         this.worldService.setBroadcaster(wsRegistry::broadcastEvent);
         this.chatService.setBroadcaster(wsRegistry::broadcastEvent);
         this.webAvatarService.setBroadcaster(wsRegistry::broadcastEvent);
-        this.worldService.forceLoadIslandChunks(true);
+        this.playerService.setControlBroadcaster((sid, payload) -> wsRegistry.sendToSession(sid, "player.moved", payload));
+        // Web view chunks are force-loaded dynamically around the active camera, capped by the
+        // server view distance (see PlayerContextService.updateViewChunks), not around a fixed island.
         // P1.1: Pre-warm recipes catalog off the main thread shortly after boot
         this.recipeService.prewarmAsync(this.executor);
 
@@ -160,8 +170,7 @@ public class WebModpacksBridgeMod {
             if (sessionManager.getExisting(sid) == null) return;
             if (wsRegistry.hasSessionClients(sid)) return;
             sessionManager.runWithSession(sid, () -> {
-                WebSessionContext ctx = sessionManager.current();
-                if (ctx != null && ctx.loggedIn) playerService.saveCurrentAccountInventory();
+                if (playerService != null) playerService.endSession(sid);
                 if (webAvatarService != null) webAvatarService.cleanupSession(sid);
                 if (worldService != null) worldService.removeViewport(sid);
                 sessionManager.removeSession(sid);
@@ -175,6 +184,7 @@ public class WebModpacksBridgeMod {
     @SubscribeEvent
     public void onServerStopping(ServerStoppingEvent event) {
         if (this.playerService != null) {
+            this.playerService.prepareShutdown();
             this.playerService.saveAllInventories();
         }
         if (this.recipeService != null) {
@@ -182,9 +192,6 @@ public class WebModpacksBridgeMod {
         }
         if (this.webAvatarService != null) {
             this.webAvatarService.cleanup();
-        }
-        if (this.worldService != null) {
-            this.worldService.forceLoadIslandChunks(false);
         }
         if (this.sharedPortBridge != null) {
             this.sharedPortBridge.detach();
@@ -203,17 +210,16 @@ public class WebModpacksBridgeMod {
     @SubscribeEvent
     public void onServerTick(ServerTickEvent.Post event) {
         tickCounter++;
-        // P1.3: Persist Web FakePlayer inventories every 30s (600 ticks)
+        // Tick headless real players and reconcile real-client/proxy handover every server tick.
+        if (playerService != null) playerService.tick();
+        // P1.3: Flush fallback proxy inventory/vitals periodically (headless players use vanilla saving)
         if (tickCounter % 600 == 0 && playerService != null) {
             playerService.saveAllInventories();
         }
         if (tickCounter % 200 == 0 && sessionManager != null) {
             for (String expiredId : sessionManager.findIdleSessions(15 * 60 * 1000L)) {
                 try {
-                    sessionManager.runWithSession(expiredId, () -> {
-                        if (sessionManager.current().loggedIn) playerService.saveCurrentAccountInventory();
-                        return null;
-                    });
+                    playerService.endSession(expiredId);
                 } catch (Throwable ignored) {}
                 if (webAvatarService != null) webAvatarService.cleanupSession(expiredId);
                 if (worldService != null) worldService.removeViewport(expiredId);
@@ -230,7 +236,10 @@ public class WebModpacksBridgeMod {
         if (worldService != null) {
             worldService.tickViewportSync(tickCounter);
         }
-        if (tickCounter % 15 == 0 && webAvatarService != null) {
+        // While a Web session drives its shadow player, sample world.players at 10 Hz so the
+        // controlled avatar stays smooth for other clients; idle frames are still deduplicated by
+        // WebAvatarService's signature check. Otherwise keep the normal 15-tick cadence.
+        if (webAvatarService != null && (tickCounter % 15 == 0 || (tickCounter % 2 == 0 && playerService != null && playerService.hasControllingSession()))) {
             webAvatarService.pollOnlinePlayers();
         }
         if (tickCounter % 2 == 0 && worldService != null) {
@@ -276,6 +285,39 @@ public class WebModpacksBridgeMod {
                     return 1;
                 }))
         );
+    }
+
+    @SubscribeEvent
+    public void onLivingIncomingDamage(LivingIncomingDamageEvent event) {
+        if (playerService != null && event.getEntity() instanceof ServerPlayer sp && playerService.isShadowPlayer(sp)) {
+            // Transient Web-shadow god mode: never persisted as Invulnerable/NoGravity on the real player.
+            event.setCanceled(true);
+        }
+    }
+
+    @SubscribeEvent
+    public void onPlayerLoggedIn(PlayerEvent.PlayerLoggedInEvent event) {
+        if (playerService != null && event.getEntity() instanceof ServerPlayer sp) {
+            // Clean up the exact triple left behind by older bridge builds (real client or shadow).
+            playerService.clearResidualGodOnLogin(sp);
+        }
+    }
+
+    @SubscribeEvent
+    public void onItemEntityPickup(ItemEntityPickupEvent.Pre event) {
+        if (playerService == null) return;
+        if (!(event.getPlayer() instanceof ServerPlayer player)) return;
+        if (!playerService.isActiveWebExecutor(player)) return;
+        var entity = event.getItemEntity();
+        if (entity == null) return;
+        ItemStack stack = entity.getItem();
+        if (stack.isEmpty()) return;
+        int inserted = playerService.insertPickedUpIntoAe(player, stack);
+        if (inserted <= 0) return;
+        // ItemEntityPickupEvent.Pre docs: mutate the stored stack, never call ItemEntity#setItem here.
+        stack.shrink(inserted);
+        // Cancel vanilla inventory pickup for the part that went into ME; any remainder retries next tick.
+        event.setCanPickup(TriState.FALSE);
     }
 
     @SubscribeEvent

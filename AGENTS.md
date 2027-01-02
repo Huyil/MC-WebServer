@@ -29,7 +29,7 @@
 | 最新提交 | 见 `git log -1`（2026-12-31 品牌通用化 + 音频立体声） |
 | 线上网页 | https://mc.huyil.cn/world/ （静态站） |
 | 公开源码仓库 | 本地 `/mnt/d/Code/MC-WebServer`（待推送 GitHub，仓库名 `MC-WebServer`）；由 `scripts/export-public-repo.sh` 从已提交 HEAD 生成，不含素材/密钥 |
-| 当前线上 bundle | JS `assets/index-DWNPAHU0.js`（1,651,046 B），CSS `assets/index-DABLRLq7.css`（93,848 B）。2026-12-31 品牌通用化只改了离线/预览回退 packId，因另一会话正在同一工作树开发移动端触控（未提交的 `WorldCanvas.tsx`/`styles.css`/`index.html` 等），本次**未重新部署 web**，避免把未完成改动带上线；下次部署 web 时自动包含通用回退值。 |
+| 当前线上 bundle | JS `assets/index-BS4oZtYS.js`（1,948,901 B），CSS `assets/index-85tZcDp6.css`（140,407 B）；Web 产品版本 `0.25.0`（`apps/web/src/lib/version.ts`）。已部署：直连 HTTPS/WSS 连接失败时弹出目标服务器证书确认弹窗（可打开目标页由浏览器确认证书后重试/返回入口）；云服务器自定义 CA 签发服务已完全撤回，恢复原静态 TLS bundle；撤回纵向裁剪恢复完整快照；小地图相机标记/锁定、Mekanism 原生标签与统一 tooltip、AE 虚拟背包与拾取优先入 ME、风车/涡轮 3D 渲染与 tracked 动画。 |
 | 静态资源包 | https://mc.huyil.cn/pack/1.21.1/ （manifest、atlas、icons、entities、gecko、gui、lang、block-models、sounds/、music/ 等） |
 | 桥接 Mod | `mods/bridge/build/libs/webmodpacks-bridge-neoforge-1.21.1-2.0.0.jar`，约 373,069 B（显示名 **MC-WebBridge**，`license="MITNC-1.0"`；含访客建造/出生点拾取、**统一 63 格末影箱背包**等改动，**已移除 packId/packName 迁移**），协议 `2.0.0`；GitHub Release `v2.0.0` 附件 `MC-WebBridge-neoforge-1.21.1-2.0.0.jar` 已同步替换为最新构建（SHA-256 `c1f8be7c68825f1e8121f170015c74dccfb7cee692e1f5478de6a52a7a5d2a8e`） |
 | 公网桥接 WS | `wss://mc.huyil.cn:7017/ws`（云端 frps:7017 → frpc → 局域网 MC 桥接端口） |
@@ -65,7 +65,7 @@ mods/bridge/                     NeoForge 1.21.1 桥接 Mod（Java 21，Gradle +
     service/
       BridgeDispatcher.java      RPC 总路由、权限/只读/审计、单账号会话强制
       WorldBridgeService.java    世界快照/增量、place/break/use/attack、掉落物/生物轮询、Create 扩展数据
-      PlayerContextService.java  FakePlayer、背包/快捷栏、存读档、canFitAll、giveItem/overflow
+      PlayerContextService.java  无头真实玩家（shadow）/在线客户端代理 FakePlayer（proxy）/访客、背包/快捷栏、canFitAll、giveItem/overflow
       RecipeBridgeService.java   配方目录、工作台/配方合成、Create 处理配方 extras
       ContainerBridgeService.java 容器/机器 GUI 菜单读写与传输
       CreateFilterBridgeAdapter.java Create 过滤槽 RPC（furnace funnel/chute/basin/手持列表过滤等）
@@ -115,7 +115,7 @@ docs/                            gui-layouts.md（Mekanism/AE2/Flux GUI 坐标�
 ## 5. 数据流与协议要点
 
 - 帧格式：`{kind:'req', id, sessionId, method, params}` / `{kind:'res', id, ok, data?, error?}` / `{kind:'event', event, payload}`（批量 `{kind:'batch', frames:[...]}`）。方法/事件名与类型在 `packages/protocol/src/*.ts`。
-- 会话：每个网页生成 guest 身份（`guest.ts`），RPC 帧携带 `sessionId`。`auth.login`（皮肤站账号密码）或 `auth.restore`（accessToken/clientToken/uuid/name）把会话绑定到真实账号；登录后由 `PlayerContextService` 的 FakePlayer/背包存档代表玩家，未登录为临时访客（出生点领地可编辑）。
+- 会话：每个网页生成 guest 身份（`guest.ts`），RPC 帧携带 `sessionId`。`auth.login`（皮肤站账号密码）或 `auth.restore`（accessToken/clientToken/uuid/name）把会话绑定到真实账号；登录后由 `PlayerContextService` 决定执行身份：该账号没有真实 MC 客户端在线时，用无头 `ServerPlayer` 走原版 `PlayerList.placeNewPlayer`（`executionMode=shadow`，触发原版/FTB Teams/SkyblockBuilder 登录事件，使用真实玩家 data/背包，god 无敌；Web 相机为 freecam，`world.cameraSync`/`world.teleport` 只移动 `standingPos` 相机与逻辑作用点，真实实体锚定在 `bodyPos`，仅登录位置或 `/tp`、`/sky home` 等显式指令传送才移动实体）；真实客户端已在线时改用真实 UUID/名字的 `FakePlayer` 代理（`executionMode=proxy`，共享在线玩家主背包/末影箱，命令按真实 UUID 识别队伍），真实客户端登录/退出时自动在 shadow/proxy 间切换；旧 `world/webmodpacks/players/<uuid>.dat` 不再使用。未登录仍为临时访客（出生点领地可编辑）。
 - **临时访客出生点拾取（2026-12-31）**：`BridgeDispatcher.GUEST_BUILD_METHODS` 加入 `world.pickup`；`WorldBridgeService.pickupItems` 对未登录会话只保留 `playerService.isInGuestBuildZone(level, BlockPos.containing(entity))` 范围内的掉落物（与访客可编辑的出生点领地区域一致，默认 shared spawn 周围 1 chunk 即 3×3 chunks），领地外的掉落物不受影响；若访客只尝试拾取领地外掉落物会返回提示「临时访客仅可拾取出生点领地内的掉落物…」。`PlayerContextService.ensureGuestPalette` 现在只刷新调色板快捷栏槽位，不再清空 9..35 背包，访客本次会话拾取的物品会保留在背包/末影箱槽位直到会话结束（临时访客背包不持久化，刷新/断线后清空）。
 - 世界：`world.snapshot {radius,centerX,centerZ,dimension}`（radius 8..256，默认 64）返回调色板方块数组 + `blockEntities`（含 `extra` 运行时数据）+ 实体/掉落物；`world.delta` 推送变更（`changes:[{x,y,z,state,blockEntity}]`，`revision` 递增）。`WorldBridgeService.tickViewportSync` 每 tick 扫描两层、每 10 tick 处理 hot zone/批量 flush；**tracked animation BE（Create 冲压机/搅拌器、Oritech、AE2 铭刻器）在快照前登记到 `vp.trackedAnimBeStates`，每 2 tick 采样并在键变化时立即 flush**（冲压机 256 RPM 时一个工作行程只有 8 tick，不能按 0.5 s 采样）。
 - 乐观更新：`worldPrediction.ts`/`miningPrediction.ts` 先本地预测破坏/放置（草秒破、连锁多目标裂纹、连续挖），服务端 delta/revision 回来后对账；`gameStore` 的 `breakBlock/placeBlock/smartRightClick` 是入口。
@@ -226,6 +226,41 @@ cd /mnt/d/Code/web-modpacks/apps/gateway && npx tsx src/cli-deploy-mod.ts --inst
 - AE2 线缆/部件放置（2026-12-31 修复）：`WorldBridgeService.useAe2PartOn` 正常 `stack.useOn` 失败后**总是**用 null-player 上下文重试，再失败走 `placeAe2PartDirect`（反射 AE2 19.2.17：`CableBusBlock.getStateForPlacement` 建/取 `IPartHost` → `addPart` → 碰撞检查失败回滚 → 导入设置 → 播放声 → 生存扣 1）。失败错误带 `normalErr/bypass/direct/mayInteractClicked/mayInteractTarget/hit/loc` 诊断。**目标格若被掉落物等实体占据，AE2 碰撞检查会判定 obstructed，需先清理**。已在基地认领区块实测 `ae2:white_smart_cable` 放置成功为 `ae2:cable_bus` 并拆除恢复空气。
 
 ### 会话 / 账号
+- **移动端触控（2026-12-31）**：`MobileTouchControls` 左侧主按钮「放置/破坏/连锁破坏」紧贴 2×2 小按钮（旋转/平移/升降/回家）上方对齐；长按方块触发挖掘后，同一手指拖动不再旋转相机，而是实时把破坏目标切到手指下方方块（`WorldCanvas` `longPressTriggered` 分支直接 `updateTouchBreakTarget`，不再走 `goalSpherical`）；长按前移动仍为正常转视角。小按钮「回家」按下在右侧弹出仅含「确认/取消」的紧凑浮窗（`.mobile-home-confirm`，`left:calc(100% + 8px)`），确认后 `sendChat` 执行；指令存 `gameStore.homeCommand`（localStorage `wmp_home_command_v1`，默认 `/sky home`），可在账号菜单设置里修改/恢复默认。所有触控按钮（含回家/确认/取消）都在 `pointerdown` 阻止默认行为、`pointerup` 触发动作并禁用 `contextmenu`/选择，避免手机原生长按震动；世界画布上的手指按下/拖动通过 `updateTouchHover` 同步 `hoverBox` 选择框、`hoverPos` 和 `inspectBlock`（Jade 抬头显示），抬手即清空，`inspectBlock` 用递增序号丢弃过期响应。
+- **多服务器兼容/权限/资源加载（2027-01-01）**：
+  - `BridgeConfig.resolvePackName(server)`：`useMotdAsPackName` 默认 true，运行时 `packName` 取 `server.getMotd()`（server.properties MOTD，也是 MC 列表 ping 显示的文字）；handshake 与 FTB Quests 书名使用它，`packName` 配置只作回退。实测线上 handshake packName=`All the Mods 10 To the Sky`。
+  - 维度：登录后 `bindAccount`/tick/指令传送把 `standingDimension`/`bodyDimension` 设为真实玩家所在维度；`resolveStandingLevel` 优先用该维度，缺失时回退到真实 shadow/在线玩家的 `serverLevel()`；ultimine、外部方块增量、AE2 等使用 `activeActionLevel()`/当前 standing 维度。AE2 距离限制继续忽略（仅保留无线访问点通电检查）。
+  - 动态强制加载：`forceLoadViewRadiusChunks` 默认 3（0 关闭），`PlayerContextService.updateViewChunks` 按 Web 相机/standingPos（guest 按 world.snapshot 中心）动态 `setChunkForced` 一个 (2r+1)^2 方块，半径受 `server.getPlayerList().getViewDistance()` 上限约束；跨会话引用计数，移动相机释放旧区块，`endSession`/`clearBoundAccount`/关服释放；旧 `forceLoadIsland`/`forceLoadIslandChunks` 不再调用。实测线上 view-distance=10 时相机 (4119.5,4113.5) 强制加载 49 区块 [254..260]²，移动到 x=4151.5 后变为 [256..262]²，关闭会话后 `/forceload query` 显示无强制加载区块。
+  - 访客出生点编辑：`guestSpawnEditEnabled` 默认改为 **false**；线上未显式配置所以访客为只读观察者（`auth.info.guestBuildEnabled=false`）；要开放需在桥接配置显式设 true。
+  - 权限等级：新增 `creativePermissionLevel`（默认 2）与 `ftbChunksBypassPermissionLevel`（默认 2），基于当前登录账号的 `ctx.opLevel`（`server.getProfilePermissions`）。旧布尔 `requireOpForCreative`/`enforceFtbChunksClaim` 仅用于旧配置迁移：缺失新字段时 true→2、false→0；`creativePermissionLevel=0` 允许所有已登录账号创造/取物，`ftbChunksBypassPermissionLevel=0` 关闭领地检查。`setCreative`/`give`/`pickBlock`、FTB Chunks 修改/圈地动作、生存传送守卫都按阈值判断。实测非 OP 被拒并提示当前等级 0；临时 OP 后 setCreative 成功，测试后已 deop。
+  - 残留 god：不再给真实 shadow 写入 `Invulnerable/abilities.invulnerable/NoGravity`；god 改为 `LivingIncomingDamageEvent` 对 shadow 取消伤害 + body anchor tick 锚定。`PlayerLoggedInEvent` 会清除旧桥接留下的三元组（Invulnerable && abilities.invulnerable && NoGravity）；`clearShadowGodFlags` 在 shadow 绑定/释放/关服时清理。实测 shadow 在线时受到 `/damage <测试账号> 5` 仍为 20 血，同时 NBT Invulnerable=0、abilities.invulnerable=0、无 NoGravity；关闭后 playerdata 同样无残留。Huyil 5f96 旧数据中的残留三元组会在下次登录（真实客户端或 Web）时清除。
+  - 内置 TLS：`enableTls` 默认 true；`McSharedPortBridge` 在 cert/key 缺失且无在线同步时调用 `SelfSignedCertificate`（纯 JDK EC P-256 自签证书，SAN 取 `tlsSubjectAltNames` 或 localhost/127.0.0.1/本机主机名/IP）生成 `config/tls/fullchain.pem`/`privkey.pem`；`tlsSyncUrl` 在线同步支持无 Bearer token 的 HTTPS JSON 接口（token 非空才发 Authorization），仍按 `tlsReloadIntervalMinutes` 热重载。自签证书用于直连引导，浏览器需信任；公网受信证书仍建议使用真实 CA 证书/同步接口。
+  - 无 SkyblockBuilder 兼容：handshake `capabilities.skyblockBuilder` = `config.skyblockBuilderIntegration && ModList.isLoaded("skyblockbuilder")`；前端 `MobileTouchControls` 在 `skyblockBuilder === false` 且回家指令仍是默认 `/sky home` 时禁用「回家」按钮，若设置里改成 `/spawn` 等自定义指令则仍可用。桥接器本身对 SkyblockBuilder 无硬依赖（只有通用真实登录事件触发其自身逻辑）。
+  - 尚未实现：Web 的微软登录选项（皮肤站兼容微软设置，但前端还没有 OAuth/设备码入口）；全新微软绑定账号若皮肤站仍返回离线 UUID 且服务器无历史 ops/usercache 记录，现有 canonical UUID 纠偏无法凭空识别，需要微软登录拿到真实 UUID/token 才能彻底解决。
+- **AE2 网络按 WAP 区分 + 虚拟相机自由移动（2027-01-01）**：
+  - `WorldBridgeService.teleportTo` 移除生存/OP 领地传送守卫：Web 相机/地图跳转是纯虚拟视角，不再受 `/tp` 权限或 FTB 圈地限制，也不移动真实玩家实体；只有真实命令 `/tp`、`/home`、`/sky home` 走服务器命令权限并触发 `onCommandTeleported` 移动 body+camera。实测非 OP 测试账号 cameraSync 与 `world.teleport` 到远处均成功，body 仍在岛屿 (4119.5,72.2,4113.5)。
+  - AE2 绑定不再扫描“附近第一个 AE2 方块”。`WorldBridgeService.useBlock` 在服务端记录 `WebSessionContext.ae2DirectTerminal=true`（仅实际右键 `open_ae2` / `open_ae2_pattern_access` 时）和 `ae2Dimension`；客户端 RPC 自带的 `directTerminal` 参数被忽略。
+  - 远程 AE2 访问以激活的 `ae2:wireless_access_point` 为网络身份，但**不做自动搜索**：玩家必须右键 WAP 显式绑定。`WorldBridgeService.useBlock` 在 `checkFtbChunkPermission(player,pos,true)` 通过后，遇到 `ae2:wireless_access_point` 即写入会话 `hasAe2Pos/ae2X/Y/Z/ae2Dimension`、`ae2DirectTerminal=false`，返回 `action=bind_ae2_network`；前端显示“已绑定 AE2 无线网络”toast 并刷新 `ae2.status`。控制器/驱动器/ME 箱子槽位不再隐式切换网络。`authorizeRemoteWap` 用 FTB Chunks 的 `checkBlockModifyPermission` 校验绑定 WAP 所在区块权限，并确认该 grid 上有激活 WAP；没有显式绑定/直接终端/配置坐标时提示“请先右键本队 AE2 无线访问点绑定 ME 网络，或直接右键打开本队 ME 终端”。
+  - 直接右键打开的终端（`ctx.ae2DirectTerminal`）无需 WAP，但仍需通过 FTB 圈地权限判断（`authorizeDirectTerminal`）；AE2 没有安全卡时由 FTB 圈地/队伍权限作为多玩家隔离边界，避免全服 ME 网络混在一起。
+  - 统一门禁：`storeFromPlayer`、`extractToPlayer`、`craftFromGrid`、`planCraft`、`submitCraft`、`cancelCraft`、`encodePattern`、`patternProviders`、`transferPattern`、`priorityGet/Set`、`ae2.status/items` 全部经 `requireGrid()`/`authorizePriorityAccess`；`previewPattern` 为纯配方预览不访问网络。`priorityGet/Set` 还检查目标方块是否属于当前绑定网络及其 FTB 圈地权限。前端 `Ae2Terminal` 显示离线时的 `ae2.error`。
+  - 线上探测：测试账号在岛屿附近没有 WAP，`ae2.status` 返回 `online=false` 与无 WAP 错误；伪造 `directTerminal:true` 调 `ae2.extract` 同样被拒（服务端不再信任客户端参数）。
+- **右键/机器 GUI/AE2 扩展修复（2027-01-01）**：
+  - `world.use` 新增 `look`（同步玩家朝向）、`hit`（方块内局部命中点构造 `BlockHitResult`）、`shift`（执行期间 `setShiftKeyDown` 并在 finally 恢复）；在打开 AE2/Flux/通用机器 GUI 前，先对非 BlockItem 手持物品执行 `onItemUseFirst` 与 `useOn`，工具/扳手/配置器/内存卡消费后直接返回 `interacted`，不再被 GUI 抢先吞掉。新增 `world.useItem`（`Item.use` 右键空气/主动物品，返回 consumed/usingItem），前端无方块命中时调用 `useHeldItem`；`WorldCanvas` 传入命中点与相机视线方向，桌面右键传 `shiftKey`。
+  - Mekanism GUI：`ContainerBridgeService` 新增 `menu.action`（已入审计），目前白名单 `dump_chemical`，对实现 `mekanism.common.tile.interfaces.IHasDumpButton` 的机器（冶金灌注机/灌注工厂）反射调用 `dump()` 并清空化学品罐；`buildMenuState` 对可清空机器下发 `actions:[{id:"dump_chemical",label,tankIndex:0}]`。前端 store 新增 `machineAction`；`MachineModal` 原版模式按 `mekanism:gui/dump.png` 在冶金灌注机 (16,59,21×10)/工厂 (148或182,76,21×10) 绘制按钮，框架模式化学品卡片增加清空按钮；`guiLayouts.ts` 修正 `infusing` 工厂按化学品工厂布局（`invLabelY = invYItem - 10`）；未建模的 Mekanism 机器在 `genericMekLayout` 回退 `mekanism:gui/base.png`（slice 4 + 真实槽框）不再灰底。
+  - AE2 存储统计：`getNetworkStatusJson` 通过 `IChestOrDrive` 接口遍历 `IGrid.getMachineClasses()`/`getMachines`，覆盖核心驱动器、MEChest、ExtendedAE Ex Drive、ExpandedAE Colorable Drive、MEGA Cell Dock 等；每个槽独立 try/catch，缺失 `getUsedBytes/getTotalBytes/getStoredItemTypes/getTotalItemTypes` 的 addon 电池用 `safeLongMetric` 返回 0 并标记 `metricsAvailable:false`，不再中止整类扫描。`classifyKeyKind` 新增 `energy`（AppliedFlux/FE/GTEU）与 `source`（Arseng），前端 `Ae2Terminal` 显示能量/源力分桶、tooltip 单位与对应槽位配色。
+  - AE2 合成依赖树：`planCraft` 通过 `ICraftingPlan.patternTimes()` 输出 `recipes:[{times,outputs:[{id,kind,amount}],inputs:[...]}]`；`Ae2CraftRequestModal` 新增「依赖树/步骤列表」切换、仅缺料过滤、节点数量/执行次数/缺料标记，点击节点打开配方查看器（ae2ct 风格提交前树）。
+  - AE2 样板接口终端搜索增加「全部/产物/输入」范围切换，输入匹配 `pattern.inputs`。
+  - 已构建并部署线上；WS 冒烟：`ae2.status` 仍要求先绑定 WAP，`menu.action dump_chemical` 对非灌注机返回“该机器没有可清空的化学品槽”，`world.use` 空目标返回 none，`world.useItem` 对钻石返回 none/consumed=false。真实 Mekanism 灌注机与真实 AE2 WAP 基地未在线上实测，需在有对应机器的存档验证。
+- **AE 虚拟背包与拾取优先入 ME（2027-01-01）**：
+  - `PlayerContextService.getPlayerStateJson()` 在已登录且绑定并通电的 ME 网络存在时，追加 `ae:true` 的虚拟物品槽（真实物品仍在 ME 中，不改物理背包）；`aeInventoryLinked` 标记网络已连接通电。前端 `WorkbenchDock` 显示「ME」徽标与对应提示，点击虚拟条目装备时 `player.setHotbarSlot` 检测物理背包不存在该物品，则从 ME 按需取出一组（受最大堆叠限制）放入快捷栏并选中；`Ae2BridgeAdapter.withdrawItemStack()` 负责 `meExtract` 并失效缓存。仅 `item` 类型键进入虚拟背包，非物品（流体/化学品/能量等）不伪装成可装备物品。
+  - 拾取优先入 ME：`WorldBridgeService.pickupItems()` 与连锁采集 `collectNewDrops()` 在 `isAe2PoweredForInventory()` 为真时先 `meInsert`，剩余部分才进物理背包；普通自然拾取由 `WebModpacksBridgeMod.onItemEntityPickup(ItemEntityPickupEvent.Pre)` 拦截，对当前 Web 会话执行者（shadow/proxy，通过 `SessionManager.allSessions()` 查 UUID，因 tick 线程没有 ThreadLocal 会话）把掉落物写入已绑定且通电的 ME，成功后 `stack.shrink(inserted)` 并 `setCanPickup(TriState.FALSE)`，AE 满时自动回落原版拾取。`Ae2BridgeAdapter.isNetworkPoweredForUse()` 用 `IGrid.getEnergyService().isNetworkPowered()` 判定，未绑定/未通电时不拦截。
+  - AE 物品列表修正：`StorageService.getCachedInventory()` 是聚合库存正解（`NetworkStorage` 的无参 `getAvailableStacks()` 默认返回空计数器）；`collectAvailableStacks()` 优先用它并回退 `getAvailableStacks(KeyCounter)`。遍历 `KeyCounter` 时通过公共接口 `it.unimi.dsi.fastutil.objects.Object2LongMap$Entry` 的 `getKey()/getLongValue()`（避免对包私有实现类反射导致 `IllegalAccessException` 使列表恒空）；`countInMeStorage` 同样修正。
+  - 实测（线上 `atm10s` 保留的测试台：创造能源元件 + 控制器 + `wireless_access_point[facing=east]` + 驱动器 + 1k 物品元件）：AE 通电绑定后 `ae2.status.items` 正确返回已存物品，`player.state` 追加虚拟 `ae:true` 条目；点击装备把 ME 中的铜锭/青金石锭取出到快捷栏并从 ME 扣除；在角色脚下生成的铁锭被自然拾取事件直接写入 ME（物理背包铁锭数量不变，AE 与虚拟背包同步增加）。
+  - Create 扳手：`world.use` 前置 `onItemUseFirst`/`useOn` 路径实测有效——手持 `create:wrench` 对 `create:shaft` 侧面点击，`axis` 从 `y` 变为 `x` 且扳手保留；端面点击按 Create 规则不旋转。Create 6.0.10 的 `BeltBlock.onWrenched` 仅处理 `CASING=true`（拆外壳）与 `PART=PULLEY`（转为 middle 并返还轴），普通传送带返回 `PASS`，该版本不存在「扳手敲普通传送带缩一格」逻辑；需在对应版本/带外壳或皮带轮上另行验证。
+- **JEI 单键切换（2026-12-31）**：OP 的 JEI 模式不再用「查看配方/获取物品」双按钮分段开关，改为 `.jei-mode-toggle` 单按钮（显示 `JEI：查看配方 ⇄` / `JEI：获取物品 ⇄`，点击翻转 `jeiGiveMode`，`aria-pressed` 反映是否取物）；390×844 竖屏手机 JEI 浮窗宽 118px 时按钮 100×32 无溢出，实测点一下切到取物后点石头 +64 并自动/手动切回查看。手机验证统一用竖屏视口（如 390×844 + `?touch=1`），不要再用 1440×900 代替。
+- **Huyil 离线 UUID 纠偏（2026-12-31）**：皮肤站对 Huyil 可能返回离线 UUID `54856df6-1ab9-3592-962c-7221ef378bb3`，而服务器真实账号（ops.json/playerdata/FTB/Skyblock）是 `5f96d952-c645-4de7-b9ad-c6b94417c08d`；旧逻辑直接使用皮肤站 UUID，导致 Huyil 登录成新玩家（opLevel 0、被塞进 spawn team）。`PlayerContextService.reconcileOnlineAccountUuid` 现在在在线模式服务器上检测「认证 UUID == OfflinePlayer:name 的离线 UUID」时，按同名优先从 ops.json（再 usercache.json 且已有 playerdata）找非离线 UUID 作为 canonical UUID；同时在线模式不再用同名回退把会话绑到其他 UUID。前端 direct vault 在 `refreshLogin`/`switchSavedAccount` 成功后始终 upsert 返回的 canonical session.uuid，把旧的 54856 记录迁移到 5f96；`readDirectVault` 去重时优先保留 activeUuid 记录。ops.json 中 Huyil(5f96) 的 level 4 一直保留，刷新/重新登录后自动恢复 OP 与旧岛屿数据。
+- **账号列表去重（2026-12-31）**：直连模式的已保存账号在浏览器 `localStorage` 的 `wmp_direct_vault_v1`（`apps/web/src/lib/direct-auth.ts`）；此前 `upsertDirectAccount` 只按原始 UUID 字符串去重，旧数据里 UUID 带/不带连字符或同名重新登录会多出一行。现已在读取/写入/切换/删除时统一规范化 UUID（去连字符小写）并按名字大小写不敏感去重，刷新页面即可折叠同账号重复行。不同名字的账号（如主账号与测试账号）属于独立记录，不会也不应自动合并，可在入口页点该行 × 移除。
+- **OP 创造/JEI 取物（2026-12-31）**：`player.setCreative` 对 shadow 真实玩家调用 `ServerPlayer.setGameMode(CREATIVE/SURVIVAL)`（保留 god），对 proxy 作用于在线真实客户端；`player.give` 允许 OP 在生存模式下使用（供 JEI 取物开关）。前端 `gameStore.jeiGiveMode`（localStorage `wmp_jei_give_mode_v1`）在 JEI 头部为 OP 显示「查看配方 / 获取物品」开关：取物模式下桌面点击与手机触控点按都直接给一组（Shift 丢地），右键仍查配方；非 OP 创造角色保留原有左键取物。
 - **同账号单会话**：`auth.login/auth.restore` 成功后 `BridgeDispatcher.enforceSingleAccountSession` 会把其他同 uuid 已登录会话保存背包、清理 avatar/viewport、`clearAccount` 并从 SessionManager 移除；旧浏览器标签不会被推送踢出事件，其后续 RPC 按 guest 处理，刷新/重新登录即可恢复。
 - **WS 断线清理**：`WsClientRegistry` 记录每条连接的 sessionIds（`McSharedPortBridge.dispatchSingleRpc`/`BridgeNettyServer.handleWsRpc` 记录）；连接关闭 → 回调到服务器线程 `cleanupDisconnectedSession`：若同一 session 还有其他活连接（多标签同 guestId）则跳过；否则保存背包、清理 avatar/viewport、移除会话。空闲会话也有 prune。
 - 注意：智能体用账号做 WS 探测登录会**挤掉用户当前浏览器会话**；每次探测结束必须 `session.close`（并尽量少登录）。
@@ -278,4 +313,16 @@ cd /mnt/d/Code/web-modpacks/apps/gateway && npx tsx src/cli-deploy-mod.ts --inst
 - `142759d` 账号菜单与控制面板、状态 HUD、相机重定位、区块增量重网格、鱼/水生生物
 - `7635051` WS 流量统计；`ad1a7ca` 击退/生物平滑；`b306dcd` 羊/实体同步
 
+## 13. Mekanism GUI / 材质交接（2027-01-01）
+
+- 完整状态与后续清单见 [docs/mekanism-gui-handoff.md](./docs/mekanism-gui-handoff.md)。
+- 已提交：`8ea687d` 检查点（此前工作区改动，版本 `0.10.0`）、`b0b5c9e` Mekanism 控制面板、`4ac5cea` 传输类型标签修正、`8d08cb5` 风车/涡轮动画追踪与转子网格跳过。
+- 当前 Web `0.13.0` 已部署；后端 `mek_side_config/mek_auto_eject/mek_redstone_mode/mek_upgrade_install/mek_upgrade_uninstall/mek_side_clear_all` 已在真实冶金灌注机实测；风车/涡轮 `world.inspect` 已返回 `mekWind/mekTurbine` 数据。
+- 已完成 atlas 重新提取并上传（含 `mekanismgenerators:render/wind_generator`、`render/turbine`）；风车/涡轮 `world.inspect` 已返回 `mekWind/mekTurbine` 数据。待完成：浏览器画面/逐项 UI 回归、真实多方块/工厂动作验证、更多机器布局逐台核对。
+
 [![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
+
+## 14. 直连证书失败确认弹窗
+
+- 云服务器自定义 CA 签发服务已撤回：`wmp-tls-issuer` 服务/脚本/CA 私钥/缓存已从云服务器删除，`proxy/app.conf` 恢复为原 `/_internal/tls-sync` 静态 bundle alias。
+- Web 端新增 `DirectTlsConfirmModal`：当直连 HTTPS/WSS 目标连续连接失败（attempt≥2）时弹出确认框，说明浏览器会拦截过期/无效证书，提供「打开目标页面确认证书」「我已确认，重试连接」「返回入口」。浏览器不允许网页绕过证书校验，需在目标页证书警告中手动确认后重试。

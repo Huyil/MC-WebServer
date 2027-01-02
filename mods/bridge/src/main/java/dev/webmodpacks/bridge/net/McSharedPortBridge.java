@@ -81,6 +81,7 @@ public class McSharedPortBridge {
     private final BridgeDispatcher dispatcher;
     private final WsClientRegistry registry;
     private final Path configDir;
+    private final MinecraftServer server;
     private volatile SslContext sslContext;
     private volatile long lastCertMtime = -1L;
     private volatile long lastKeyMtime = -1L;
@@ -95,14 +96,19 @@ public class McSharedPortBridge {
     private List<?> mcConnectionsList;
 
     public McSharedPortBridge(BridgeConfig config, BridgeDispatcher dispatcher, WsClientRegistry registry) {
-        this(config, dispatcher, registry, null);
+        this(config, dispatcher, registry, null, null);
     }
 
     public McSharedPortBridge(BridgeConfig config, BridgeDispatcher dispatcher, WsClientRegistry registry, Path configDir) {
+        this(config, dispatcher, registry, configDir, null);
+    }
+
+    public McSharedPortBridge(BridgeConfig config, BridgeDispatcher dispatcher, WsClientRegistry registry, Path configDir, MinecraftServer server) {
         this.config = config;
         this.dispatcher = dispatcher;
         this.registry = registry;
         this.configDir = configDir;
+        this.server = server;
         this.sslContext = loadSslContextFromDisk();
         if (config.enableTls) {
             long intervalMin = Math.max(1L, config.tlsReloadIntervalMinutes);
@@ -113,9 +119,44 @@ public class McSharedPortBridge {
     private boolean isTlsAutoSyncEnabled() {
         return config.enableTls
             && config.tlsSyncUrl != null
-            && config.tlsSyncUrl.trim().startsWith("https://")
-            && config.tlsSyncToken != null
-            && !config.tlsSyncToken.isBlank();
+            && config.tlsSyncUrl.trim().startsWith("https://");
+    }
+
+    private List<String> resolveTlsSubjectAltNames() {
+        List<String> names = new ArrayList<>();
+        if (config.tlsSubjectAltNames != null) {
+            for (String name : config.tlsSubjectAltNames) {
+                if (name != null && !name.isBlank()) names.add(name.trim());
+            }
+        }
+        if (names.isEmpty()) {
+            names.add("localhost");
+            names.add("127.0.0.1");
+            try {
+                java.net.InetAddress local = java.net.InetAddress.getLocalHost();
+                if (local.getHostName() != null && !local.getHostName().isBlank()) names.add(local.getHostName());
+                if (local.getHostAddress() != null && !local.getHostAddress().isBlank()) names.add(local.getHostAddress());
+            } catch (Throwable ignored) {}
+        }
+        return names;
+    }
+
+    private boolean ensureSelfSignedCertificate(Path certPath, Path keyPath) {
+        if (!config.tlsAutoGenerateSelfSigned || isTlsAutoSyncEnabled()) return false;
+        if (Files.exists(certPath) && Files.exists(keyPath)) return false;
+        try {
+            SelfSignedCertificate.generate(certPath, keyPath, resolveTlsSubjectAltNames());
+            WebModpacksBridgeMod.LOGGER.warn(
+                "[WebModpacksBridge] Generated built-in self-signed TLS certificate for {} at {} (SAN={}); browsers must trust it for direct wss:// unless replaced by a public CA certificate",
+                server != null ? "MC port " + server.getPort() : "direct connect",
+                certPath,
+                resolveTlsSubjectAltNames()
+            );
+            return true;
+        } catch (Throwable t) {
+            WebModpacksBridgeMod.LOGGER.warn("[WebModpacksBridge] Failed to generate self-signed TLS certificate: {}", t.getMessage());
+            return false;
+        }
     }
 
     private Path getEffectiveCertPath() {
@@ -147,19 +188,18 @@ public class McSharedPortBridge {
 
     private SslContext loadSslContextFromDisk() {
         if (!config.enableTls) return null;
-        if (config.tlsCertPath == null || config.tlsCertPath.isBlank() || config.tlsKeyPath == null || config.tlsKeyPath.isBlank()) {
+        Path certPath = getEffectiveCertPath();
+        Path keyPath = getEffectiveKeyPath();
+        if ((!Files.exists(certPath) || !Files.exists(keyPath)) && !ensureSelfSignedCertificate(certPath, keyPath)) {
             if (!isTlsAutoSyncEnabled()) {
-                WebModpacksBridgeMod.LOGGER.warn("[WebModpacksBridge] enableTls=true but tlsCertPath/tlsKeyPath is blank; TLS disabled");
+                WebModpacksBridgeMod.LOGGER.warn("[WebModpacksBridge] TLS cert/key not found (cert={}, key={}); TLS disabled", certPath, keyPath);
+            } else {
+                WebModpacksBridgeMod.LOGGER.info("[WebModpacksBridge] TLS cert/key not found yet (cert={}, key={}); waiting for online sync", certPath, keyPath);
             }
             return null;
         }
         try {
-            Path certPath = resolveConfigFile(config.tlsCertPath.trim());
-            Path keyPath = resolveConfigFile(config.tlsKeyPath.trim());
-            if (!Files.exists(certPath) || !Files.exists(keyPath)) {
-                WebModpacksBridgeMod.LOGGER.warn("[WebModpacksBridge] TLS cert/key not found (cert={}, key={}); waiting for auto-sync or disk file", certPath, keyPath);
-                return null;
-            }
+            if (!Files.exists(certPath) || !Files.exists(keyPath)) return null;
             byte[] certBytes = Files.readAllBytes(certPath);
             byte[] keyBytes = Files.readAllBytes(keyPath);
             SslContext ctx = SslContextBuilder.forServer(
@@ -204,9 +244,11 @@ public class McSharedPortBridge {
             HttpRequest.Builder rb = HttpRequest.newBuilder()
                 .uri(URI.create(url))
                 .timeout(Duration.ofSeconds(15))
-                .header("Authorization", "Bearer " + config.tlsSyncToken.trim())
                 .header("Accept", "application/json")
                 .GET();
+            if (config.tlsSyncToken != null && !config.tlsSyncToken.isBlank()) {
+                rb.header("Authorization", "Bearer " + config.tlsSyncToken.trim());
+            }
             if (this.lastCertSha256 != null && !this.lastCertSha256.isEmpty() && this.sslContext != null) {
                 rb.header("If-None-Match", "\"" + this.lastCertSha256 + "\"");
             }

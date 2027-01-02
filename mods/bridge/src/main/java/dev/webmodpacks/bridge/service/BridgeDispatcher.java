@@ -31,6 +31,7 @@ public class BridgeDispatcher {
         "world.place",
         "world.break",
         "world.use",
+        "world.useItem",
         "world.createScrollSet",
         "world.attackEntity",
         "world.interactEntity",
@@ -40,9 +41,13 @@ public class BridgeDispatcher {
         "teams.create",
         "teams.action",
         "menu.transfer",
+        "menu.action",
         "player.setCreative",
         "player.give",
         "player.dropItem",
+        "player.control",
+        "player.moveTo",
+        "player.stopMove",
         "ae2.store",
         "ae2.extract",
         "ae2.craftGrid",
@@ -108,6 +113,8 @@ public class BridgeDispatcher {
         "auth.login",
         "auth.restore",
         "auth.logout",
+        "auth.ms.start",
+        "auth.ms.poll",
         "session.close",
         "menu.close"
     );
@@ -188,13 +195,14 @@ public class BridgeDispatcher {
         caps.addProperty("ftbChunks", chunksAdapter.isAvailable());
         caps.addProperty("ftbTeams", teamsAdapter.isAvailable());
         caps.addProperty("ftbUltimine", worldService.isUltimineAvailable());
+        caps.addProperty("skyblockBuilder", config.skyblockBuilderIntegration && net.neoforged.fml.ModList.get().isLoaded("skyblockbuilder"));
         caps.addProperty("jadeNbt", true);
 
         JsonObject obj = new JsonObject();
         obj.addProperty("protocolVersion", 2);
         obj.addProperty("mode", "live");
         obj.addProperty("packId", config.packId);
-        obj.addProperty("packName", config.packName);
+        obj.addProperty("packName", config.resolvePackName(server));
         obj.addProperty("mcVersion", server.getServerVersion());
         obj.addProperty("loaderVersion", "neoforge-" + NeoForgeVersion.getVersion());
         obj.addProperty("modVersion", WebModpacksBridgeMod.MOD_VERSION);
@@ -202,12 +210,13 @@ public class BridgeDispatcher {
         obj.addProperty("tps", Math.round(tps * 10.0) / 10.0);
         obj.addProperty("mspt", Math.round(mspt * 10.0) / 10.0);
         obj.addProperty("onlinePlayers", server.getPlayerCount());
-        obj.addProperty("dimension", config.dimension);
+        obj.addProperty("dimension", playerService.isLoggedIn() && playerService.getStandingDimension() != null
+            ? playerService.getStandingDimension() : config.dimension);
         obj.add("capabilities", caps);
         obj.addProperty("assetPackAvailable", false);
         obj.addProperty("bridgeConnected", true);
         obj.addProperty("sharedPort", config.shareMcPort);
-        obj.addProperty("authMode", "yggdrasil");
+        obj.addProperty("authMode", authService.isMicrosoftAuthEnabled() ? "yggdrasil+microsoft" : "yggdrasil");
         obj.addProperty("activeWebSessions", sessionManager.activeSessionCount());
         return obj;
     }
@@ -221,6 +230,30 @@ public class BridgeDispatcher {
         // Handle menu.close without hopping onto main thread
         if ("menu.close".equals(method)) {
             return new JsonObject();
+        }
+        // Microsoft Device Code Flow: run all outbound HTTP calls off the MC server main thread
+        if ("auth.ms.start".equals(method)) {
+            return authService.msStart();
+        }
+        if ("auth.ms.poll".equals(method)) {
+            AuthBridgeService.MsAuthResult pollRes = authService.pollMicrosoftOffThread(params);
+            if (!pollRes.ok() || !"complete".equals(pollRes.status())) {
+                return authService.toMsPollJson(pollRes);
+            }
+            return executor.callSync(() -> sessionManager.runWithSession(sid, () -> {
+                WebSessionContext ctx = sessionManager.current();
+                playerService.beforeAction();
+                try {
+                    JsonObject res = authService.completeMicrosoftLogin(pollRes);
+                    enforceSingleAccountSession(sid, res);
+                    if (auditLogService != null) {
+                        auditLogService.record(ctx, "auth.ms.poll", pollRes.name() != null ? pollRes.name() : "microsoft", null, res.has("ok") && res.get("ok").getAsBoolean(), null);
+                    }
+                    return res;
+                } finally {
+                    playerService.afterAction();
+                }
+            }));
         }
         // P1.1: Serve recipes.catalog asynchronously off the MC main thread
         if ("recipes.catalog".equals(method)) {
@@ -279,7 +312,13 @@ public class BridgeDispatcher {
                             : "观察者模式仅支持浏览，请先登录皮肤站账号");
                     }
                 }
-                JsonElement res = dispatchInternal(method, params, sid);
+                JsonElement res;
+                playerService.beforeAction();
+                try {
+                    res = dispatchInternal(method, params, sid);
+                } finally {
+                    playerService.afterAction();
+                }
                 if (AUDITED_METHODS.contains(method) && auditLogService != null) {
                     String detail = null;
                     if ("auth.login".equals(method) && res instanceof JsonObject jo && jo.has("ok") && !jo.get("ok").getAsBoolean()) {
@@ -334,12 +373,17 @@ public class BridgeDispatcher {
         out.addProperty("sharedPort", config.shareMcPort);
         out.addProperty("mcPort", server.getPort());
         out.addProperty("standalonePortEnabled", config.enableStandalonePort);
-        out.addProperty("authMode", "yggdrasil");
+        out.addProperty("authMode", authService.isMicrosoftAuthEnabled() ? "yggdrasil+microsoft" : "yggdrasil");
+        out.addProperty("microsoftAuthEnabled", authService.isMicrosoftAuthEnabled());
         out.addProperty("usingStaticToken", config.token != null && !config.token.isBlank());
-        out.addProperty("requireOpForCreative", config.requireOpForCreative);
-        out.addProperty("enforceFtbChunksClaim", config.enforceFtbChunksClaim);
+        out.addProperty("creativePermissionLevel", config.creativePermissionLevel);
+        out.addProperty("ftbChunksBypassPermissionLevel", config.ftbChunksBypassPermissionLevel);
+        // Legacy flags kept for older panels; the actual checks use the per-account permission thresholds above.
+        out.addProperty("requireOpForCreative", config.creativePermissionLevel > 0);
+        out.addProperty("enforceFtbChunksClaim", config.ftbChunksBypassPermissionLevel > 0);
         out.addProperty("allowGuestSpectator", config.allowGuestSpectator);
         out.addProperty("guestBuildEnabled", config.guestSpawnEditEnabled);
+        out.addProperty("forceLoadViewRadiusChunks", config.forceLoadViewRadiusChunks);
         out.addProperty("maxWsConnections", config.maxWsConnections);
         out.addProperty("maxRpcPerSecond", config.maxRpcPerSecond);
         out.addProperty("auditTotal", auditLogService != null ? auditLogService.getTotalCount() : 0L);
@@ -370,10 +414,7 @@ public class BridgeDispatcher {
                 String norm = SessionManager.normalizeSessionId(targetId);
                 if (!norm.isEmpty()) {
                     try {
-                        sessionManager.runWithSession(norm, () -> {
-                            playerService.saveCurrentAccountInventory();
-                            return null;
-                        });
+                        playerService.endSession(norm);
                     } catch (Exception ignored) {}
                     webAvatarService.cleanupSession(norm);
                     worldService.removeViewport(norm);
@@ -403,10 +444,7 @@ public class BridgeDispatcher {
             String otherSid = other.sessionId;
             if (otherSid == null || otherSid.equals(current)) continue;
             try {
-                sessionManager.runWithSession(otherSid, () -> {
-                    playerService.saveCurrentAccountInventory();
-                    return null;
-                });
+                playerService.endSession(otherSid);
             } catch (Exception ignored) {}
             try { webAvatarService.cleanupSession(otherSid); } catch (Throwable ignored) {}
             try { worldService.removeViewport(otherSid); } catch (Throwable ignored) {}
@@ -420,7 +458,7 @@ public class BridgeDispatcher {
         return switch (method) {
             case "server.handshake" -> buildHandshake();
             case "session.close" -> {
-                playerService.saveCurrentAccountInventory();
+                playerService.endSession(sid);
                 webAvatarService.cleanupSession(sid);
                 worldService.removeViewport(sid);
                 sessionManager.removeSession(sid);
@@ -432,6 +470,7 @@ public class BridgeDispatcher {
             case "world.place" -> worldService.placeBlock(params);
             case "world.break" -> worldService.breakBlock(params);
             case "world.use" -> worldService.useBlock(params);
+            case "world.useItem" -> worldService.useItem(params);
             case "world.createScrollGet" -> worldService.getCreateScrollValues(params);
             case "world.createScrollSet" -> worldService.setCreateScrollValue(params);
             case "create.filterGet" -> createFilterAdapter.getBlockFilters(params);
@@ -455,6 +494,7 @@ public class BridgeDispatcher {
             case "teams.action" -> teamsAdapter.teamAction(params, worldService.getActiveLevel(), worldService.getLastCenterX(), worldService.getLastCenterZ());
             case "menu.open", "menu.state" -> containerService.openOrState(params);
             case "menu.transfer" -> containerService.transfer(params);
+            case "menu.action" -> containerService.action(params);
             case "menu.close" -> new JsonObject();
             case "player.state" -> playerService.getPlayerStateJson();
             case "player.setMode" -> playerService.setMode(params);
@@ -485,6 +525,10 @@ public class BridgeDispatcher {
                 webAvatarService.refreshHeldItem();
                 yield res;
             }
+            case "player.control" -> playerService.playerControlRpc(params);
+            case "player.moveTo" -> playerService.playerMoveToRpc(params);
+            case "player.stopMove" -> playerService.playerStopMoveRpc(params);
+            case "player.input" -> playerService.playerInputRpc(params);
             case "recipes.catalog" -> recipeService.getCatalogJson();
             case "recipes.preview" -> recipeService.previewGrid(params);
             case "recipes.craft" -> recipeService.craft(params);

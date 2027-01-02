@@ -2,10 +2,22 @@ import type { MachineMenuState, MachineSlot } from '@wmp/protocol';
 import type { InvOrigin } from '../components/VanillaPlayerInventory';
 import type { VanillaGuiBar, VanillaGuiLabel, VanillaGuiRegion, VanillaGuiSlot } from '../components/VanillaGui';
 
+export interface VanillaGuiButton {
+  id: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  texture?: string;
+  label?: string;
+  title?: string;
+}
+
 export interface VanillaGuiLayout {
   width: number;
   height: number;
   texture?: string | null;
+  buttons?: VanillaGuiButton[];
   textureRect?: { x: number; y: number; w: number; h: number };
   textureSlice?: number;
   textureStretch?: boolean;
@@ -13,6 +25,16 @@ export interface VanillaGuiLayout {
   regions?: VanillaGuiRegion[];
   /** Slot frame texture: undefined = vanilla slot sprite, null = none (baked into background) */
   slotTexture?: string | null;
+  /** Background fallback mode when texture is missing/omitted ('none' = transparent/frameless, 'dark' = dark industrial panel) */
+  bgVariant?: 'vanilla' | 'dark' | 'none';
+  /** Window chrome theme for the surrounding VanillaWindow footer */
+  windowTheme?: 'dark' | 'light' | 'frameless';
+  /** Default title label color */
+  titleColor?: string;
+  /** Default title label drop shadow */
+  titleShadow?: boolean;
+  /** Extra CSS class applied to VanillaGui root */
+  guiClassName?: string;
 }
 
 export const VANILLA_GENERIC_54: VanillaGuiLayout = {
@@ -206,6 +228,7 @@ export interface MekMachineSpec {
   fluidBar?: MekBarSpec;
   gauge?: MekBarSpec;
   extraBars?: MekBarSpec[];
+  buttons?: VanillaGuiButton[];
 }
 
 const MEK_INV_DEFAULT: InvOrigin = { x: 7, y: 83, hotbarY: 141 };
@@ -410,6 +433,7 @@ const MEK_METALLURGIC_INFUSER: MekMachineSpec = {
   progress: MEK_PROGRESS_RIGHT(72, 47),
   powerBar: MEK_POWER_BAR(164, 15),
   chemBar: MEK_CHEM_BAR(7, 15, 6, 54, 'up'),
+  buttons: [{ id: 'dump_chemical', x: 16, y: 59, w: 21, h: 10, texture: 'mekanism:gui/dump.png', title: '清空化学品槽' }],
 };
 
 const MEK_COMBINER: MekMachineSpec = {
@@ -497,7 +521,7 @@ const FACTORY_TIERS: Record<string, FactoryTierSpec> = {
 
 function buildFactorySpec(tierName: string, factoryType: string): MekMachineSpec {
   const tier = FACTORY_TIERS[tierName] ?? FACTORY_TIERS.basic;
-  const isChemical = factoryType === 'injecting' || factoryType === 'compressing' || factoryType === 'purifying';
+  const isChemical = factoryType === 'injecting' || factoryType === 'compressing' || factoryType === 'purifying' || factoryType === 'infusing';
   const isSawing = factoryType === 'sawing';
   const height = isSawing ? 104 : isChemical ? 91 : 84;
   const invYItem = isSawing ? 105 : isChemical ? 95 : 85;
@@ -531,7 +555,7 @@ function buildFactorySpec(tierName: string, factoryType: string): MekMachineSpec
     width: tier.width,
     height,
     inv: { x: tier.invX, y: invYItem - 1, hotbarY: invYItem + 57 },
-    invLabelY: invYItem - 12,
+    invLabelY: invYItem - 10,
     slots,
     ordered,
     powerBar: MEK_POWER_BAR(tier.width - 13, 15, isSawing ? 73 : 52),
@@ -539,6 +563,17 @@ function buildFactorySpec(tierName: string, factoryType: string): MekMachineSpec
       ? MEK_CHEM_BAR(6, 75, tier.width === 210 ? 174 : 140, 6, 'right')
       : undefined,
     extraBars,
+    buttons: isChemical
+      ? [{
+          id: 'dump_chemical',
+          x: tier.width === 210 ? 182 : 148,
+          y: 76,
+          w: 21,
+          h: 10,
+          texture: 'mekanism:gui/dump.png',
+          title: '清空化学品槽',
+        }]
+      : undefined,
   };
 }
 
@@ -578,6 +613,14 @@ function isLeftRole(role: MachineSlot['role']): boolean {
 }
 
 function genericMekLayout(machine: MachineMenuState): MekanismLayoutResult {
+  const id = machine.blockId;
+  const isMek =
+    machine.uiStyle === 'mekanism' ||
+    id.startsWith('mekanism:') ||
+    id.startsWith('mekanismgenerators:');
+  const isCreate =
+    id.startsWith('create:') || id.startsWith('create_enchantment_industry:');
+  const isOritech = id.startsWith('oritech:');
   const left: MachineSlot[] = [];
   const right: MachineSlot[] = [];
   const upgrades: MachineSlot[] = [];
@@ -630,10 +673,10 @@ function genericMekLayout(machine: MachineMenuState): MekanismLayoutResult {
       pct,
       direction: 'up',
       texture: 'mekanism:gui/bar/vertical_power.png',
-      bg: 'rgba(0,0,0,0.45)',
+      bg: 'rgba(0,0,0,0.55)',
       kind: 'energy',
     });
-    labels.push({ x: 171, y: 72, text: `${pct}%`, color: '#7ef0a8', size: 0.9 });
+    labels.push({ x: 161, y: 18, text: `${pct}%`, color: '#4ade80', align: 'right', size: 0.8, shadow: true });
   }
   if (machine.progress && machine.progress.max > 0) {
     const pct = Math.min(100, Math.round((machine.progress.current / machine.progress.max) * 100));
@@ -644,11 +687,11 @@ function genericMekLayout(machine: MachineMenuState): MekanismLayoutResult {
       h: 9,
       pct,
       direction: 'right',
-      color: 'rgba(255,255,255,0.8)',
-      bg: 'rgba(0,0,0,0.3)',
+      color: 'rgba(226,232,240,0.88)',
+      bg: 'rgba(0,0,0,0.45)',
       kind: 'progress',
     });
-    labels.push({ x: 98, y: 50, text: `${pct}%`, align: 'center', size: 0.8 });
+    labels.push({ x: 98, y: 50, text: `${pct}%`, align: 'center', color: '#e2e8f0', size: 0.8, shadow: true });
   }
   (machine.fluids ?? []).forEach((fl, i) => {
     const pct = fl.capacity > 0 ? Math.min(100, Math.round((fl.amount / fl.capacity) * 100)) : 0;
@@ -660,7 +703,7 @@ function genericMekLayout(machine: MachineMenuState): MekanismLayoutResult {
       pct,
       direction: 'up',
       color: '#3ea8ff',
-      bg: 'rgba(0,0,0,0.45)',
+      bg: 'rgba(0,0,0,0.55)',
       kind: 'fluid',
       tankIndex: i,
     });
@@ -675,17 +718,88 @@ function genericMekLayout(machine: MachineMenuState): MekanismLayoutResult {
       pct,
       direction: 'up',
       color: ch.color || '#a77bff',
-      bg: 'rgba(0,0,0,0.45)',
+      bg: 'rgba(0,0,0,0.55)',
       kind: 'chemical',
     });
   });
+
+  if (isCreate) {
+    return {
+      layout: {
+        width,
+        height,
+        texture: null,
+        bgVariant: 'none',
+        windowTheme: 'frameless',
+        slotTexture: null,
+        titleColor: '#f8fafc',
+        titleShadow: true,
+        guiClassName: 'vg-theme-create',
+        buttons: [],
+      },
+      slotPositions,
+      bars,
+      labels,
+      slotRoles,
+    };
+  }
+
+  if (isMek) {
+    return {
+      layout: {
+        width,
+        height,
+        texture: 'mekanism:gui/inner_screen.png',
+        textureSlice: 4,
+        bgVariant: 'dark',
+        windowTheme: 'dark',
+        slotTexture: MEK_SLOT_TEXTURE,
+        titleColor: '#e2e8f0',
+        titleShadow: true,
+        guiClassName: 'vg-theme-mek',
+        buttons: [],
+      },
+      slotPositions,
+      bars,
+      labels,
+      slotRoles,
+    };
+  }
+
+  if (isOritech) {
+    return {
+      layout: {
+        width,
+        height,
+        texture: 'oritech:textures/gui/bedrock_panel_dark.png',
+        textureSlice: 4,
+        bgVariant: 'dark',
+        windowTheme: 'dark',
+        slotTexture: null,
+        titleColor: '#e2e8f0',
+        titleShadow: true,
+        guiClassName: 'vg-theme-dark',
+        buttons: [],
+      },
+      slotPositions,
+      bars,
+      labels,
+      slotRoles,
+    };
+  }
 
   return {
     layout: {
       width,
       height,
-      texture: null,
-      slotTexture: undefined,
+      texture: undefined,
+      bgVariant: 'dark',
+      windowTheme: 'dark',
+      slotTexture: null,
+      titleColor: '#e2e8f0',
+      titleShadow: true,
+      guiClassName: 'vg-theme-dark',
+      buttons: [],
     },
     slotPositions,
     bars,
@@ -794,8 +908,9 @@ export function buildMekanismMachineLayout(machine: MachineMenuState): MekanismL
         x: spec.gauge.x + spec.gauge.w + 2,
         y: spec.gauge.y + 2,
         text: `${pct}%`,
-        color: '#1f5f2f',
+        color: '#4ade80',
         size: 0.8,
+        shadow: true,
       });
     } else {
       pushBar(spec.powerBar, pct, 'energy');
@@ -804,9 +919,10 @@ export function buildMekanismMachineLayout(machine: MachineMenuState): MekanismL
           x: spec.powerBar.x - 2,
           y: spec.powerBar.y + 2,
           text: `${pct}%`,
-          color: '#1f5f2f',
+          color: '#4ade80',
           align: 'right',
           size: 0.8,
+          shadow: true,
         });
       }
     }
@@ -841,8 +957,9 @@ export function buildMekanismMachineLayout(machine: MachineMenuState): MekanismL
         x: spec.gauge.x + spec.gauge.w + 2,
         y: spec.gauge.y + 2,
         text: `${pct}%`,
-        color: '#0b3b66',
+        color: '#38bdf8',
         size: 0.8,
+        shadow: true,
       });
     } else if (i === 0 && spec.fluidBar) {
       pushBar(spec.fluidBar, pct, 'fluid', 0);
@@ -866,9 +983,15 @@ export function buildMekanismMachineLayout(machine: MachineMenuState): MekanismL
     layout: {
       width: spec.width,
       height: spec.height,
-      texture: 'mekanism:gui/base.png',
+      texture: 'mekanism:gui/inner_screen.png',
       textureSlice: 4,
+      bgVariant: 'dark',
+      windowTheme: 'dark',
       slotTexture: MEK_SLOT_TEXTURE,
+      titleColor: '#e2e8f0',
+      titleShadow: true,
+      guiClassName: 'vg-theme-mek',
+      buttons: spec.buttons ?? [],
     },
     slotPositions,
     bars,
@@ -961,6 +1084,88 @@ function buildFurnaceLayout(
         { x: 0, y: 76, w: 176, h: 6, texture: spec.texture, srcX: 0, srcY: 160 },
       ],
       slotTexture: null,
+      windowTheme: 'light',
+      titleColor: '#404040',
+      titleShadow: false,
+    },
+    slotPositions,
+    bars,
+    labels: [],
+    slotRoles,
+  };
+}
+
+function resolveIronFurnaceTexture(blockId: string): string {
+  const bare = blockId.slice('ironfurnaces:'.length);
+  if (bare.includes('unobtainium')) return 'ironfurnaces:textures/gui/furnace_unobtainium.png';
+  if (bare.includes('vibranium')) return 'ironfurnaces:textures/gui/furnace_vibranium.png';
+  if (bare.includes('allthemodium')) return 'ironfurnaces:textures/gui/furnace_allthemodium.png';
+  if (bare.includes('netherite')) return 'ironfurnaces:textures/gui/furnace_netherite.png';
+  return 'ironfurnaces:textures/gui/furnace.png';
+}
+
+function buildIronFurnaceLayout(machine: MachineMenuState): MekanismLayoutResult {
+  const tex = resolveIronFurnaceTexture(machine.blockId);
+  const slotPositions = new Map<number, { x: number; y: number }>();
+  const slotRoles = new Map<number, string>();
+  const used = new Set<string>();
+  const pending: MachineSlot[] = [];
+  for (const slot of machine.slots) {
+    const role = slot.role ?? 'storage';
+    const pos = FURNACE_SLOT_POS[role];
+    if (pos && !used.has(role)) {
+      slotPositions.set(slot.index, pos);
+      slotRoles.set(slot.index, role);
+      used.add(role);
+    } else {
+      pending.push(slot);
+    }
+  }
+  for (const slot of pending) {
+    const role = FURNACE_SLOT_ORDER.find((r) => !used.has(r));
+    if (!role) break;
+    slotPositions.set(slot.index, FURNACE_SLOT_POS[role]);
+    slotRoles.set(slot.index, role);
+    used.add(role);
+  }
+  const bars: VanillaGuiBar[] = [];
+  if (machine.progress && machine.progress.max > 0) {
+    bars.push({
+      x: 79,
+      y: 35,
+      w: 24,
+      h: 16,
+      pct: Math.min(100, Math.round((machine.progress.current / machine.progress.max) * 100)),
+      direction: 'right',
+      texture: 'minecraft:textures/gui/sprites/container/furnace/burn_progress.png',
+      kind: 'progress',
+    });
+  }
+  if (machine.burn && machine.burn.max > 0) {
+    bars.push({
+      x: 56,
+      y: 36,
+      w: 14,
+      h: 14,
+      pct: Math.min(100, Math.round((machine.burn.current / machine.burn.max) * 100)),
+      direction: 'up',
+      texture: 'minecraft:textures/gui/sprites/container/furnace/lit_progress.png',
+      kind: 'burn',
+    });
+  }
+  return {
+    layout: {
+      width: 176,
+      height: 82,
+      texture: tex,
+      regions: [
+        { x: 0, y: 0, w: 176, h: 76, texture: tex, srcX: 0, srcY: 0 },
+        { x: 0, y: 76, w: 176, h: 6, texture: tex, srcX: 0, srcY: 160 },
+      ],
+      slotTexture: null,
+      windowTheme: 'light',
+      titleColor: '#404040',
+      titleShadow: false,
     },
     slotPositions,
     bars,
@@ -971,19 +1176,29 @@ function buildFurnaceLayout(
 
 /**
  * Vanilla-render layout for any machine/container menu:
- *  - vanilla furnaces (furnace / blast furnace / smoker) use their cropped container texture
- *  - AE2 simple containers (drive / ME chest) use their own baked-slot textures
- *  - Mekanism machines use exact per-machine specs
- *  - everything else falls back to a vanilla-styled gray panel with vanilla slot frames
+ *  - vanilla furnaces & Iron Furnaces use their cropped container textures
+ *  - AE2 simple containers use their own baked-slot or background textures
+ *  - Mekanism machines use exact per-machine specs with Mekanism's dark inner_screen background
+ *  - Create machines use a frameless (no-backdrop) style
+ *  - Oritech machines use bedrock_panel_dark
+ *  - everything else falls back to a sleek dark panel
  */
 export function buildMachineVanillaLayout(machine: MachineMenuState): MekanismLayoutResult {
   const furnace = FURNACE_SPECS[machine.blockId];
   if (furnace) return buildFurnaceLayout(machine, furnace);
+  if (machine.blockId.startsWith('ironfurnaces:') && machine.slots.length <= 4) {
+    return buildIronFurnaceLayout(machine);
+  }
   const bare = machine.blockId.includes(':')
     ? machine.blockId.slice(machine.blockId.indexOf(':') + 1)
     : machine.blockId;
-  if (machine.blockId.startsWith('ae2:')) {
-    const spec = AE2_MACHINE_SPECS[bare];
+  if (
+    machine.blockId.startsWith('ae2:') ||
+    machine.blockId.startsWith('extendedae:') ||
+    machine.blockId.startsWith('advanced_ae:') ||
+    machine.blockId.startsWith('megacells:')
+  ) {
+    const spec = machine.blockId.startsWith('ae2:') ? AE2_MACHINE_SPECS[bare] : undefined;
     if (spec) {
       const slotPositions = new Map<number, { x: number; y: number }>();
       const slotRoles = new Map<number, string>();
@@ -1002,6 +1217,9 @@ export function buildMachineVanillaLayout(machine: MachineMenuState): MekanismLa
           texture: spec.texture,
           regions: spec.regions,
           slotTexture: null,
+          windowTheme: 'light',
+          titleColor: '#404040',
+          titleShadow: false,
         },
         slotPositions,
         bars: [],
@@ -1009,6 +1227,20 @@ export function buildMachineVanillaLayout(machine: MachineMenuState): MekanismLa
         slotRoles,
       };
     }
+    const base = genericMekLayout(machine);
+    return {
+      ...base,
+      layout: {
+        ...base.layout,
+        texture: 'ae2:textures/guis/background.png',
+        textureSlice: 4,
+        bgVariant: 'vanilla',
+        windowTheme: 'light',
+        titleColor: '#404040',
+        titleShadow: false,
+        guiClassName: undefined,
+      },
+    };
   }
   return buildMekanismMachineLayout(machine);
 }

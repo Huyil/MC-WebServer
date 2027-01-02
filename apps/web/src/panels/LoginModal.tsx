@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useGameStore } from '../store/gameStore';
 import { getOrCreateGuestIdentity } from '../lib/guest';
+import { MicrosoftDeviceLogin } from '../components/MicrosoftDeviceLogin';
 
 export function LoginModal() {
   const guest = getOrCreateGuestIdentity();
@@ -11,6 +12,7 @@ export function LoginModal() {
   const teleportCameraToPlayer = useGameStore((s) => s.teleportCameraToPlayer);
   const togglePanel = useGameStore((s) => s.togglePanel);
 
+  const [authTab, setAuthTab] = useState<'yggdrasil' | 'microsoft'>('yggdrasil');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -38,11 +40,12 @@ export function LoginModal() {
       <div className="modal-card login-modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <div>
-            <div className="modal-title">皮肤站账号登录</div>
+            <div className="modal-title">账号登录与切换</div>
             <div className="modal-sub">
               {authInfo?.serverBound
                 ? `已识别服务器内置认证源：${authInfo.yggdrasilUrl}（${authInfo.onlineMode ? '正版/外置验证已开启' : '服务器当前为离线模式 online-mode=false'}）`
                 : `服务器未检测到 authlib-injector 启动参数（${authInfo?.onlineMode ? '正版验证' : '离线模式'}）`}
+              {authInfo?.microsoftAuthEnabled ? ' · 支持微软正版设备码登录' : ''}
             </div>
           </div>
           <button className="icon-btn" onClick={() => togglePanel('login', false)}>
@@ -82,7 +85,22 @@ export function LoginModal() {
               <div className="skin-avatar lg placeholder">{(authInfo.name || 'P')[0].toUpperCase()}</div>
             )}
             <div className="login-current-meta">
-              <div style={{ fontWeight: 700, fontSize: 15 }}>{authInfo.name}</div>
+              <div style={{ fontWeight: 700, fontSize: 15, display: 'flex', alignItems: 'center', gap: 6 }}>
+                <span>{authInfo.name}</span>
+                <span
+                  style={{
+                    fontSize: 10.5,
+                    fontWeight: 500,
+                    padding: '1px 6px',
+                    borderRadius: 4,
+                    background: authInfo.provider === 'microsoft' ? 'rgba(34, 197, 94, 0.18)' : 'rgba(56, 189, 248, 0.16)',
+                    color: authInfo.provider === 'microsoft' ? '#86efac' : '#7dd3fc',
+                    border: authInfo.provider === 'microsoft' ? '1px solid rgba(34, 197, 94, 0.35)' : '1px solid rgba(56, 189, 248, 0.3)',
+                  }}
+                >
+                  {authInfo.provider === 'microsoft' ? '微软正版' : '皮肤站'}
+                </span>
+              </div>
               <div className="panel-sub">UUID: {authInfo.uuid}</div>
               {player && (
                 <div className="panel-sub">
@@ -115,44 +133,76 @@ export function LoginModal() {
           </div>
         )}
 
-        <form className="login-form" onSubmit={(e) => void handleSubmit(e)}>
-          <label className="login-field">
-            <span>邮箱 / 用户名</span>
-            <input
-              className="text-input"
-              type="text"
-              autoComplete="username"
-              placeholder="皮肤站注册邮箱或角色名"
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-              required
+        <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
+          <button
+            type="button"
+            className={`mini-btn ${authTab === 'yggdrasil' ? 'accent' : ''}`}
+            onClick={() => {
+              setAuthTab('yggdrasil');
+              setErr(null);
+            }}
+          >
+            皮肤站账号
+          </button>
+          <button
+            type="button"
+            className={`mini-btn ${authTab === 'microsoft' ? 'accent' : ''}`}
+            onClick={() => {
+              setAuthTab('microsoft');
+              setErr(null);
+            }}
+          >
+            微软正版（设备码）
+          </button>
+        </div>
+
+        {authTab === 'yggdrasil' ? (
+          <form className="login-form" onSubmit={(e) => void handleSubmit(e)}>
+            <label className="login-field">
+              <span>邮箱 / 用户名</span>
+              <input
+                className="text-input"
+                type="text"
+                autoComplete="username"
+                placeholder="皮肤站注册邮箱或角色名"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                required
+              />
+            </label>
+            <label className="login-field">
+              <span>密码</span>
+              <input
+                className="text-input"
+                type="password"
+                autoComplete="current-password"
+                placeholder="输入皮肤站密码"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                required
+              />
+            </label>
+            {err && <div className="text-err" style={{ fontSize: 12 }}>{err}</div>}
+            <div className="login-note">
+              Web 端按账号真实 UUID 独立绑定身份（即使微软正版与皮肤站游戏名相同也不会混淆），并继承对应 UUID 的存档、FTB Teams 领地、任务书进度与 OP 权限。
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 6 }}>
+              <button type="button" className="mini-btn" onClick={() => togglePanel('login', false)}>
+                取消
+              </button>
+              <button type="submit" className="primary-btn" disabled={submitting}>
+                {submitting ? '验证中…' : authInfo?.loggedIn ? '切换账号' : '登录并定位'}
+              </button>
+            </div>
+          </form>
+        ) : (
+          <div className="login-form">
+            <MicrosoftDeviceLogin
+              onCancel={() => togglePanel('login', false)}
+              onSuccess={() => togglePanel('login', false)}
             />
-          </label>
-          <label className="login-field">
-            <span>密码</span>
-            <input
-              className="text-input"
-              type="password"
-              autoComplete="current-password"
-              placeholder="输入皮肤站密码"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              required
-            />
-          </label>
-          {err && <div className="text-err" style={{ fontSize: 12 }}>{err}</div>}
-          <div className="login-note">
-            Web 端始终作为独立的 <code>FakePlayer</code> 执行器运行，并继承登录账号的权限（FTB Teams 领地、任务书进度与 OP 指令等级），不会干扰或修改已在线的 MC 游戏客户端。登录后自动定位到账号坐标（若同账号未在线则读取存档，否则优先定位到其他在线玩家或出生点）；执行 <code>/tp</code> 等传送指令时会同步移动 Web 执行器与 Web 相机。
           </div>
-          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 6 }}>
-            <button type="button" className="mini-btn" onClick={() => togglePanel('login', false)}>
-              取消
-            </button>
-            <button type="submit" className="primary-btn" disabled={submitting}>
-              {submitting ? '验证中…' : authInfo?.loggedIn ? '切换账号' : '登录并定位'}
-            </button>
-          </div>
-        </form>
+        )}
       </div>
     </div>
   );

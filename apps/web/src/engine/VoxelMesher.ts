@@ -10,6 +10,7 @@ import {
   type MultipartWhen,
 } from '../lib/assets';
 import { isCreateKineticBlock } from './CreateKinetic3D';
+import { getCreateFluidPipeAttachments, isCreateFluidPipeBlock } from './CreateFluidPipe';
 
 type FaceDir = 'top' | 'bottom' | 'north' | 'south' | 'east' | 'west';
 
@@ -174,13 +175,19 @@ function isLantern(id: string): boolean {
   return id.includes('lantern') && !id.includes('sea_lantern') && !id.includes('jack_o_lantern');
 }
 
-function isCutoutOrNonSolid(id: string, shape?: string, isFullOpaqueModelFn?: (id: string) => boolean): boolean {
-  if (isAir(id) || isTranslucent(id) || id === 'minecraft:lava' || isCrossBlock(id, shape) || isLantern(id)) return true;
-  if (clientAssets.hasGeckoModel(id)) return true;
-  if (isCreateKineticBlock(id) || clientAssets.hasObjModel(id) || id === 'create:belt') return true;
-  if (shape && shape !== 'cube') return true;
-  if (
+function isNonOccludingBlockId(id: string): boolean {
+  return (
     id.includes('leaves') ||
+    id.includes('glass') ||
+    id.includes('spawner') ||
+    id.includes('grate') ||
+    id.includes('beacon') ||
+    id.includes('slime_block') ||
+    id.includes('honey_block') ||
+    id.includes('scaffolding') ||
+    id.includes('mangrove_roots') ||
+    id.includes('vault') ||
+    id.includes('cobweb') ||
     id.includes('torch') ||
     id.includes('fence') ||
     id.includes('slab') ||
@@ -195,9 +202,15 @@ function isCutoutOrNonSolid(id: string, shape?: string, isFullOpaqueModelFn?: (i
     id.includes('door') ||
     id.includes('trapdoor') ||
     id.includes('wall')
-  ) {
-    return true;
-  }
+  );
+}
+
+function isCutoutOrNonSolid(id: string, shape?: string, isFullOpaqueModelFn?: (id: string) => boolean): boolean {
+  if (isAir(id) || isTranslucent(id) || id === 'minecraft:lava' || isCrossBlock(id, shape) || isLantern(id)) return true;
+  if (clientAssets.hasGeckoModel(id)) return true;
+  if (isCreateKineticBlock(id) || clientAssets.hasObjModel(id) || id === 'create:belt') return true;
+  if (shape && shape !== 'cube') return true;
+  if (isNonOccludingBlockId(id)) return true;
   if (isFullOpaqueModelFn && isFullOpaqueModelFn(id)) return false;
   if (clientAssets.blockModels?.states[id]) return true;
   return false;
@@ -240,10 +253,30 @@ function hashColor(id: string): [number, number, number] {
   return [c.r, c.g, c.b];
 }
 
+interface TexAtlasRect {
+  u0: number;
+  v0: number;
+  u1: number;
+  v1: number;
+  wPx: number;
+  hPx: number;
+}
+
+function insetFullTileRect(rect: TexAtlasRect, epsPx = 0.005): { u0: number; v0: number; u1: number; v1: number } {
+  const padU = rect.wPx > 0 ? Math.min(0.05, epsPx / rect.wPx) * (rect.u1 - rect.u0) : 0;
+  const padV = rect.hPx > 0 ? Math.min(0.05, epsPx / rect.hPx) * (rect.v1 - rect.v0) : 0;
+  return {
+    u0: rect.u0 + padU,
+    v0: rect.v0 + padV,
+    u1: rect.u1 - padU,
+    v1: rect.v1 - padV,
+  };
+}
+
 function lookupTexRectByKey(
   atlas: BlockAtlasIndex | null,
   texKey: string,
-): { u0: number; v0: number; u1: number; v1: number } | null {
+): TexAtlasRect | null {
   if (!atlas) return null;
   let rect = atlas.textures[texKey];
   if (!rect) {
@@ -257,13 +290,13 @@ function lookupTexRectByKey(
     rect = atlas.textures[`minecraft:${path}`] ?? atlas.textures[`create:${path}`] ?? atlas.textures[path];
   }
   if (!rect) return null;
-  const padU = 0.25 / atlas.width;
-  const padV = 0.25 / atlas.height;
   return {
-    u0: rect.u + padU,
-    v0: 1 - (rect.v + rect.h) + padV,
-    u1: rect.u + rect.w - padU,
-    v1: 1 - rect.v - padV,
+    u0: rect.u,
+    v0: 1 - (rect.v + rect.h),
+    u1: rect.u + rect.w,
+    v1: 1 - rect.v,
+    wPx: rect.w * atlas.width,
+    hPx: rect.h * atlas.height,
   };
 }
 
@@ -297,7 +330,7 @@ function lookupAtlasRect(
 
   for (const key of cands) {
     const r = lookupTexRectByKey(atlas, key);
-    if (r) return r;
+    if (r) return insetFullTileRect(r);
   }
   return null;
 }
@@ -308,6 +341,11 @@ class GeomBuilder {
   uvs: number[] = [];
   colors: number[] = [];
   indices: number[] = [];
+  private readonly storeNormals: boolean;
+
+  constructor(storeNormals = true) {
+    this.storeNormals = storeNormals;
+  }
 
   pushQuad(
     v0: [number, number, number],
@@ -325,11 +363,25 @@ class GeomBuilder {
     c3: [number, number, number],
     flipDiag = false,
   ) {
-    const base = this.positions.length / 3;
-    this.positions.push(...v0, ...v1, ...v2, ...v3);
-    this.normals.push(...normal, ...normal, ...normal, ...normal);
-    this.uvs.push(...uv0, ...uv1, ...uv2, ...uv3);
-    this.colors.push(...c0, ...c1, ...c2, ...c3);
+    const pos = this.positions;
+    const base = pos.length / 3;
+    pos.push(
+      v0[0], v0[1], v0[2],
+      v1[0], v1[1], v1[2],
+      v2[0], v2[1], v2[2],
+      v3[0], v3[1], v3[2],
+    );
+    if (this.storeNormals) {
+      const nx = normal[0], ny = normal[1], nz = normal[2];
+      this.normals.push(nx, ny, nz, nx, ny, nz, nx, ny, nz, nx, ny, nz);
+    }
+    this.uvs.push(uv0[0], uv0[1], uv1[0], uv1[1], uv2[0], uv2[1], uv3[0], uv3[1]);
+    this.colors.push(
+      c0[0], c0[1], c0[2],
+      c1[0], c1[1], c1[2],
+      c2[0], c2[1], c2[2],
+      c3[0], c3[1], c3[2],
+    );
     if (flipDiag) {
       this.indices.push(base, base + 1, base + 3, base + 1, base + 2, base + 3);
     } else {
@@ -368,17 +420,40 @@ class GeomBuilder {
 
   toGeometry(): THREE.BufferGeometry {
     const geom = new THREE.BufferGeometry();
+    const vertCount = this.positions.length / 3;
     geom.setAttribute('position', new THREE.Float32BufferAttribute(this.positions, 3));
-    geom.setAttribute('normal', new THREE.Float32BufferAttribute(this.normals, 3));
+    if (this.storeNormals && this.normals.length === this.positions.length) {
+      geom.setAttribute('normal', new THREE.Float32BufferAttribute(this.normals, 3));
+    }
     geom.setAttribute('uv', new THREE.Float32BufferAttribute(this.uvs, 2));
     geom.setAttribute('color', new THREE.Float32BufferAttribute(this.colors, 3));
-    geom.setIndex(this.indices);
+    if (vertCount <= 65535) {
+      geom.setIndex(new THREE.Uint16BufferAttribute(this.indices, 1));
+    } else {
+      geom.setIndex(new THREE.Uint32BufferAttribute(this.indices, 1));
+    }
     geom.computeBoundingSphere();
     return geom;
   }
 }
 
 // --- Vanilla Minecraft BlockModel + BlockState Spec Helpers ---
+
+function exactCosSinDeg(angleDeg: number): [number, number] {
+  const norm = ((angleDeg % 360) + 360) % 360;
+  if (norm === 0) return [1, 0];
+  if (norm === 90) return [0, 1];
+  if (norm === 180) return [-1, 0];
+  if (norm === 270) return [0, -1];
+  const rad = (angleDeg * Math.PI) / 180;
+  return [Math.cos(rad), Math.sin(rad)];
+}
+
+function snapBlockCoord(v: number): number {
+  if (Math.abs(v) < 1e-5) return 0;
+  if (Math.abs(v - 16) < 1e-5) return 16;
+  return v;
+}
 
 function rotatePointAxis(
   p: [number, number, number],
@@ -387,9 +462,7 @@ function rotatePointAxis(
   angleDeg: number,
   rescale: boolean,
 ): [number, number, number] {
-  const rad = (angleDeg * Math.PI) / 180;
-  const c = Math.cos(rad);
-  const s = Math.sin(rad);
+  const [c, s] = exactCosSinDeg(angleDeg);
   let x = p[0] - origin[0];
   let y = p[1] - origin[1];
   let z = p[2] - origin[2];
@@ -431,15 +504,13 @@ function rotatePointAxis(
 function rotateNormalBlockState(n: [number, number, number], rotX: number, rotY: number): [number, number, number] {
   let [x, y, z] = n;
   if (rotX) {
-    const rad = (-rotX * Math.PI) / 180;
-    const c = Math.cos(rad), s = Math.sin(rad);
+    const [c, s] = exactCosSinDeg(-rotX);
     const ny = y * c - z * s;
     const nz = y * s + z * c;
     y = ny; z = nz;
   }
   if (rotY) {
-    const rad = (-rotY * Math.PI) / 180;
-    const c = Math.cos(rad), s = Math.sin(rad);
+    const [c, s] = exactCosSinDeg(-rotY);
     const nx = x * c + z * s;
     const nz = -x * s + z * c;
     x = nx; z = nz;
@@ -619,24 +690,134 @@ function windingNormal(v: [number, number, number][]): [number, number, number] 
   return [nx, ny, nz];
 }
 
+function isUnitFullCubeElement(el: BakedElement): boolean {
+  return (
+    !el.rot &&
+    el.from[0] === 0 && el.from[1] === 0 && el.from[2] === 0 &&
+    el.to[0] === 16 && el.to[1] === 16 && el.to[2] === 16 &&
+    Object.keys(el.faces).length >= 6
+  );
+}
+
 function isFullOpaqueElementModel(
   blockId: string,
   refs: BlockModelRef[] | null,
   models: BakedElement[][] | undefined,
 ): boolean {
-  if (!refs || !models || refs.length !== 1) return false;
-  if (isAir(blockId) || isTranslucent(blockId) || isCrossBlock(blockId) || isLantern(blockId)) return false;
-  const els = models[refs[0].m];
-  if (!els || els.length !== 1) return false;
-  const el = els[0];
-  if (el.rot) return false;
-  if (
-    el.from[0] !== 0 || el.from[1] !== 0 || el.from[2] !== 0 ||
-    el.to[0] !== 16 || el.to[1] !== 16 || el.to[2] !== 16
-  ) {
+  if (!refs || !models || refs.length === 0) return false;
+  if (isAir(blockId) || isTranslucent(blockId) || isCrossBlock(blockId) || isLantern(blockId) || isNonOccludingBlockId(blockId)) {
     return false;
   }
-  return Object.keys(el.faces).length >= 6;
+  for (const ref of refs) {
+    const els = models[ref.m];
+    if (!els) continue;
+    for (const el of els) {
+      if (isUnitFullCubeElement(el)) return true;
+    }
+  }
+  return false;
+}
+
+function flushAxisBit(nx: number, ny: number, nz: number): number {
+  if (nx === 1) return 1;
+  if (nx === -1) return 2;
+  if (ny === 1) return 4;
+  if (ny === -1) return 8;
+  if (nz === 1) return 16;
+  if (nz === -1) return 32;
+  return 0;
+}
+
+interface BakedCubeFace {
+  uvs: [[number, number], [number, number], [number, number], [number, number]];
+  tint: [number, number, number];
+  hasTex: boolean;
+}
+
+type BakedCubeFaces = Partial<Record<FaceDir, BakedCubeFace>>;
+
+function normalToFaceDir(nx: number, ny: number, nz: number): FaceDir | null {
+  if (ny === 1) return 'top';
+  if (ny === -1) return 'bottom';
+  if (nz === -1) return 'north';
+  if (nz === 1) return 'south';
+  if (nx === 1) return 'east';
+  if (nx === -1) return 'west';
+  return null;
+}
+
+/**
+ * Pre-bakes a single-element full opaque cube model into world-aligned face UVs aligned with
+ * FACES[dir].verts so chunk meshing can render it with exact integer vertices, smooth 4-corner AO,
+ * zero per-block allocations, and Early-Z solid material.
+ */
+function bakeFullOpaqueCubeFaces(
+  el: BakedElement,
+  rotX: number,
+  rotY: number,
+  blockId: string,
+  atlas: BlockAtlasIndex | null,
+): BakedCubeFaces | null {
+  if (!isUnitFullCubeElement(el)) return null;
+  const tintRgb = getTintColorForModel(blockId);
+  const fallbackRgb = hashColor(blockId);
+  const out: BakedCubeFaces = {};
+
+  for (const [dir, face] of Object.entries(el.faces) as Array<[ModelFaceDir, NonNullable<BakedElement['faces'][ModelFaceDir]>]>) {
+    const rawVerts = getElementFaceVerts(dir, el.from, el.to);
+    const finalNormal = rotateNormalBlockState(windingNormal(rawVerts), rotX, rotY);
+    const nx = Math.round(finalNormal[0]), ny = Math.round(finalNormal[1]), nz = Math.round(finalNormal[2]);
+    const faceDir = normalToFaceDir(nx, ny, nz);
+    if (!faceDir) return null;
+
+    const rawUv = face.uv ?? autoFaceUv(dir, el.from, el.to);
+    const steps = face.rot ? ((Math.round(face.rot / 90) % 4) + 4) % 4 : 0;
+    const rect = lookupTexRectByKey(atlas, face.tex);
+    const [ru0, rv0, ru1, rv1] = rawUv;
+    let su0 = ru0, sv0 = rv0, su1 = ru1, sv1 = rv1;
+    if (rect) {
+      const spanU = (Math.abs(ru1 - ru0) / 16) * rect.wPx;
+      const spanV = (Math.abs(rv1 - rv0) / 16) * rect.hPx;
+      const shrinkU = spanU > 1e-6 ? Math.min(0.05, 0.005 / spanU) : 0;
+      const shrinkV = spanV > 1e-6 ? Math.min(0.05, 0.005 / spanV) : 0;
+      su0 = ru0 + (ru1 - ru0) * shrinkU;
+      su1 = ru1 - (ru1 - ru0) * shrinkU;
+      sv0 = rv0 + (rv1 - rv0) * shrinkV;
+      sv1 = rv1 - (rv1 - rv0) * shrinkV;
+    }
+    const u0 = rect?.u0 ?? 0, v0 = rect?.v0 ?? 0, u1 = rect?.u1 ?? 1, v1 = rect?.v1 ?? 1;
+
+    // Rotate each of the 4 element vertices into unit [0,1]^3 cube space and pair with its UV
+    const rotVerts: Array<{ x: number; y: number; z: number; uv: [number, number] }> = rawVerts.map((v, i) => {
+      let p: [number, number, number] = [v[0], v[1], v[2]];
+      if (rotX) p = rotatePointAxis(p, [8, 8, 8], 'x', -rotX, false);
+      if (rotY) p = rotatePointAxis(p, [8, 8, 8], 'y', -rotY, false);
+      const j = (i + steps) % 4;
+      const tu = (j === 0 || j === 1 ? su0 : su1) / 16;
+      const tv = (j === 0 || j === 3 ? sv0 : sv1) / 16;
+      return {
+        x: Math.round(snapBlockCoord(p[0]) / 16),
+        y: Math.round(snapBlockCoord(p[1]) / 16),
+        z: Math.round(snapBlockCoord(p[2]) / 16),
+        uv: [u0 + tu * (u1 - u0), v1 - tv * (v1 - v0)],
+      };
+    });
+
+    // Align UV order to FACES[faceDir].verts
+    const targetVerts = FACES[faceDir].verts;
+    const alignedUvs: [number, number][] = [];
+    for (const tv of targetVerts) {
+      const match = rotVerts.find((rv) => rv.x === tv[0] && rv.y === tv[1] && rv.z === tv[2]);
+      if (!match) return null;
+      alignedUvs.push(match.uv);
+    }
+    out[faceDir] = {
+      uvs: [alignedUvs[0], alignedUvs[1], alignedUvs[2], alignedUvs[3]],
+      tint: !rect ? fallbackRgb : face.tint ? tintRgb : [1, 1, 1],
+      hasTex: Boolean(rect),
+    };
+  }
+  return out;
 }
 
 function emitVanillaModel(
@@ -651,16 +832,20 @@ function emitVanillaModel(
   lz: number,
   blockId: string,
   atlas: BlockAtlasIndex | null,
-  opaque: GeomBuilder,
+  solid: GeomBuilder,
+  cutout: GeomBuilder,
   transparent: GeomBuilder,
   unknown: GeomBuilder,
   isOccluder?: (lx: number, ly: number, lz: number) => boolean,
+  emittedFlushMask?: { bits: number },
+  allowSolidLayer = false,
 ) {
   const trans = isTranslucent(blockId);
   const tintRgb = getTintColorForModel(blockId);
   const fallbackRgb = hashColor(blockId);
 
   for (const el of elements) {
+    const elIsUnitCube = allowSolidLayer && isUnitFullCubeElement(el);
     const dirEntries = Object.entries(el.faces) as Array<[ModelFaceDir, NonNullable<BakedElement['faces'][ModelFaceDir]>]>;
     for (const [dir, face] of dirEntries) {
       // Raw from/to slots in vanilla FaceInfo vertex order; the winding defines the facing.
@@ -672,44 +857,55 @@ function emitVanillaModel(
       }
       const finalNormal = rotateNormalBlockState(normal, rotX, rotY);
 
+      let flushBit = 0;
+      const nx = Math.round(finalNormal[0]);
+      const ny = Math.round(finalNormal[1]);
+      const nz = Math.round(finalNormal[2]);
+      const isAxisAligned = Math.abs(nx) + Math.abs(ny) + Math.abs(nz) === 1;
+
       // Cull flush boundary faces against solid occluding neighbors (5-8x faster meshing & rendering).
-      // Uses the real (post-inversion) normal and plane, so inner faces are never culled.
-      if (!trans && !el.rot && isOccluder) {
-        const nx = Math.round(finalNormal[0]);
-        const ny = Math.round(finalNormal[1]);
-        const nz = Math.round(finalNormal[2]);
-        if (Math.abs(nx) + Math.abs(ny) + Math.abs(nz) === 1) {
-          let flush = false;
-          if (nx !== 0) flush = verts.every((v) => {
-            let p: [number, number, number] = [v[0], v[1], v[2]];
-            if (rotX) p = rotatePointAxis(p, [8, 8, 8], 'x', -rotX, false);
-            if (rotY) p = rotatePointAxis(p, [8, 8, 8], 'y', -rotY, false);
-            return Math.abs(p[0] - (nx > 0 ? 16 : 0)) < 0.01;
-          });
-          else if (ny !== 0) flush = verts.every((v) => {
-            let p: [number, number, number] = [v[0], v[1], v[2]];
-            if (rotX) p = rotatePointAxis(p, [8, 8, 8], 'x', -rotX, false);
-            if (rotY) p = rotatePointAxis(p, [8, 8, 8], 'y', -rotY, false);
-            return Math.abs(p[1] - (ny > 0 ? 16 : 0)) < 0.01;
-          });
-          else if (nz !== 0) flush = verts.every((v) => {
-            let p: [number, number, number] = [v[0], v[1], v[2]];
-            if (rotX) p = rotatePointAxis(p, [8, 8, 8], 'x', -rotX, false);
-            if (rotY) p = rotatePointAxis(p, [8, 8, 8], 'y', -rotY, false);
-            return Math.abs(p[2] - (nz > 0 ? 16 : 0)) < 0.01;
-          });
-          if (flush && isOccluder(lx + nx, ly + ny, lz + nz)) {
+      // Oversized models (e.g. Mekanism digital_miner, advanced_solar_generator) extend outside [0,16],
+      // so only cull faces whose rotated vertices all lie strictly inside the unit block bounds.
+      if (!trans && !el.rot && isAxisAligned) {
+        const bVerts = verts.map((v): [number, number, number] => {
+          let p: [number, number, number] = [v[0], v[1], v[2]];
+          if (rotX) p = rotatePointAxis(p, [8, 8, 8], 'x', -rotX, false);
+          if (rotY) p = rotatePointAxis(p, [8, 8, 8], 'y', -rotY, false);
+          return [snapBlockCoord(p[0]), snapBlockCoord(p[1]), snapBlockCoord(p[2])];
+        });
+        const inUnitBounds = bVerts.every(
+          (p) =>
+            p[0] >= -0.05 && p[0] <= 16.05 &&
+            p[1] >= -0.05 && p[1] <= 16.05 &&
+            p[2] >= -0.05 && p[2] <= 16.05,
+        );
+        let flush = false;
+        if (inUnitBounds) {
+          if (nx !== 0) flush = bVerts.every((p) => Math.abs(p[0] - (nx > 0 ? 16 : 0)) < 0.01);
+          else if (ny !== 0) flush = bVerts.every((p) => Math.abs(p[1] - (ny > 0 ? 16 : 0)) < 0.01);
+          else if (nz !== 0) flush = bVerts.every((p) => Math.abs(p[2] - (nz > 0 ? 16 : 0)) < 0.01);
+        }
+        if (flush) {
+          flushBit = flushAxisBit(nx, ny, nz);
+          if (isOccluder && isOccluder(lx + nx, ly + ny, lz + nz)) {
             continue;
           }
         }
       }
+
+      // Coplanar multi-layer overlays (e.g. AE2 controller LED layer, grass side overlay):
+      // bias outward slightly along the normal and emit into cutout so they never Z-fight the base cube.
+      const isCoplanarOverlay = Boolean(flushBit && emittedFlushMask && (emittedFlushMask.bits & flushBit) !== 0);
+      if (flushBit && emittedFlushMask) emittedFlushMask.bits |= flushBit;
+      const overlayBias = isCoplanarOverlay ? 0.0018 : 0;
 
       const rawUv = face.uv ?? autoFaceUv(dir, el.from, el.to);
       // Vanilla BlockFaceUV: vertex i samples uv[(i + rotation/90) % 4] (u from slot 0/2, v from 1/3).
       const steps = face.rot ? ((Math.round(face.rot / 90) % 4) + 4) % 4 : 0;
 
       const rect = lookupTexRectByKey(atlas, face.tex);
-      const builder = !rect ? unknown : trans ? transparent : opaque;
+      const useSolid = Boolean(rect && !trans && elIsUnitCube && !isCoplanarOverlay);
+      const builder = !rect ? unknown : trans ? transparent : useSolid ? solid : cutout;
 
       const worldVerts: [number, number, number][] = [];
       for (const v of verts) {
@@ -720,18 +916,44 @@ function emitVanillaModel(
         // Vanilla BlockModelRotation applies X then Y around (8, 8, 8), negated for right-handed Three.js
         if (rotX) p = rotatePointAxis(p, [8, 8, 8], 'x', -rotX, false);
         if (rotY) p = rotatePointAxis(p, [8, 8, 8], 'y', -rotY, false);
-        worldVerts.push([wx + p[0] / 16, wy + p[1] / 16, wz + p[2] / 16]);
+        if (!el.rot) {
+          p = [snapBlockCoord(p[0]), snapBlockCoord(p[1]), snapBlockCoord(p[2])];
+        }
+        worldVerts.push([
+          wx + p[0] / 16 + finalNormal[0] * overlayBias,
+          wy + p[1] / 16 + finalNormal[1] * overlayBias,
+          wz + p[2] / 16 + finalNormal[2] * overlayBias,
+        ]);
       }
 
       const shade = shadeFromNormal(finalNormal);
       const baseRgb = !rect ? fallbackRgb : face.tint ? tintRgb : [1, 1, 1];
       const col: [number, number, number] = [baseRgb[0] * shade, baseRgb[1] * shade, baseRgb[2] * shade];
 
+      const [ru0, rv0, ru1, rv1] = rawUv;
+      let su0 = ru0;
+      let sv0 = rv0;
+      let su1 = ru1;
+      let sv1 = rv1;
+      if (rect) {
+        // Match vanilla FaceBakery.uvShrinkRatio: shrink each face's UV inward toward its own
+        // center by a sub-texel epsilon rather than padding the whole sprite tile (which shifts
+        // sub-UV sprite sheets like Create/Pipez/Oritech pipes outward into transparent pixels).
+        const spanU = (Math.abs(ru1 - ru0) / 16) * rect.wPx;
+        const spanV = (Math.abs(rv1 - rv0) / 16) * rect.hPx;
+        const shrinkU = spanU > 1e-6 ? Math.min(0.05, 0.005 / spanU) : 0;
+        const shrinkV = spanV > 1e-6 ? Math.min(0.05, 0.005 / spanV) : 0;
+        su0 = ru0 + (ru1 - ru0) * shrinkU;
+        su1 = ru1 - (ru1 - ru0) * shrinkU;
+        sv0 = rv0 + (rv1 - rv0) * shrinkV;
+        sv1 = rv1 - (rv1 - rv0) * shrinkV;
+      }
+
       const u0 = rect?.u0 ?? 0, v0 = rect?.v0 ?? 0, u1 = rect?.u1 ?? 1, v1 = rect?.v1 ?? 1;
       const mappedUvs: [number, number][] = verts.map((_, i) => {
         const j = (i + steps) % 4;
-        const tu = rawUv[j === 0 || j === 1 ? 0 : 2] / 16;
-        const tv = rawUv[j === 0 || j === 3 ? 1 : 3] / 16;
+        const tu = (j === 0 || j === 1 ? su0 : su1) / 16;
+        const tv = (j === 0 || j === 3 ? sv0 : sv1) / 16;
         return [
           u0 + tu * (u1 - u0),
           v1 - tv * (v1 - v0), // v=0 is top (v1), v=1 is bottom (v0)
@@ -757,6 +979,9 @@ export interface BuiltWorldMeshes {
 }
 
 interface WorldMeshOutput {
+  /** Solid opaque full cubes rendered without alphaTest (Early-Z enabled). */
+  solid: GeomBuilder;
+  /** Cutout blocks and overlays rendered with alphaTest: 0.45. */
   opaque: GeomBuilder;
   transparent: GeomBuilder;
   unknown: GeomBuilder;
@@ -788,6 +1013,8 @@ class WorldMeshContext {
   readonly blockModels: typeof clientAssets.blockModels;
   private readonly paletteModelRefs: (BlockModelRef[] | null)[];
   private readonly paletteFullOpaque: boolean[];
+  private readonly paletteBakedCube: (BakedCubeFaces | null)[];
+  private readonly paletteIsCutout: Uint8Array;
   private readonly paletteRects: FaceRectMap[];
   private readonly waterRect: FaceRect | null;
   private readonly waterTint: [number, number, number];
@@ -820,6 +1047,23 @@ class WorldMeshContext {
       isFullOpaqueElementModel(st.id, this.paletteModelRefs[idx], blockModels?.models),
     );
 
+    // Pre-bake single-element full opaque cubes once per palette entry for zero-allocation AO meshing.
+    this.paletteBakedCube = palette.map((st, idx) => {
+      if (!this.paletteFullOpaque[idx] || !blockModels) return null;
+      const refs = this.paletteModelRefs[idx];
+      if (!refs || refs.length !== 1) return null;
+      const els = blockModels.models[refs[0].m];
+      if (!els || els.length !== 1) return null;
+      return bakeFullOpaqueCubeFaces(els[0], refs[0].x ?? 0, refs[0].y ?? 0, st.id, atlas);
+    });
+
+    // Precompute occluder lookup once per palette entry instead of string-checking on every neighbor query.
+    this.paletteIsCutout = new Uint8Array(palette.length);
+    for (let idx = 0; idx < palette.length; idx++) {
+      const st = palette[idx];
+      this.paletteIsCutout[idx] = !st || isCutoutOrNonSolid(st.id, st.shape, () => this.paletteFullOpaque[idx]) ? 1 : 0;
+    }
+
     this.paletteRects = palette.map((st) => {
       const map: FaceRectMap = {};
       for (const f of FACE_LIST) map[f] = lookupAtlasRect(atlas, st.id, f, st.props?.facing);
@@ -840,15 +1084,13 @@ class WorldMeshContext {
   }
 
   private isIdxCutout(pIdx: number): boolean {
-    const st = this.palette[pIdx];
-    if (!st) return true;
-    return isCutoutOrNonSolid(st.id, st.shape, () => this.paletteFullOpaque[pIdx]);
+    return this.paletteIsCutout[pIdx] !== 0;
   }
 
   private isOccluder(lx: number, ly: number, lz: number): boolean {
     const { sx, sy, sz, blocks } = this;
     if (lx < 0 || lx >= sx || ly < 0 || ly >= sy || lz < 0 || lz >= sz) return false;
-    return !this.isIdxCutout(blocks[lx + sx * (lz + sz * ly)]);
+    return this.paletteIsCutout[blocks[lx + sx * (lz + sz * ly)]] === 0;
   }
 
   private emitFluidVolume(
@@ -922,8 +1164,8 @@ class WorldMeshContext {
   }
 
   meshRegion(out: WorldMeshOutput, lx0: number, lx1: number, lz0: number, lz1: number): WorldMeshStats {
-    const { sx, sy, sz, origin, palette, blocks, atlas, blockModels, paletteModelRefs, paletteRects } = this;
-    const { opaque, transparent, unknown } = out;
+    const { sx, sy, sz, origin, palette, blocks, atlas, blockModels, paletteModelRefs, paletteBakedCube, paletteFullOpaque, paletteRects } = this;
+    const { solid, opaque, transparent, unknown } = out;
     const at = (x: number, y: number, z: number): BlockStateInfo | null => this.at(x, y, z);
     const isIdxCutout = (pIdx: number): boolean => this.isIdxCutout(pIdx);
     const isOccluder = (x: number, y: number, z: number): boolean => this.isOccluder(x, y, z);
@@ -967,10 +1209,15 @@ class WorldMeshContext {
 
         // Dynamic AE2 multipart cable_bus (cables + attached panels/terminals/buses) is rendered in WorldCanvas
         if (st.id === 'ae2:cable_bus') continue;
+        // Mekanism Wind Generator uses a full 5-block BER Java model with animated rotor blades in WorldCanvas
+        if (st.id === 'mekanismgenerators:wind_generator') continue;
+        // Turbine Rotor blades are rendered by the dedicated Mekanism 3D instance as well.
+        if (st.id === 'mekanismgenerators:turbine_rotor') continue;
 
         // Synthesize Create conveyor belt geometry (its vanilla blockstate points to empty particle.json)
         if (st.id === 'create:belt' && st.props?.casing !== 'true') {
-          const rect = lookupTexRectByKey(atlas, 'create:block/belt');
+          const rawBeltRect = lookupTexRectByKey(atlas, 'create:block/belt');
+          const rect = rawBeltRect ? insetFullTileRect(rawBeltRect) : null;
           const target = rect ? opaque : unknown;
           const tint: [number, number, number] = rect ? [1, 1, 1] : [0.22, 0.24, 0.28];
           const facing = st.props?.facing ?? 'north';
@@ -1010,9 +1257,56 @@ class WorldMeshContext {
           emitFluidVolume(wx, wy, wz, lx, ly, lz, 'water');
         }
 
-        // 1. Vanilla-faithful BlockModel elements + BlockState rotation / multipart (covers lanterns, slabs, stairs, fences, walls, grass/flowers, torches, etc.)
+        // 1a. Pre-baked single-element full opaque cube fast path (exact integer vertices + smooth 4-corner AO + Early-Z solid)
+        const bakedCube = paletteBakedCube[pIdx];
+        if (bakedCube) {
+          for (const face of FACE_LIST) {
+            const def = FACES[face];
+            const [dx, dy, dz] = def.delta;
+            if (isOccluder(lx + dx, ly + dy, lz + dz)) continue;
+            const bf = bakedCube[face];
+            if (!bf) continue;
+            const builder = bf.hasTex ? solid : unknown;
+            const tint = bf.tint;
+            const worldVerts: [number, number, number][] = [];
+            const vertCols: [number, number, number][] = [];
+            const aos: number[] = [];
+            for (let vi = 0; vi < 4; vi++) {
+              const [vx, vy, vz] = def.verts[vi];
+              worldVerts.push([wx + vx, wy + vy, wz + vz]);
+              const su = (def.aoU[0] ? (vx ? 1 : -1) : 0) + (def.aoU[2] ? (vz ? 1 : -1) : 0);
+              const sv = (def.aoV[1] ? (vy ? 1 : -1) : 0) + (def.aoV[2] ? (vz ? 1 : -1) : 0);
+              const s1 = isOccluder(lx + dx + def.aoU[0] * su, ly + dy + def.aoU[1] * su, lz + dz + def.aoU[2] * su) ? 1 : 0;
+              const s2 = isOccluder(lx + dx + def.aoV[0] * sv, ly + dy + def.aoV[1] * sv, lz + dz + def.aoV[2] * sv) ? 1 : 0;
+              const c = s1 && s2
+                ? 1
+                : isOccluder(
+                    lx + dx + def.aoU[0] * su + def.aoV[0] * sv,
+                    ly + dy + def.aoU[1] * su + def.aoV[1] * sv,
+                    lz + dz + def.aoU[2] * su + def.aoV[2] * sv,
+                  ) ? 1 : 0;
+              const ao = aoCurve[s1 && s2 ? 3 : s1 + s2 + c];
+              aos.push(ao);
+              const shade = def.shade * ao;
+              vertCols.push([tint[0] * shade, tint[1] * shade, tint[2] * shade]);
+            }
+            const flipDiag = aos[0] + aos[2] < aos[1] + aos[3];
+            builder.pushQuad(
+              worldVerts[0], worldVerts[1], worldVerts[2], worldVerts[3],
+              def.delta,
+              bf.uvs[0], bf.uvs[1], bf.uvs[2], bf.uvs[3],
+              vertCols[0], vertCols[1], vertCols[2], vertCols[3],
+              flipDiag,
+            );
+          }
+          continue;
+        }
+
+        // 1b. Vanilla-faithful BlockModel elements + BlockState rotation / multipart (covers lanterns, slabs, stairs, fences, walls, grass/flowers, torches, multipart solid blocks like ae2:controller, etc.)
         const modelRefs = paletteModelRefs[pIdx];
         if (modelRefs && blockModels) {
+          const allowSolid = paletteFullOpaque[pIdx];
+          const emittedFlushMask = { bits: 0 };
           for (const ref of modelRefs) {
             const elements = blockModels.models[ref.m];
             if (elements && elements.length > 0) {
@@ -1028,6 +1322,36 @@ class WorldMeshContext {
                 lz,
                 st.id,
                 atlas,
+                solid,
+                opaque,
+                transparent,
+                unknown,
+                isOccluder,
+                emittedFlushMask,
+                allowSolid,
+              );
+            }
+          }
+          if (isCreateFluidPipeBlock(st.id)) {
+            const attachments = getCreateFluidPipeAttachments(
+              st.id,
+              st.props,
+              (dx, dy, dz) => at(lx + dx, ly + dy, lz + dz),
+            );
+            for (const attachEls of attachments) {
+              emitVanillaModel(
+                attachEls,
+                0,
+                0,
+                wx,
+                wy,
+                wz,
+                lx,
+                ly,
+                lz,
+                st.id,
+                atlas,
+                solid,
                 opaque,
                 transparent,
                 unknown,
@@ -1100,7 +1424,8 @@ class WorldMeshContext {
           }
 
           const rect = paletteRects[pIdx][face];
-          const builder = !rect ? unknown : trans ? transparent : opaque;
+          const isSolidCube = isFullBox && !trans && !isNonOccludingBlockId(st.id);
+          const builder = !rect ? unknown : trans ? transparent : isSolidCube ? solid : opaque;
           const tint = rect ? getBiomeTint(st.id, face) : hashColor(st.id);
 
           const u0 = rect?.u0 ?? 0;
@@ -1163,10 +1488,12 @@ class WorldMeshContext {
 /** Builds the whole snapshot as one set of geometries (used for dropped-item block meshes and fallbacks). */
 export function buildWorldMeshes(world: WorldSnapshot): BuiltWorldMeshes {
   const ctx = new WorldMeshContext(world);
+  const opaqueBuilder = new GeomBuilder(true);
   const out: WorldMeshOutput = {
-    opaque: new GeomBuilder(),
-    transparent: new GeomBuilder(),
-    unknown: new GeomBuilder(),
+    solid: opaqueBuilder,
+    opaque: opaqueBuilder,
+    transparent: new GeomBuilder(true),
+    unknown: new GeomBuilder(true),
   };
   const stats = ctx.meshRegion(out, 0, ctx.sx, 0, ctx.sz);
   const centroid =
@@ -1175,7 +1502,7 @@ export function buildWorldMeshes(world: WorldSnapshot): BuiltWorldMeshes {
       : new THREE.Vector3(world.spawn.x + 0.5, world.spawn.y + 0.5, world.spawn.z + 0.5);
 
   return {
-    opaque: out.opaque.toGeometry(),
+    opaque: opaqueBuilder.toGeometry(),
     transparent: out.transparent.toGeometry(),
     unknown: out.unknown.toGeometry(),
     centroid,
@@ -1202,6 +1529,7 @@ export interface WorldChunkGeometry extends WorldMeshStats {
   cx: number;
   cz: number;
   hash: number;
+  solid: THREE.BufferGeometry;
   opaque: THREE.BufferGeometry;
   transparent: THREE.BufferGeometry;
   unknown: THREE.BufferGeometry;
@@ -1276,10 +1604,12 @@ export class WorldChunkMesher {
   }
 
   build(chunk: WorldChunkInfo, hash: number): WorldChunkGeometry {
+    // World chunks render with MeshBasicMaterial (pre-baked vertex shading), so skip unused normals.
     const out: WorldMeshOutput = {
-      opaque: new GeomBuilder(),
-      transparent: new GeomBuilder(),
-      unknown: new GeomBuilder(),
+      solid: new GeomBuilder(false),
+      opaque: new GeomBuilder(false),
+      transparent: new GeomBuilder(false),
+      unknown: new GeomBuilder(false),
     };
     const stats = this.ctx.meshRegion(out, chunk.x0, chunk.x1, chunk.z0, chunk.z1);
     return {
@@ -1287,6 +1617,7 @@ export class WorldChunkMesher {
       cx: chunk.cx,
       cz: chunk.cz,
       hash,
+      solid: out.solid.toGeometry(),
       opaque: out.opaque.toGeometry(),
       transparent: out.transparent.toGeometry(),
       unknown: out.unknown.toGeometry(),

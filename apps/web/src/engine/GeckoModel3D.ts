@@ -60,13 +60,14 @@ export interface ParsedGeckoClip {
 
 const DEG2RAD = Math.PI / 180;
 
+// Same baked face constants as the world voxel mesh / skeletal entities (entityShading.ts).
 const FACE_SHADE: Record<FaceKey, number> = {
   up: 1.0,
-  down: 0.55,
-  north: 0.86,
-  south: 0.86,
-  east: 0.76,
-  west: 0.76,
+  down: 0.52,
+  north: 0.84,
+  south: 0.84,
+  east: 0.72,
+  west: 0.72,
 };
 
 function applyEasing(name: string, t: number): number {

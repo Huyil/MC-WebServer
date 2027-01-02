@@ -5,6 +5,10 @@ export interface BridgeCapabilities {
   recipes: boolean;
   ae2: boolean;
   ftbQuests: boolean;
+  ftbChunks?: boolean;
+  ftbTeams?: boolean;
+  ftbUltimine?: boolean;
+  skyblockBuilder?: boolean;
   jadeNbt: boolean;
 }
 
@@ -98,6 +102,8 @@ export interface AdminStatusResult {
   usingStaticToken: boolean;
   requireOpForCreative: boolean;
   enforceFtbChunksClaim: boolean;
+  creativePermissionLevel?: number;
+  ftbChunksBypassPermissionLevel?: number;
   allowGuestSpectator: boolean;
   guestBuildEnabled?: boolean;
   maxWsConnections: number;

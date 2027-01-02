@@ -1,9 +1,80 @@
 import { useEffect, useState } from 'react';
-import type { AeCraftPlan } from '@wmp/protocol';
+import type { AeCraftPlan, AeCraftRecipeStep } from '@wmp/protocol';
 import { useGameStore } from '../store/gameStore';
 import { getLocalizedNameFromMap } from '../lib/i18n';
 import { FloatingWindow } from '../components/FloatingWindow';
 import { ItemBadge, formatCount } from '../components/ItemBadge';
+
+interface CraftTreeNode {
+  itemId: string;
+  amount: number;
+  recipe?: AeCraftRecipeStep;
+  children: CraftTreeNode[];
+  missing: boolean;
+}
+
+function buildCraftTree(plan: AeCraftPlan, rootId: string, rootAmount: number): CraftTreeNode {
+  const recipes = plan.recipes ?? [];
+  const missingSet = new Set(plan.missing.map((m) => m.itemId));
+  const build = (itemId: string, amount: number, depth: number, path: Set<string>): CraftTreeNode => {
+    const recipe = recipes.find((r) => r.outputs.some((o) => o.id === itemId));
+    if (!recipe || depth >= 8 || path.has(itemId)) {
+      return { itemId, amount, children: [], missing: missingSet.has(itemId) };
+    }
+    const nextPath = new Set(path);
+    nextPath.add(itemId);
+    const children = recipe.inputs.map((inp) =>
+      build(inp.id, inp.amount * Math.max(1, recipe.times), depth + 1, nextPath),
+    );
+    const selfMissing = recipe.inputs.some((inp) => missingSet.has(inp.id));
+    return { itemId, amount, recipe, children, missing: selfMissing || children.some((c) => c.missing) };
+  };
+  return build(rootId, rootAmount, 0, new Set());
+}
+
+function CraftTreeView({
+  node,
+  depth,
+  missingOnly,
+  itemMap,
+  onOpenRecipe,
+}: {
+  node: CraftTreeNode;
+  depth: number;
+  missingOnly: boolean;
+  itemMap: Map<string, any>;
+  onOpenRecipe: (itemId: string) => void;
+}) {
+  const visibleChildren = node.children.filter((c) => !missingOnly || c.missing);
+  if (missingOnly && !node.missing) return null;
+  const times = node.recipe?.times ?? 0;
+  return (
+    <div className="plan-tree-branch">
+      <div
+        className={`plan-tree-node ${node.missing ? 'missing' : ''}`}
+        style={{ marginLeft: depth * 12 }}
+        onClick={() => onOpenRecipe(node.itemId)}
+        title={`${getLocalizedNameFromMap(node.itemId, itemMap)} · 数量 ${formatCount(node.amount)}${times ? ` · 执行 ${formatCount(times)} 次` : ''}（点击查看配方）`}
+      >
+        <ItemBadge id={node.itemId} size={16} disableTooltip />
+        <span className="plan-tree-name">{getLocalizedNameFromMap(node.itemId, itemMap)}</span>
+        <span className="plan-tree-num">×{formatCount(node.amount)}</span>
+        {times > 0 && <span className="plan-tree-times">{formatCount(times)} 次</span>}
+        {node.missing && <span className="plan-tree-missing">缺料</span>}
+      </div>
+      {visibleChildren.map((child, idx) => (
+        <CraftTreeView
+          key={`${child.itemId}-${idx}`}
+          node={child}
+          depth={depth + 1}
+          missingOnly={missingOnly}
+          itemMap={itemMap}
+          onOpenRecipe={onOpenRecipe}
+        />
+      ))}
+    </div>
+  );
+}
 
 export function Ae2CraftRequestModal() {
   const win = useGameStore((s) => s.ae2CraftReqWindow);
@@ -12,11 +83,14 @@ export function Ae2CraftRequestModal() {
   const aeCraftPlan = useGameStore((s) => s.aeCraftPlan);
   const aeCraftSubmit = useGameStore((s) => s.aeCraftSubmit);
   const closeCraftReq = useGameStore((s) => s.closeAe2CraftReq);
+  const openJeiRecipe = useGameStore((s) => s.openJeiRecipe);
 
   const [qty, setQty] = useState(4);
   const [plan, setPlan] = useState<AeCraftPlan | null>(null);
   const [planning, setPlanning] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<'list' | 'tree'>('tree');
+  const [missingOnly, setMissingOnly] = useState(false);
 
   useEffect(() => {
     if (!win.open || !target) return;
@@ -119,17 +193,47 @@ export function Ae2CraftRequestModal() {
 
           {err && <div className="text-err" style={{ fontSize: 11.5 }}>{err}</div>}
 
+          <div className="plan-view-toolbar">
+            <button
+              type="button"
+              className={`mini-btn ${viewMode === 'tree' ? 'accent' : ''}`}
+              onClick={() => setViewMode('tree')}
+            >
+              依赖树
+            </button>
+            <button
+              type="button"
+              className={`mini-btn ${viewMode === 'list' ? 'accent' : ''}`}
+              onClick={() => setViewMode('list')}
+            >
+              步骤列表
+            </button>
+            {viewMode === 'tree' && (
+              <label className="plan-missing-toggle">
+                <input type="checkbox" checked={missingOnly} onChange={(e) => setMissingOnly(e.target.checked)} />
+                仅缺料
+              </label>
+            )}
+          </div>
           <div
             className="plan-steps"
             style={{
-              height: 178,
-              maxHeight: 178,
+              height: 154,
+              maxHeight: 154,
               overflowY: 'auto',
               opacity: planning ? 0.55 : 1,
               transition: 'opacity 140ms ease',
             }}
           >
-            {plan && plan.steps.length > 0 ? (
+            {plan && viewMode === 'tree' && (plan.recipes?.length ?? 0) > 0 ? (
+              <CraftTreeView
+                node={buildCraftTree(plan, plan.itemId, plan.amount)}
+                depth={0}
+                missingOnly={missingOnly}
+                itemMap={itemMap}
+                onOpenRecipe={(id) => openJeiRecipe(id, 'recipes')}
+              />
+            ) : plan && viewMode === 'list' && plan.steps.length > 0 ? (
               plan.steps.map((s) => (
                 <div key={s.itemId} className={`plan-step ${s.missing > 0 ? 'missing' : ''}`}>
                   <ItemBadge id={s.itemId} size={18} />
@@ -140,8 +244,10 @@ export function Ae2CraftRequestModal() {
                   </span>
                 </div>
               ))
+            ) : plan && viewMode === 'tree' ? (
+              <div className="empty-hint" style={{ paddingTop: 52 }}>该合成计划没有可用依赖树，请切到步骤列表</div>
             ) : !planning ? (
-              <div className="empty-hint" style={{ paddingTop: 64 }}>无依赖步骤</div>
+              <div className="empty-hint" style={{ paddingTop: 52 }}>无依赖步骤</div>
             ) : null}
           </div>
         </div>

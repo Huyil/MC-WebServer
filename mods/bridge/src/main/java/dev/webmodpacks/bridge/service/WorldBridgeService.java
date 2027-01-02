@@ -60,6 +60,7 @@ import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.CollisionContext;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -253,6 +254,10 @@ public class WorldBridgeService {
 
         int centerX = params.has("centerX") ? params.get("centerX").getAsInt() : defCx;
         int centerZ = params.has("centerZ") ? params.get("centerZ").getAsInt() : defCz;
+        // Keep a small, server-view-distance-capped area loaded around the active Web view.
+        try {
+            playerService.updateViewChunks(playerService.getSessionManager().currentSessionId(), level, centerX, centerZ);
+        } catch (Throwable ignored) {}
         int radius = params.has("radius") ? Math.min(256, Math.max(8, params.get("radius").getAsInt())) : config.islandRadius;
         int minY = params.has("minY") ? params.get("minY").getAsInt() : defMinY;
         int maxY = params.has("maxY") ? params.get("maxY").getAsInt() : defMaxY;
@@ -339,7 +344,7 @@ public class WorldBridgeService {
                     if (idx == null) {
                         idx = paletteArr.size();
                         paletteMap.put(key, idx);
-                        paletteArr.add(serializeBlockState(state));
+                        paletteArr.add(serializeBlockState(level, cursor, state));
                     }
                     blocksArr.add(idx);
 
@@ -609,6 +614,7 @@ public class WorldBridgeService {
             }
             if (e instanceof Sheep sheep) {
                 obj.addProperty("color", sheep.getColor().getTextureDiffuseColor() & 0xFFFFFF);
+                obj.addProperty("sheared", sheep.isSheared());
             }
             arr.add(obj);
         }
@@ -776,11 +782,25 @@ public class WorldBridgeService {
             ItemStack st = e.getItem().copy();
             String itemId = BuiltInRegistries.ITEM.getKey(st.getItem()).toString();
             int want = st.getCount();
+            // AE-first pickup: when the bound ME network is powered, insert there first; only the
+            // remainder falls through to the player's physical inventory.
+            int aeInserted = 0;
+            try {
+                if (playerService.isAe2PoweredForInventory()) {
+                    aeInserted = Math.max(0, Math.min(want, playerService.insertPickedUpIntoAe(player, st)));
+                }
+            } catch (Throwable t) {
+                WebModpacksBridgeMod.LOGGER.warn("[AE2Bridge] pickup AE insert failed for {}: {}", itemId, t.toString());
+                aeInserted = 0;
+            }
+            ItemStack leftover = st.copy();
+            if (aeInserted > 0) leftover.shrink(aeInserted);
             int before = playerService.countItem(player, itemId);
-            // Insert only what actually fits; NEVER discard an entity unless its whole stack went into the inventory.
-            playerService.insertNoDrop(player.getInventory(), st, true);
+            // Insert only what actually fits; NEVER discard an entity unless its whole stack went somewhere real.
+            if (!leftover.isEmpty()) playerService.insertNoDrop(player.getInventory(), leftover, true);
             int after = playerService.countItem(player, itemId);
-            int inserted = Math.max(0, Math.min(want, after - before));
+            int invInserted = Math.max(0, Math.min(Math.max(0, want - aeInserted), after - before));
+            int inserted = aeInserted + invInserted;
             if (inserted > 0) {
                 JsonObject pObj = new JsonObject();
                 pObj.addProperty("itemId", itemId);
@@ -877,6 +897,8 @@ public class WorldBridgeService {
 
     public JsonObject teleportTo(JsonObject params) {
         ServerLevel level = activeActionLevel();
+        // Map teleport drives the free camera; leave entity control first so the body stays put.
+        if (playerService.isControlling()) playerService.exitControl();
         double x = params.get("x").getAsDouble();
         double z = params.get("z").getAsDouble();
         double y;
@@ -908,19 +930,9 @@ public class WorldBridgeService {
             }
         }
 
-        // Survival non-OP teleport guard: allow own standing/saved area or own/allied claimed chunks
-        if (playerService.isLoggedIn() && !playerService.isOp() && chunksAdapter != null && config.enforceFtbChunksClaim) {
-            BlockPos destPos = BlockPos.containing(x, y, z);
-            Vec3 curStand = playerService.getStandingPos();
-            boolean nearSelf = curStand != null && Math.abs(x - curStand.x) <= 96 && Math.abs(z - curStand.z) <= 96;
-            if (!nearSelf) {
-                String deny = chunksAdapter.checkBlockModifyPermission(level, destPos, false);
-                if (deny != null) {
-                    throw new SecurityException("生存模式下仅 OP 可传送至非本队领地坐标");
-                }
-            }
-        }
-
+        // The Web camera is a free virtual viewpoint: map jumps/camera movement never require TP/OP
+        // permission and never move the real player body. Only real commands (/tp, /home, /sky home)
+        // go through the server command permission system and trigger body+camera teleport.
         playerService.updateStandingPos(new Vec3(x, y, z), level.dimension().location().toString());
         if (playerService.isLoggedIn()) {
             playerService.restoreIdleSpectator(playerService.resolvePlayer(level));
@@ -1025,7 +1037,7 @@ public class WorldBridgeService {
                 playerService.restoreIdleSpectator(player);
             }
             JsonObject out = new JsonObject();
-            out.add("state", serializeBlockState(level.getBlockState(pos)));
+            out.add("state", serializeBlockState(level, pos, level.getBlockState(pos)));
             out.add("player", playerService.getPlayerStateJson());
             out.addProperty("chunkTicking", level.shouldTickBlocksAt(pos));
             out.addProperty("revision", revision);
@@ -1182,7 +1194,7 @@ public class WorldBridgeService {
         }
 
         JsonObject out = new JsonObject();
-        out.add("state", serializeBlockState(level.getBlockState(resultPos)));
+        out.add("state", serializeBlockState(level, resultPos, level.getBlockState(resultPos)));
         out.add("player", playerService.getPlayerStateJson());
         out.addProperty("chunkTicking", level.shouldTickBlocksAt(resultPos));
         out.addProperty("revision", revision);
@@ -1290,7 +1302,7 @@ public class WorldBridgeService {
     }
 
     public JsonObject previewUltimine(JsonObject params) {
-        ServerLevel level = resolveLevel(config.dimension);
+        ServerLevel level = activeActionLevel();
         ServerPlayer player = playerService.resolvePlayer(level);
         int x = params.get("x").getAsInt();
         int y = params.get("y").getAsInt();
@@ -1320,7 +1332,7 @@ public class WorldBridgeService {
     }
 
     public JsonObject cycleUltimineShape(JsonObject params) {
-        ServerLevel level = resolveLevel(config.dimension);
+        ServerLevel level = activeActionLevel();
         ServerPlayer player = playerService.resolvePlayer(level);
         boolean reverse = params.has("reverse") && params.get("reverse").getAsBoolean();
         Object data = getUltiminePlayerData(player);
@@ -1390,16 +1402,28 @@ public class WorldBridgeService {
             if (original.isEmpty()) continue;
             int want = original.getCount();
             String itemId = BuiltInRegistries.ITEM.getKey(original.getItem()).toString();
-            ItemStack stack = original.copy();
-            int invCountBefore = countMatchingItems(inv, original);
+            int aeInserted = 0;
             try {
-                playerService.insertNoDrop(inv, stack, true);
+                if (playerService.isAe2PoweredForInventory()) {
+                    aeInserted = Math.max(0, Math.min(want, playerService.insertPickedUpIntoAe(player, original)));
+                }
             } catch (Throwable t) {
-                WebModpacksBridgeMod.LOGGER.warn("[Ultimine] insertNoDrop threw for {} x{}: {}", itemId, want, t.toString());
+                WebModpacksBridgeMod.LOGGER.warn("[Ultimine] AE insert threw for {} x{}: {}", itemId, want, t.toString());
+                aeInserted = 0;
+            }
+            ItemStack stack = original.copy();
+            if (aeInserted > 0) stack.shrink(aeInserted);
+            int invCountBefore = countMatchingItems(inv, original);
+            if (!stack.isEmpty()) {
+                try {
+                    playerService.insertNoDrop(inv, stack, true);
+                } catch (Throwable t) {
+                    WebModpacksBridgeMod.LOGGER.warn("[Ultimine] insertNoDrop threw for {} x{}: {}", itemId, want, t.toString());
+                }
             }
             int remainingInStack = stack.isEmpty() ? 0 : stack.getCount();
             int consumed = Math.max(0, want - remainingInStack);
-            int verified = countMatchingItems(inv, original) - invCountBefore;
+            int verified = aeInserted + countMatchingItems(inv, original) - invCountBefore;
             stats.entities++;
             if (verified < consumed) {
                 // The inventory did not verifiably gain everything removed from the stack: put the unverified amount back on the entity.
@@ -1599,7 +1623,7 @@ public class WorldBridgeService {
         }
 
         JsonObject out = new JsonObject();
-        out.add("state", serializeBlockState(level.getBlockState(pos)));
+        out.add("state", serializeBlockState(level, pos, level.getBlockState(pos)));
         out.add("player", playerState);
         out.add("brokenPositions", brokenArr);
         out.addProperty("revision", revision);
@@ -1623,6 +1647,15 @@ public class WorldBridgeService {
         int y = params.get("y").getAsInt();
         int z = params.get("z").getAsInt();
         BlockPos pos = new BlockPos(x, y, z);
+        if (containerService != null) {
+            BlockPos mainPos = containerService.resolveMainPos(level, pos);
+            if (!mainPos.equals(pos)) {
+                pos = mainPos;
+                x = pos.getX();
+                y = pos.getY();
+                z = pos.getZ();
+            }
+        }
         checkFtbChunkPermission(player, pos, true);
         BlockState state = level.getBlockState(pos);
         String blockId = BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
@@ -1631,31 +1664,73 @@ public class WorldBridgeService {
         if (hitFace == null) hitFace = Direction.UP;
 
         JsonObject out = new JsonObject();
+        WebSessionContext sctx = playerService.getSessionManager().current();
+        // Direct-terminal status is server-owned and only granted by an actual terminal right-click below.
+        sctx.ae2DirectTerminal = false;
+        sctx.ae2AccessError = null;
+        boolean shiftDown = params.has("shift") && !params.get("shift").isJsonNull() && params.get("shift").getAsBoolean();
+        Vec3 lookVec = parseLookParam(params);
+        if (lookVec != null) applyLookDirection(player, lookVec);
+        BlockHitResult earlyHit = buildBlockHit(params, pos, hitFace);
         if (state.isAir()) {
             out.addProperty("action", "none");
             out.addProperty("message", "No block to interact with");
             out.add("player", playerService.getPlayerStateJson());
             return out;
         }
+        boolean itemPreflighted = false;
+        ItemStack preflightStack = player.getMainHandItem();
+        // Tools/wrenches/configurators/memory cards must get their item callbacks before any web GUI
+        // preemption. Only a non-block item is tried here; plain BlockItems still place via the normal path.
+        if (!preflightStack.isEmpty() && !(preflightStack.getItem() instanceof BlockItem)) {
+            boolean prevShift = player.isShiftKeyDown();
+            if (shiftDown) player.setShiftKeyDown(true);
+            try {
+                UseOnContext preCtx = new UseOnContext(level, player, InteractionHand.MAIN_HAND, preflightStack, earlyHit);
+                InteractionResult preRes = preflightStack.onItemUseFirst(preCtx);
+                if (!preRes.consumesAction()) {
+                    preRes = usePlacementItemOn(preflightStack.getItem(), level, player, preflightStack, earlyHit);
+                }
+                if (preRes.consumesAction()) {
+                    out.addProperty("action", "interacted");
+                    out.addProperty("message", "Interacted with " + preflightStack.getHoverName().getString() + " (" + preRes.name() + ")");
+                    out.add("player", playerService.getPlayerStateJson());
+                    BlockEntity preBe = level.getBlockEntity(pos);
+                    if (preBe != null) {
+                        try { out.add("blockEntity", summarizeBlockEntity(level, preBe)); } catch (Throwable ignored) {}
+                    }
+                    return out;
+                }
+            } finally {
+                if (shiftDown) player.setShiftKeyDown(prevShift);
+            }
+            itemPreflighted = true;
+        }
         if (blockId.contains("crafting_table")) {
             out.addProperty("action", "open_crafting");
             out.addProperty("message", "Opened crafting table");
             return out;
         }
-        if (blockId.startsWith("ae2:") && (blockId.contains("controller") || blockId.contains("drive") || blockId.contains("wireless_access_point"))) {
-            dev.webmodpacks.bridge.service.WebSessionContext sctx = playerService.getSessionManager().current();
+        if (blockId.equals("ae2:wireless_access_point")) {
+            // Explicit network binding trigger: right-clicking a WAP binds that exact WAP/grid.
+            // checkFtbChunkPermission(player, pos, true) already ran above, so unauthorized teams
+            // cannot bind a WAP inside someone else's claim.
             sctx.hasAe2Pos = true;
             sctx.ae2X = x;
             sctx.ae2Y = y;
             sctx.ae2Z = z;
+            sctx.ae2Dimension = level.dimension().location().toString();
+            sctx.ae2DirectTerminal = false;
+            sctx.ae2AccessError = null;
+            out.addProperty("action", "bind_ae2_network");
+            out.addProperty("message", "已绑定 AE2 无线网络（无线访问点 " + x + "," + y + "," + z + "）");
+            return out;
+        }
+        // Controller / drive: only open their own container GUI; do not implicitly switch ME network.
+        if (blockId.startsWith("ae2:") && (blockId.contains("controller") || blockId.contains("drive"))) {
             // Fall through so ae2:drive opens its 10-slot storage cell container GUI instead of ME Terminal!
         }
         if (blockId.equals("ae2:chest")) {
-            dev.webmodpacks.bridge.service.WebSessionContext sctx = playerService.getSessionManager().current();
-            sctx.hasAe2Pos = true;
-            sctx.ae2X = x;
-            sctx.ae2Y = y;
-            sctx.ae2Z = z;
             BlockEntity chestBe = level.getBlockEntity(pos);
             Direction termFace = Direction.UP;
             if (chestBe != null) {
@@ -1665,6 +1740,12 @@ public class WorldBridgeService {
                 } catch (Throwable ignored) {}
             }
             if (hitFace == termFace) {
+                sctx.hasAe2Pos = true;
+                sctx.ae2X = x;
+                sctx.ae2Y = y;
+                sctx.ae2Z = z;
+                sctx.ae2Dimension = level.dimension().location().toString();
+                sctx.ae2DirectTerminal = true;
                 out.addProperty("action", "open_ae2");
                 out.addProperty("hasCraftingGrid", false);
                 out.addProperty("message", "Opened ME Chest terminal at " + x + "," + y + "," + z);
@@ -1681,21 +1762,23 @@ public class WorldBridgeService {
                     if (part != null) {
                         String pCls = part.getClass().getName();
                         if (pCls.contains("PatternAccess")) {
-                            dev.webmodpacks.bridge.service.WebSessionContext sctx = playerService.getSessionManager().current();
                             sctx.hasAe2Pos = true;
                             sctx.ae2X = x;
                             sctx.ae2Y = y;
                             sctx.ae2Z = z;
+                            sctx.ae2Dimension = level.dimension().location().toString();
+                            sctx.ae2DirectTerminal = true;
                             out.addProperty("action", "open_ae2_pattern_access");
                             out.addProperty("message", "Opened AE2 Pattern Access Terminal (" + hitFace.getName() + ")");
                             return out;
                         }
                         if (pCls.contains("PatternEncoding")) {
-                            dev.webmodpacks.bridge.service.WebSessionContext sctx = playerService.getSessionManager().current();
                             sctx.hasAe2Pos = true;
                             sctx.ae2X = x;
                             sctx.ae2Y = y;
                             sctx.ae2Z = z;
+                            sctx.ae2Dimension = level.dimension().location().toString();
+                            sctx.ae2DirectTerminal = true;
                             out.addProperty("action", "open_ae2");
                             out.addProperty("hasCraftingGrid", true);
                             out.addProperty("initialMode", "crafting_pattern");
@@ -1703,11 +1786,12 @@ public class WorldBridgeService {
                             return out;
                         }
                         if (pCls.contains("Terminal")) {
-                            dev.webmodpacks.bridge.service.WebSessionContext sctx = playerService.getSessionManager().current();
                             sctx.hasAe2Pos = true;
                             sctx.ae2X = x;
                             sctx.ae2Y = y;
                             sctx.ae2Z = z;
+                            sctx.ae2Dimension = level.dimension().location().toString();
+                            sctx.ae2DirectTerminal = true;
                             out.addProperty("action", "open_ae2");
                             out.addProperty("hasCraftingGrid", true);
                             out.addProperty("initialMode", "craft");
@@ -1719,11 +1803,12 @@ public class WorldBridgeService {
             }
         }
         if (blockId.startsWith("ae2:") && blockId.contains("terminal")) {
-            dev.webmodpacks.bridge.service.WebSessionContext sctx = playerService.getSessionManager().current();
             sctx.hasAe2Pos = true;
             sctx.ae2X = x;
             sctx.ae2Y = y;
             sctx.ae2Z = z;
+            sctx.ae2Dimension = level.dimension().location().toString();
+            sctx.ae2DirectTerminal = true;
             out.addProperty("action", "open_ae2");
             out.addProperty("hasCraftingGrid", blockId.contains("crafting"));
             out.addProperty("message", "Bound and opened AE2 terminal at " + x + "," + y + "," + z);
@@ -1735,21 +1820,17 @@ public class WorldBridgeService {
             out.add("flux", fluxAdapter.buildDeviceState(level, pos));
             return out;
         }
-        if (containerService != null && containerService.isDefinitelyGui(level, pos, hitFace)) {
-            out.addProperty("action", "open_menu");
-            out.addProperty("message", "Opened machine GUI: " + blockId);
-            out.add("menu", containerService.buildMenuState(level, pos, hitFace));
-            return out;
-        }
 
         playerService.syncPlayerForAction(player, pos);
         Map<BlockPos, String> before = captureNeighborhood(level, List.of(pos), 1);
-        BlockHitResult hit = new BlockHitResult(Vec3.atCenterOf(pos).relative(hitFace, 0.5), hitFace, pos, false);
+        BlockHitResult hit = earlyHit;
 
         AbstractContainerMenu menuBefore = player.containerMenu;
         boolean menuOpenedByBlock = false;
         boolean consumed = false;
         String resultName = "PASS";
+        boolean prevShiftState = player.isShiftKeyDown();
+        if (shiftDown) player.setShiftKeyDown(true);
         try {
             ItemStack held = player.getMainHandItem();
             ItemInteractionResult itemRes = state.useItemOn(held, level, player, InteractionHand.MAIN_HAND, hit);
@@ -1818,7 +1899,7 @@ public class WorldBridgeService {
                 }
             }
 
-            if (!consumed && !held.isEmpty() && !(held.getItem() instanceof BlockItem)) {
+            if (!consumed && !itemPreflighted && !held.isEmpty() && !(held.getItem() instanceof BlockItem)) {
                 InteractionResult useOnRes = usePlacementItemOn(held.getItem(), level, player, held, hit);
                 if (useOnRes.consumesAction()) {
                     consumed = true;
@@ -1826,6 +1907,7 @@ public class WorldBridgeService {
                 }
             }
         } finally {
+            if (shiftDown) player.setShiftKeyDown(prevShiftState);
             if (player.containerMenu != menuBefore) {
                 try {
                     player.closeContainer();
@@ -1846,9 +1928,16 @@ public class WorldBridgeService {
         // Entity/mob polling runs periodically in the server tick; doing it inline made every interaction
         // wait on island-wide entity scans, so it is deliberately not called here.
 
+        boolean isProxyMode = "proxy".equals(sctx.executionMode);
         boolean openMenu = false;
-        if (containerService != null && (menuOpenedByBlock || !consumed)) {
-            openMenu = containerService.canBuildMenu(level, pos, hitFace);
+        if (containerService != null) {
+            if (menuOpenedByBlock) {
+                openMenu = containerService.canBuildMenu(level, pos, hitFace);
+            } else if (isProxyMode && !shiftDown && containerService.hasRealGui(level, pos, hitFace)) {
+                openMenu = true;
+            } else if (!consumed && !shiftDown && containerService.isExplicitWebGui(level, pos, hitFace)) {
+                openMenu = true;
+            }
         }
         if (openMenu) {
             out.addProperty("action", "open_menu");
@@ -1871,6 +1960,86 @@ public class WorldBridgeService {
         if (useMs >= 50) {
             WebModpacksBridgeMod.LOGGER.info("[Perf] world.use took {}ms block={} pos=[{}, {}, {}]", useMs, blockId, x, y, z);
         }
+        return out;
+    }
+
+    private static Vec3 parseLookParam(JsonObject params) {
+        if (!params.has("look") || !params.get("look").isJsonObject()) return null;
+        try {
+            JsonObject o = params.getAsJsonObject("look");
+            double x = o.get("x").getAsDouble();
+            double y = o.get("y").getAsDouble();
+            double z = o.get("z").getAsDouble();
+            if (x * x + y * y + z * z < 1e-9) return null;
+            return new Vec3(x, y, z).normalize();
+        } catch (Throwable ignored) { return null; }
+    }
+
+    private static void applyLookDirection(ServerPlayer player, Vec3 look) {
+        try {
+            double horiz = Math.sqrt(look.x * look.x + look.z * look.z);
+            float yaw = (float) Math.toDegrees(Math.atan2(-look.x, look.z));
+            float pitch = (float) Math.toDegrees(Math.atan2(-look.y, horiz));
+            player.setYRot(yaw);
+            player.setXRot(pitch);
+            player.setYHeadRot(yaw);
+            player.setYBodyRot(yaw);
+        } catch (Throwable ignored) {}
+    }
+
+    private static BlockHitResult buildBlockHit(JsonObject params, BlockPos pos, Direction face) {
+        Vec3 hitVec = Vec3.atCenterOf(pos).relative(face, 0.5);
+        if (params.has("hit") && params.get("hit").isJsonObject()) {
+            try {
+                JsonObject o = params.getAsJsonObject("hit");
+                double lx = Math.max(0.0, Math.min(1.0, o.get("x").getAsDouble()));
+                double ly = Math.max(0.0, Math.min(1.0, o.get("y").getAsDouble()));
+                double lz = Math.max(0.0, Math.min(1.0, o.get("z").getAsDouble()));
+                hitVec = new Vec3(pos.getX() + lx, pos.getY() + ly, pos.getZ() + lz);
+            } catch (Throwable ignored) {}
+        }
+        return new BlockHitResult(hitVec, face, pos, false);
+    }
+
+    /** Right-click in the air / active item use (Item.use), complementing block useOn. */
+    public JsonObject useItem(JsonObject params) {
+        ServerLevel level = activeActionLevel();
+        ServerPlayer player = playerService.resolvePlayer(level);
+        WebSessionContext sctx = playerService.getSessionManager().current();
+        sctx.ae2DirectTerminal = false;
+        boolean shiftDown = params.has("shift") && !params.get("shift").isJsonNull() && params.get("shift").getAsBoolean();
+        Vec3 look = parseLookParam(params);
+        if (look != null) applyLookDirection(player, look);
+        ItemStack stack = player.getMainHandItem();
+        JsonObject out = new JsonObject();
+        if (stack.isEmpty()) {
+            out.addProperty("action", "none");
+            out.addProperty("message", "当前没有手持物品");
+            out.add("player", playerService.getPlayerStateJson());
+            return out;
+        }
+        boolean prevShift = player.isShiftKeyDown();
+        if (shiftDown) player.setShiftKeyDown(true);
+        try {
+            ItemStack usedStack = stack.copy();
+            net.minecraft.world.InteractionResultHolder<ItemStack> res = usedStack.use(level, player, InteractionHand.MAIN_HAND);
+            ItemStack resultStack = res.getObject() != null ? res.getObject() : usedStack;
+            if (resultStack != stack) player.setItemInHand(InteractionHand.MAIN_HAND, resultStack);
+            boolean consumed = res.getResult().consumesAction();
+            out.addProperty("action", consumed ? "interacted" : "none");
+            out.addProperty("consumed", consumed);
+            out.addProperty("usingItem", player.isUsingItem());
+            out.addProperty("result", res.getResult().name());
+            out.addProperty("itemId", BuiltInRegistries.ITEM.getKey(stack.getItem()).toString());
+            out.addProperty("message", consumed ? "Used " + stack.getHoverName().getString() : "Nothing happened");
+        } catch (Throwable t) {
+            out.addProperty("action", "none");
+            out.addProperty("message", "物品使用失败: " + t.getMessage());
+        } finally {
+            if (shiftDown) player.setShiftKeyDown(prevShift);
+            playerService.restoreIdleSpectator(player);
+        }
+        out.add("player", playerService.getPlayerStateJson());
         return out;
     }
 
@@ -2296,7 +2465,7 @@ public class WorldBridgeService {
 
         JsonObject out = new JsonObject();
         out.add("pos", posObj);
-        out.add("state", serializeBlockState(state));
+        out.add("state", serializeBlockState(level, pos, state));
         out.addProperty("name", state.getBlock().getName().getString());
         out.addProperty("modId", key.getNamespace());
         out.addProperty("modName", key.getNamespace());
@@ -2314,10 +2483,10 @@ public class WorldBridgeService {
     }
 
     public void notifyExternalBlockChange(ServerLevel level, BlockPos pos) {
-        if (!level.dimension().location().toString().equals(config.dimension)) return;
-        if (Math.abs(pos.getX() - config.islandCenterX) > config.islandRadius) return;
-        if (Math.abs(pos.getZ() - config.islandCenterZ) > config.islandRadius) return;
-        if (pos.getY() < config.islandMinY || pos.getY() > config.islandMaxY) return;
+        String dim = level.dimension().location().toString();
+        boolean relevant = (playerService.isLoggedIn() && dim.equals(playerService.getStandingDimension()))
+            || viewports.values().stream().anyMatch(vp -> dim.equals(vp.syncDim));
+        if (!relevant) return;
         emitDelta(level, pos);
     }
 
@@ -2329,7 +2498,14 @@ public class WorldBridgeService {
                     for (int dz = -radius; dz <= radius; dz++) {
                         BlockPos p = c.offset(dx, dy, dz);
                         if (!snapshot.containsKey(p)) {
-                            snapshot.put(p, canonicalKey(level.getBlockState(p)));
+                            String key = canonicalKey(level.getBlockState(p));
+                            BlockEntity nbe = level.getBlockEntity(p);
+                            if (nbe != null && isAe2CableBus(nbe)) {
+                                try {
+                                    key = key + "#" + buildCableBusExtra(nbe);
+                                } catch (Throwable ignored) {}
+                            }
+                            snapshot.put(p, key);
                         }
                     }
                 }
@@ -2428,7 +2604,7 @@ public class WorldBridgeService {
                     BlockPos p = entry.getKey();
                     if (level.getChunkSource().getChunkNow(p.getX() >> 4, p.getZ() >> 4) == null) continue;
                     BlockEntity be = level.getBlockEntity(p);
-                    if (be == null || (!isOritechEntity(be) && !isCreateKineticEntity(be) && !isAe2Inscriber(be))) {
+                    if (be == null || (!isOritechEntity(be) && !isCreateKineticEntity(be) && !isAe2Inscriber(be) && !isAe2CableBus(be) && !isMekGeneratorAnim(be))) {
                         beIt.remove();
                         continue;
                     }
@@ -2494,7 +2670,7 @@ public class WorldBridgeService {
                 change.addProperty("x", p.getX());
                 change.addProperty("y", p.getY());
                 change.addProperty("z", p.getZ());
-                change.add("state", serializeBlockState(st));
+                change.add("state", serializeBlockState(level, p, st));
                 BlockEntity be = level.getBlockEntity(p);
                 if (be != null) {
                     change.add("blockEntity", summarizeBlockEntity(level, be));
@@ -2519,13 +2695,19 @@ public class WorldBridgeService {
             BlockPos p = entry.getKey();
             BlockState afterState = level.getBlockState(p);
             String afterKey = canonicalKey(afterState);
+            BlockEntity afterBe = level.getBlockEntity(p);
+            if (afterBe != null && isAe2CableBus(afterBe)) {
+                try {
+                    afterKey = afterKey + "#" + buildCableBusExtra(afterBe);
+                } catch (Throwable ignored) {}
+            }
             if (!afterKey.equals(entry.getValue())) {
                 updateSyncCache(p, afterState);
                 JsonObject change = new JsonObject();
                 change.addProperty("x", p.getX());
                 change.addProperty("y", p.getY());
                 change.addProperty("z", p.getZ());
-                change.add("state", serializeBlockState(afterState));
+                change.add("state", serializeBlockState(level, p, afterState));
                 BlockEntity be = level.getBlockEntity(p);
                 if (be != null) {
                     try {
@@ -2559,7 +2741,7 @@ public class WorldBridgeService {
         change.addProperty("x", pos.getX());
         change.addProperty("y", pos.getY());
         change.addProperty("z", pos.getZ());
-        change.add("state", serializeBlockState(st));
+        change.add("state", serializeBlockState(level, pos, st));
         BlockEntity be = level.getBlockEntity(pos);
         if (be != null) {
             try {
@@ -2608,6 +2790,61 @@ public class WorldBridgeService {
         int light = state.getLightEmission();
         if (light > 0) obj.addProperty("lightLevel", light);
         return obj;
+    }
+
+    /**
+     * Serializes a block state together with its real outline/selection boxes (vanilla OUTLINE
+     * shape) so the Web client can raycast partial blocks accurately and pass through their empty
+     * space. Full cubes omit "boxes"; blocks with no targetable shape get an empty array. Pure
+     * fluids are skipped: they are never regular selection targets and are handled by the
+     * client's dedicated bucket/fluid targeting.
+     */
+    private JsonObject serializeBlockState(ServerLevel level, BlockPos pos, BlockState state) {
+        JsonObject obj = serializeBlockState(state);
+        String shape = obj.has("shape") ? obj.get("shape").getAsString() : "cube";
+        if ("fluid".equals(shape)) return obj;
+        String id = obj.has("id") ? obj.get("id").getAsString() : "";
+        if ("minecraft:air".equals(id) || "minecraft:cave_air".equals(id) || "minecraft:void_air".equals(id)) return obj;
+        try {
+            VoxelShape vs = state.getShape(level, pos, CollisionContext.empty());
+            if (vs == null) return obj;
+            List<AABB> aabbs = vs.toAabbs();
+            if (aabbs.isEmpty()) {
+                obj.add("boxes", new JsonArray());
+                return obj;
+            }
+            boolean fullCube = aabbs.size() == 1 && isFullUnitBox(aabbs.get(0));
+            if (fullCube) return obj;
+            JsonArray arr = new JsonArray();
+            for (AABB bb : aabbs) {
+                double sx = bb.maxX - bb.minX;
+                double sy = bb.maxY - bb.minY;
+                double sz = bb.maxZ - bb.minZ;
+                if (sx <= 1e-6 || sy <= 1e-6 || sz <= 1e-6) continue;
+                JsonArray box = new JsonArray();
+                box.add(roundBoxCoord(bb.minX));
+                box.add(roundBoxCoord(bb.minY));
+                box.add(roundBoxCoord(bb.minZ));
+                box.add(roundBoxCoord(bb.maxX));
+                box.add(roundBoxCoord(bb.maxY));
+                box.add(roundBoxCoord(bb.maxZ));
+                arr.add(box);
+            }
+            obj.add("boxes", arr);
+        } catch (Throwable ignored) {
+            // Shape computation failed for an exotic block: leaving "boxes" absent makes the
+            // client fall back to a full-cube target so the block stays usable.
+        }
+        return obj;
+    }
+
+    private static boolean isFullUnitBox(AABB bb) {
+        return Math.abs(bb.minX) < 1e-4 && Math.abs(bb.minY) < 1e-4 && Math.abs(bb.minZ) < 1e-4
+            && Math.abs(bb.maxX - 1.0) < 1e-4 && Math.abs(bb.maxY - 1.0) < 1e-4 && Math.abs(bb.maxZ - 1.0) < 1e-4;
+    }
+
+    private static double roundBoxCoord(double v) {
+        return Math.round(v * 10000.0) / 10000.0;
     }
 
     private String classifyShape(BlockState state, String id) {
@@ -2838,10 +3075,20 @@ public class WorldBridgeService {
 
     private JsonObject buildCableBusExtra(BlockEntity be) {
         JsonObject cb = new JsonObject();
+        String cableCoreType = null;
+        JsonObject attachConns = new JsonObject();
         try {
             Method getPart = be.getClass().getMethod("getPart", Direction.class);
             Object center = getPart.invoke(be, new Object[] { null });
             if (center != null) {
+                // Refresh server-side connection set and per-side visual channel bytes using AE2's
+                // own visual-state serialization (writeToStream -> readFromStream). Without this,
+                // CablePart.channelsOnSide stays zero on the server and getChannelsOnSide() returns
+                // 0 even on a powered network with active channels.
+                try {
+                    Method syncVisual = center.getClass().getMethod("writeVisualStateToNBT", CompoundTag.class);
+                    syncVisual.invoke(center, new CompoundTag());
+                } catch (Throwable ignored) {}
                 try {
                     Object pi = center.getClass().getMethod("getPartItem").invoke(center);
                     if (pi != null) {
@@ -2851,20 +3098,91 @@ public class WorldBridgeService {
                         }
                     }
                 } catch (Throwable ignored) {}
+                Object ownTypeObj = null;
                 try {
-                    Object ct = center.getClass().getMethod("getCableConnectionType").invoke(center);
-                    if (ct != null) cb.addProperty("cableType", ct.toString());
+                    ownTypeObj = center.getClass().getMethod("getCableConnectionType").invoke(center);
+                    if (ownTypeObj != null) cb.addProperty("cableType", ownTypeObj.toString());
                 } catch (Throwable ignored) {}
-                JsonArray conns = new JsonArray();
+                String ownTypeName = ownTypeObj != null ? ownTypeObj.toString() : "";
+                cableCoreType = ownTypeName.contains("DENSE") ? "DENSE" : "GLASS".equals(ownTypeName) ? "GLASS" : "COVERED";
+                boolean smartCable = ownTypeName.contains("SMART");
+                // True in-world cable connections come from the grid node. writeVisualStateToNBT's
+                // readFromStream also marks attached-part sides in `connections`; those are rendered
+                // as constrained attachment arms instead of full cable connections.
+                java.util.Set<Direction> connectedSides = new java.util.HashSet<>();
                 try {
-                    Method isConn = center.getClass().getMethod("isConnected", Direction.class);
-                    for (Direction d : Direction.values()) {
-                        if (Boolean.TRUE.equals(isConn.invoke(center, d))) {
-                            conns.add(d.getName());
+                    Object gridNode = center.getClass().getMethod("getGridNode").invoke(center);
+                    if (gridNode != null) {
+                        Object cs = gridNode.getClass().getMethod("getConnectedSides").invoke(gridNode);
+                        if (cs instanceof java.util.Collection<?> col) {
+                            for (Object o : col) if (o instanceof Direction dd) connectedSides.add(dd);
                         }
                     }
                 } catch (Throwable ignored) {}
+                JsonArray conns = new JsonArray();
+                JsonObject connTypesObj = new JsonObject();
+                JsonArray adjacentArr = new JsonArray();
+                JsonObject channelsObj = new JsonObject();
+                int maxSideChannels = 0;
+                Method getCh = null;
+                try { getCh = center.getClass().getMethod("getChannelsOnSide", Direction.class); } catch (Throwable ignored) {}
+                Method getNodeHostM = null;
+                Method hostGetTypeM = null;
+                Method minTypeM = null;
+                try {
+                    Class<?> gridHelperCls = Class.forName("appeng.api.networking.GridHelper");
+                    getNodeHostM = gridHelperCls.getMethod("getNodeHost", net.minecraft.world.level.Level.class, BlockPos.class);
+                    Class<?> hostIface = Class.forName("appeng.api.networking.IInWorldGridNodeHost");
+                    hostGetTypeM = hostIface.getMethod("getCableConnectionType", Direction.class);
+                    Class<?> cableTypeCls = Class.forName("appeng.api.util.AECableType");
+                    minTypeM = cableTypeCls.getMethod("min", cableTypeCls, cableTypeCls);
+                } catch (Throwable ignored) {}
+                net.minecraft.world.level.Level beLevel = be.getLevel();
+                BlockPos bePos = be.getBlockPos();
+                for (Direction d : Direction.values()) {
+                    if (connectedSides.contains(d)) {
+                        conns.add(d.getName());
+                        Object connType = ownTypeObj;
+                        try {
+                            if (beLevel != null && getNodeHostM != null && hostGetTypeM != null && minTypeM != null && ownTypeObj != null) {
+                                Object adjacentHost = getNodeHostM.invoke(null, beLevel, bePos.relative(d));
+                                if (adjacentHost != null) {
+                                    Object adjacentType = hostGetTypeM.invoke(adjacentHost, d.getOpposite());
+                                    if (adjacentType != null) connType = minTypeM.invoke(null, ownTypeObj, adjacentType);
+                                    if (adjacentHost.getClass().getName().endsWith(".CableBusContainer")) adjacentArr.add(d.getName());
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                        connTypesObj.addProperty(d.getName(), connType != null ? connType.toString() : ownTypeName);
+                    }
+                    if (getCh != null) {
+                        try {
+                            Object chVal = getCh.invoke(center, d);
+                            if (chVal instanceof Number n) {
+                                int c = Math.max(0, n.intValue());
+                                if (smartCable || connectedSides.contains(d)) channelsObj.addProperty(d.getName(), c);
+                                if (c > maxSideChannels) maxSideChannels = c;
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                }
                 cb.add("connections", conns);
+                cb.add("connectionTypes", connTypesObj);
+                if (adjacentArr.size() > 0) cb.add("cableBusAdjacent", adjacentArr);
+                if (channelsObj.size() > 0) cb.add("channels", channelsObj);
+                // Per-side values are already AE2's visual channel levels (0..8 smart, 0..32 dense).
+                cb.addProperty("usedChannels", maxSideChannels);
+                boolean centerPowered = false;
+                try {
+                    Object pow = center.getClass().getMethod("isPowered").invoke(center);
+                    if (Boolean.TRUE.equals(pow)) centerPowered = true;
+                } catch (Throwable ignored) {
+                    try {
+                        Object act = center.getClass().getMethod("isActive").invoke(center);
+                        if (Boolean.TRUE.equals(act)) centerPowered = true;
+                    } catch (Throwable ignored2) {}
+                }
+                cb.addProperty("powered", centerPowered);
             }
             try {
                 Object color = be.getClass().getMethod("getColor").invoke(be);
@@ -2872,6 +3190,29 @@ public class WorldBridgeService {
                     int medium = color.getClass().getField("mediumVariant").getInt(color);
                     cb.addProperty("colorHex", String.format("#%06x", medium & 0xFFFFFF));
                     cb.addProperty("colorName", color.toString());
+                    try {
+                        int dark = color.getClass().getField("blackVariant").getInt(color);
+                        cb.addProperty("colorDarkHex", String.format("#%06x", dark & 0xFFFFFF));
+                    } catch (Throwable ignored) {}
+                    try {
+                        int bright = color.getClass().getField("whiteVariant").getInt(color);
+                        cb.addProperty("colorBrightHex", String.format("#%06x", bright & 0xFFFFFF));
+                    } catch (Throwable ignored) {}
+                    String colorKey = null;
+                    try {
+                        Object rp = color.getClass().getField("registryPrefix").get(color);
+                        if (rp != null && !rp.toString().isBlank()) colorKey = rp.toString();
+                    } catch (Throwable ignored) {}
+                    if (colorKey == null) {
+                        try {
+                            Object sn = color.getClass().getMethod("getSerializedName").invoke(color);
+                            if (sn != null && !sn.toString().isBlank()) colorKey = sn.toString();
+                        } catch (Throwable ignored) {}
+                    }
+                    if (colorKey == null) {
+                        colorKey = color.toString().toLowerCase(java.util.Locale.ROOT);
+                    }
+                    cb.addProperty("colorKey", colorKey);
                 }
             } catch (Throwable ignored) {}
 
@@ -2879,6 +3220,21 @@ public class WorldBridgeService {
             for (Direction d : Direction.values()) {
                 Object part = getPart.invoke(be, d);
                 if (part == null) continue;
+                try {
+                    Object desired = part.getClass().getMethod("getDesiredConnectionType").invoke(part);
+                    if ("GLASS".equals(cableCoreType) && desired != null) {
+                        String dn = desired.toString();
+                        if ("SMART".equals(dn) || "COVERED".equals(dn)) cableCoreType = "COVERED";
+                    }
+                } catch (Throwable ignored) {}
+                try {
+                    Class<?> cableTypeCls = Class.forName("appeng.api.util.AECableType");
+                    Object lenObj = part.getClass().getMethod("getCableConnectionLength", cableTypeCls).invoke(part, new Object[] { null });
+                    if (lenObj instanceof Number n) {
+                        float len = n.floatValue();
+                        if (len > 0 && len <= 8) attachConns.addProperty(d.getName(), (int) len);
+                    }
+                } catch (Throwable ignored) {}
                 JsonObject po = new JsonObject();
                 String itemId = "";
                 try {
@@ -2892,17 +3248,20 @@ public class WorldBridgeService {
                 } catch (Throwable ignored) {}
                 po.addProperty("itemId", itemId);
                 po.addProperty("kind", classifyCableBusPartKind(part.getClass().getName(), itemId));
-                boolean online = false;
+                boolean powered = false;
+                boolean hasChannel = false;
+                try {
+                    Object pow = part.getClass().getMethod("isPowered").invoke(part);
+                    if (Boolean.TRUE.equals(pow)) powered = true;
+                } catch (Throwable ignored) {}
                 try {
                     Object act = part.getClass().getMethod("isActive").invoke(part);
-                    if (Boolean.TRUE.equals(act)) online = true;
-                } catch (Throwable ignored) {
-                    try {
-                        Object pow = part.getClass().getMethod("isPowered").invoke(part);
-                        if (Boolean.TRUE.equals(pow)) online = true;
-                    } catch (Throwable ignored2) {}
-                }
+                    if (Boolean.TRUE.equals(act)) hasChannel = true;
+                } catch (Throwable ignored) {}
+                boolean online = hasChannel || powered;
                 po.addProperty("online", online);
+                po.addProperty("powered", powered);
+                po.addProperty("hasChannel", hasChannel);
                 int spin = 0;
                 try {
                     Object sp = part.getClass().getMethod("getSpin").invoke(part);
@@ -2912,10 +3271,74 @@ public class WorldBridgeService {
                 partsObj.add(d.getName(), po);
             }
             cb.add("parts", partsObj);
+            if (attachConns.size() > 0) cb.add("attachmentConnections", attachConns);
+            if (cableCoreType != null) cb.addProperty("coreType", cableCoreType);
         } catch (Throwable ignored) {}
         JsonObject extra = new JsonObject();
         extra.add("cableBus", cb);
         return extra;
+    }
+
+    private boolean isMekGeneratorAnim(BlockEntity be) {
+        if (be == null) return false;
+        String cn = be.getClass().getName();
+        return "mekanism.generators.common.tile.TileEntityWindGenerator".equals(cn)
+            || "mekanism.generators.common.tile.turbine.TileEntityTurbineRotor".equals(cn);
+    }
+
+    private JsonObject buildMekGeneratorExtra(BlockEntity be) {
+        if (be == null) return null;
+        String cn = be.getClass().getName();
+        if ("mekanism.generators.common.tile.TileEntityWindGenerator".equals(cn)) {
+            JsonObject extra = new JsonObject();
+            JsonObject wind = new JsonObject();
+            boolean active = true;
+            float speedRatio = 0.25f;
+            try {
+                Object a = be.getClass().getMethod("getActive").invoke(be);
+                if (a instanceof Boolean b) active = b;
+            } catch (Throwable ignored) {}
+            try {
+                Object sr = be.getClass().getMethod("getHeightSpeedRatio").invoke(be);
+                if (sr instanceof Number n) speedRatio = n.floatValue();
+            } catch (Throwable ignored) {}
+            wind.addProperty("active", active);
+            wind.addProperty("speedRatio", speedRatio);
+            extra.add("mekWind", wind);
+            return extra;
+        }
+        if ("mekanism.generators.common.tile.turbine.TileEntityTurbineRotor".equals(cn)) {
+            JsonObject extra = new JsonObject();
+            JsonObject rotor = new JsonObject();
+            int blades = 0;
+            int hIndex = 0;
+            boolean rotating = false;
+            try {
+                Object b = be.getClass().getMethod("getBlades").invoke(be);
+                if (b instanceof Number n) blades = n.intValue();
+            } catch (Throwable ignored) {
+                try {
+                    Field f = be.getClass().getDeclaredField("blades");
+                    f.setAccessible(true);
+                    Object b = f.get(be);
+                    if (b instanceof Number n) blades = n.intValue();
+                } catch (Throwable ignored2) {}
+            }
+            try {
+                Object h = be.getClass().getMethod("getHIndex").invoke(be);
+                if (h instanceof Number n) hIndex = n.intValue();
+            } catch (Throwable ignored) {}
+            try {
+                Object rot = be.getClass().getMethod("getRotation").invoke(be);
+                if (rot instanceof Number n) rotating = n.floatValue() > 0.001f;
+            } catch (Throwable ignored) {}
+            rotor.addProperty("blades", blades);
+            rotor.addProperty("hIndex", hIndex);
+            rotor.addProperty("rotating", rotating);
+            extra.add("mekTurbine", rotor);
+            return extra;
+        }
+        return null;
     }
 
     private String computeTrackedAnimKey(BlockState state, BlockEntity be) {
@@ -2948,6 +3371,20 @@ public class WorldBridgeService {
         }
         if (isAe2CableBus(be)) {
             return "cb|" + buildCableBusExtra(be).toString();
+        }
+        if (isMekGeneratorAnim(be)) {
+            JsonObject extra = buildMekGeneratorExtra(be);
+            if (extra != null && extra.has("mekWind")) {
+                JsonObject w = extra.getAsJsonObject("mekWind");
+                return "mekw|" + (w.has("active") ? w.get("active").getAsBoolean() : true)
+                    + "|" + (w.has("speedRatio") ? w.get("speedRatio").getAsFloat() : 0.25f);
+            }
+            if (extra != null && extra.has("mekTurbine")) {
+                JsonObject r = extra.getAsJsonObject("mekTurbine");
+                return "mekt|" + (r.has("blades") ? r.get("blades").getAsInt() : 0)
+                    + "|" + (r.has("hIndex") ? r.get("hIndex").getAsInt() : 0)
+                    + "|" + (r.has("rotating") ? r.get("rotating").getAsBoolean() : false);
+            }
         }
         return "";
     }
@@ -3067,7 +3504,7 @@ public class WorldBridgeService {
                 out.add("extra", extra);
             }
             ViewportState vp = currentViewport(false);
-            if (vp != null && vp.trackedAnimBeStates.size() < 512) {
+            if (vp != null && vp.trackedAnimBeStates.size() < 2048) {
                 vp.trackedAnimBeStates.put(pos.immutable(), computeTrackedAnimKey(st, be));
             }
         } else if (isCreateKineticEntity(be)) {
@@ -3078,7 +3515,7 @@ public class WorldBridgeService {
                 out.add("extra", extra);
             }
             ViewportState vp = currentViewport(false);
-            if (vp != null && vp.trackedAnimBeStates.size() < 512) {
+            if (vp != null && vp.trackedAnimBeStates.size() < 2048) {
                 vp.trackedAnimBeStates.put(pos.immutable(), computeTrackedAnimKey(st, be));
             }
         } else if (isAe2Inscriber(be)) {
@@ -3089,7 +3526,7 @@ public class WorldBridgeService {
                 out.add("extra", extra);
             }
             ViewportState vp = currentViewport(false);
-            if (vp != null && vp.trackedAnimBeStates.size() < 512) {
+            if (vp != null && vp.trackedAnimBeStates.size() < 2048) {
                 vp.trackedAnimBeStates.put(pos.immutable(), computeTrackedAnimKey(st, be));
             }
         } else if (isAe2CableBus(be)) {
@@ -3100,8 +3537,18 @@ public class WorldBridgeService {
                 out.add("extra", extra);
             }
             ViewportState vp = currentViewport(false);
-            if (vp != null && vp.trackedAnimBeStates.size() < 512) {
+            if (vp != null && vp.trackedAnimBeStates.size() < 2048) {
                 vp.trackedAnimBeStates.put(pos.immutable(), computeTrackedAnimKey(st, be));
+            }
+        } else if (isMekGeneratorAnim(be)) {
+            JsonObject extra = buildMekGeneratorExtra(be);
+            if (extra != null && !extra.isEmpty()) {
+                out.add("extra", extra);
+            }
+            BlockPos pos = be.getBlockPos();
+            ViewportState vp = currentViewport(false);
+            if (vp != null && vp.trackedAnimBeStates.size() < 2048) {
+                vp.trackedAnimBeStates.put(pos.immutable(), computeTrackedAnimKey(level.getBlockState(pos), be));
             }
         }
         return out;

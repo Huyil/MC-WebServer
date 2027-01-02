@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type { WorldMobEntity } from '@wmp/protocol';
 import { clientAssets } from '../lib/assets';
 import { GeckoBlockInstance } from './GeckoModel3D';
+import { applyBakedBoxShading } from './entityShading';
 
 const PX = 1 / 16;
 
@@ -124,7 +125,7 @@ interface BoxUvSpec {
   v: number;
 }
 
-function applyBoxUV(spec: BoxUvSpec, texW: number, texH: number): void {
+function applyBoxUV(spec: BoxUvSpec, texW: number, texH: number, mirror = false): void {
   const { geo, w, h, d, u, v } = spec;
   const uv = geo.getAttribute('uv') as THREE.BufferAttribute;
   // Vanilla Cube layout (ModelPart.Cube) for a model whose front is +Z: the entity's right-hand
@@ -141,6 +142,19 @@ function applyBoxUV(spec: BoxUvSpec, texW: number, texH: number): void {
   setFaceUV(uv, 4, u + d, v + d, w, h, texW, texH);
   // -Z (back)
   setFaceUV(uv, 5, u + d + w + d, v + d, w, h, texW, texH);
+  if (mirror) {
+    // CubeListBuilder.mirror(): flip each face's U within its own UV rectangle.
+    for (let face = 0; face < 6; face++) {
+      const i = face * 4;
+      const swap = (a: number, b: number) => {
+        const ua = uv.getX(a);
+        uv.setX(a, uv.getX(b));
+        uv.setX(b, ua);
+      };
+      swap(i + 0, i + 1);
+      swap(i + 2, i + 3);
+    }
+  }
   uv.needsUpdate = true;
 }
 
@@ -161,6 +175,7 @@ type MobArchetype =
   | 'slime'
   | 'blaze'
   | 'ghast'
+  | 'phantom'
   | 'fish'
   | 'aquatic'
   | 'generic';
@@ -232,6 +247,7 @@ function classifyMob(entityType: string): { archetype: MobArchetype; shortName: 
   if (shortName === 'slime' || shortName === 'magma_cube') return { archetype: 'slime', shortName };
   if (shortName === 'blaze') return { archetype: 'blaze', shortName };
   if (shortName === 'ghast') return { archetype: 'ghast', shortName };
+  if (shortName === 'phantom') return { archetype: 'phantom', shortName };
   if (FISH_TYPES.has(shortName)) return { archetype: 'fish', shortName };
   if (AQUATIC_TYPES.has(shortName)) return { archetype: 'aquatic', shortName };
   return { archetype: 'generic', shortName };
@@ -314,6 +330,8 @@ function defaultFallbackColor(shortName: string, hostile?: boolean): number {
       return 0xe8a825;
     case 'ghast':
       return 0xeaeaea;
+    case 'phantom':
+      return 0x4a4f8a;
     case 'cod':
       return 0x9c7a52;
     case 'salmon':
@@ -367,10 +385,22 @@ interface SkeletalRig {
   bounceRoot?: THREE.Group;
   zombieArms?: boolean;
   geometries: THREE.BufferGeometry[];
-  materials: THREE.MeshLambertMaterial[];
+  materials: THREE.MeshBasicMaterial[];
   uvSpecs: BoxUvSpec[];
-  texturedMaterials: THREE.MeshLambertMaterial[];
-  baseColors: Map<THREE.MeshLambertMaterial, number>;
+  texturedMaterials: THREE.MeshBasicMaterial[];
+  baseColors: Map<THREE.MeshBasicMaterial, number>;
+  /** Resting head pitch (radians) for models such as horses and hoglins whose head group is pre-tilted. */
+  headBaseX?: number;
+  /** Vanilla PhantomModel parts (wings/tail animate independently of generic biped/quadruped limbs). */
+  phantom?: {
+    leftWingBase: THREE.Group;
+    leftWingTip: THREE.Group;
+    rightWingBase: THREE.Group;
+    rightWingTip: THREE.Group;
+    tailBase: THREE.Group;
+    tailTip: THREE.Group;
+    head: THREE.Group;
+  };
 }
 
 export class MobEntityInstance {
@@ -515,26 +545,35 @@ export class MobEntityInstance {
 
     const group = new THREE.Group();
     const geometries: THREE.BufferGeometry[] = [];
-    const materials: THREE.MeshLambertMaterial[] = [];
+    const materials: THREE.MeshBasicMaterial[] = [];
     const uvSpecs: BoxUvSpec[] = [];
-    const texturedMaterials: THREE.MeshLambertMaterial[] = [];
-    const baseColors = new Map<THREE.MeshLambertMaterial, number>();
+    const texturedMaterials: THREE.MeshBasicMaterial[] = [];
+    const baseColors = new Map<THREE.MeshBasicMaterial, number>();
     const legs: THREE.Group[] = [];
     const arms: THREE.Group[] = [];
     const wings: THREE.Group[] = [];
     const orbitParts: THREE.Object3D[] = [];
     const swayParts: SwayPart[] = [];
-    let sheepWoolMat: THREE.MeshLambertMaterial | null = null;
+    let sheepWoolMat: THREE.MeshBasicMaterial | null = null;
     let headPivot: THREE.Group | undefined;
     let bounceRoot: THREE.Group | undefined;
     let zombieArms = false;
+    let headBaseX = 0;
+    let phantomRig: SkeletalRig['phantom'];
 
+    // All mob materials use baked per-face vertex shading with MeshBasicMaterial (same light
+    // range as the vertex-colored world mesh). Scene lights + MeshLambertMaterial made every
+    // mob noticeably darker/cooler than surrounding blocks after three.js r155's lighting change.
     const makeMat = (
       hex: number,
       opts?: { textured?: boolean; transparent?: boolean; opacity?: number; doubleSide?: boolean },
-    ): THREE.MeshLambertMaterial => {
-      const mat = new THREE.MeshLambertMaterial({
+    ): THREE.MeshBasicMaterial => {
+      const mat = new THREE.MeshBasicMaterial({
         color: hex,
+        vertexColors: true,
+        // Entity sheets (phantom, pig, zombie, ...) are RGBA with transparent backgrounds;
+        // without alphaTest those texels render as opaque black (vanilla cutout rendering).
+        alphaTest: 0.1,
         ...(opts?.transparent ? { transparent: true, opacity: opts.opacity ?? 0.7 } : {}),
         ...(opts?.doubleSide ? { side: THREE.DoubleSide } : {}),
       });
@@ -550,19 +589,23 @@ export class MobEntityInstance {
       d: number,
       u: number,
       v: number,
-      mat: THREE.MeshLambertMaterial,
+      mat: THREE.MeshBasicMaterial,
       texW = 64,
       texH = 64,
+      mirror = false,
+      inflate = 0,
     ): THREE.Mesh => {
       // Zero-thickness vanilla fins keep their authored w/h/d for UVs but get a sliver of
       // geometry thickness so the two textured sides do not collapse into degenerate triangles.
+      // `inflate` mirrors CubeDeformation: geometry grows on every side, UV layout stays on w/h/d.
       const geo = new THREE.BoxGeometry(
-        Math.max(w, FIN_EPSILON) * PX,
-        Math.max(h, FIN_EPSILON) * PX,
-        Math.max(d, FIN_EPSILON) * PX,
+        (Math.max(w, FIN_EPSILON) + inflate * 2) * PX,
+        (Math.max(h, FIN_EPSILON) + inflate * 2) * PX,
+        (Math.max(d, FIN_EPSILON) + inflate * 2) * PX,
       );
       const spec: BoxUvSpec = { geo, w, h, d, u, v };
-      applyBoxUV(spec, texW, texH);
+      applyBoxUV(spec, texW, texH, mirror);
+      applyBakedBoxShading(geo);
       geometries.push(geo);
       uvSpecs.push(spec);
       return new THREE.Mesh(geo, mat);
@@ -582,10 +625,12 @@ export class MobEntityInstance {
       pivot: [number, number, number],
       opts?: {
         rot?: [number, number, number];
-        mat?: THREE.MeshLambertMaterial;
+        mat?: THREE.MeshBasicMaterial;
         texW?: number;
         texH?: number;
         child?: boolean;
+        mirror?: boolean;
+        inflate?: number;
       },
     ): THREE.Group => {
       const [w, h, d] = size;
@@ -599,7 +644,7 @@ export class MobEntityInstance {
       );
       // Conjugating a vanilla rotation into our mirrored frame keeps X angles and flips Y/Z.
       holder.rotation.set(rx, -ry, -rz);
-      const mesh = makeBox(w, h, d, u, v, opts?.mat ?? mainMat, opts?.texW ?? 64, opts?.texH ?? 64);
+      const mesh = makeBox(w, h, d, u, v, opts?.mat ?? mainMat, opts?.texW ?? 64, opts?.texH ?? 64, Boolean(opts?.mirror), opts?.inflate ?? 0);
       mesh.position.set(
         (origin[0] + w * 0.5) * PX,
         -(origin[1] + h * 0.5) * PX,
@@ -720,84 +765,306 @@ export class MobEntityInstance {
       headPivot.add(head);
       group.add(headPivot);
     } else if (archetype === 'quadruped') {
-      const isSmall = shortName === 'wolf' || shortName === 'cat' || shortName === 'ocelot' || shortName === 'fox' || shortName === 'rabbit';
-      const isTall = shortName === 'horse' || shortName === 'donkey' || shortName === 'mule' || shortName === 'llama' || shortName === 'trader_llama' || shortName === 'camel';
+      const PI = Math.PI;
       const isSheep = shortName === 'sheep';
-
-      const legH = isTall ? 14 : isSmall ? 6 : 10;
-      const legW = isSmall ? 2 : 4;
-      const bodyW = isSmall ? 6 : isTall ? 10 : 10;
-      const bodyH = isSmall ? 6 : isTall ? 10 : 8;
-      const bodyL = isSmall ? 12 : isTall ? 20 : 16;
-      const headW = isSmall ? 6 : 8;
-      const headH = isSmall ? 6 : 8;
-      const headD = isSmall ? 6 : 8;
-
       const woolColor = isSheep ? resolveMobColor(mob.color) : null;
-      const bodyMat = isSheep ? makeMat(woolColor ?? 0xffffff, { textured: true }) : mainMat;
-      if (isSheep) sheepWoolMat = bodyMat;
+      const bodyMat = mainMat;
 
-      const lxOff = (bodyW * 0.5 - legW * 0.5) * PX;
-      const lzOff = (bodyL * 0.5 - legW * 0.7) * PX;
-      const legPositions: Array<[number, number]> = [
-        [-lxOff, lzOff],
-        [lxOff, lzOff],
-        [lxOff, -lzOff],
-        [-lxOff, -lzOff],
-      ];
-      for (const [lx, lz] of legPositions) {
-        const lp = new THREE.Group();
-        lp.position.set(lx, legH * PX, lz);
-        const leg = makeBox(legW, legH, legW, 0, 16, mainMat, 64, 32);
-        leg.position.y = -(legH * 0.5) * PX;
-        lp.add(leg);
-        legs.push(lp);
-        group.add(lp);
+      type PartOpts = { rot?: [number, number, number]; mat?: THREE.MeshBasicMaterial; child?: boolean; mirror?: boolean; inflate?: number };
+      const add = (
+        tw: number,
+        th: number,
+        parent: THREE.Object3D,
+        origin: [number, number, number],
+        size: [number, number, number],
+        uv: [number, number],
+        pivot: [number, number, number],
+        opts: PartOpts = {},
+      ): THREE.Group => addVanillaPart(parent, origin, size, uv, pivot, { texW: tw, texH: th, ...opts });
+
+      if (shortName === 'pig') {
+        // PigModel -> QuadrupedModel.createBodyMesh(6), plus snout (16,16)
+        const head = add(64, 32, group, [-4, -4, -8], [8, 8, 8], [0, 0], [0, 12, -6]);
+        add(64, 32, head, [-2, 0, -9], [4, 3, 1], [16, 16], [0, 0, 0], { child: true });
+        headPivot = head;
+        add(64, 32, group, [-5, -10, -7], [10, 16, 8], [28, 8], [0, 11, 2], { rot: [PI / 2, 0, 0] });
+        for (const [lx, lz] of [[-3, 7], [3, 7], [3, -5], [-3, -5]] as Array<[number, number]>) {
+          legs.push(add(64, 32, group, [-2, 0, -2], [4, 6, 4], [0, 16], [lx, 18, lz]));
+        }
+      } else if (shortName === 'cow' || shortName === 'mooshroom') {
+        // CowModel: head with two horns, body + udder, four 12px legs
+        const head = add(64, 32, group, [-4, -4, -6], [8, 8, 6], [0, 0], [0, 4, -8]);
+        add(64, 32, head, [-5, -5, -4], [1, 3, 1], [22, 0], [0, 0, 0], { child: true });
+        add(64, 32, head, [4, -5, -4], [1, 3, 1], [22, 0], [0, 0, 0], { child: true });
+        headPivot = head;
+        const body = add(64, 32, group, [-6, -10, -7], [12, 18, 10], [18, 4], [0, 5, 2], { rot: [PI / 2, 0, 0] });
+        add(64, 32, body, [-2, 2, -8], [4, 6, 1], [52, 0], [0, 0, 0], { child: true });
+        for (const [lx, lz] of [[-4, 7], [4, 7], [4, -6], [-4, -6]] as Array<[number, number]>) {
+          legs.push(add(64, 32, group, [-2, 0, -2], [4, 12, 4], [0, 16], [lx, 12, lz]));
+        }
+      } else if (isSheep) {
+        // SheepModel base = sheep.png (sheared skin). A woolly sheep additionally renders the
+        // SheepFurModel layer (sheep_fur.png, inflated cubes tinted by the dye color); a sheared
+        // sheep hides that layer entirely and shows the base skin.
+        const head = add(64, 32, group, [-3, -4, -6], [6, 6, 8], [0, 0], [0, 6, -8]);
+        headPivot = head;
+        const body = add(64, 32, group, [-4, -10, -7], [8, 16, 6], [28, 8], [0, 5, 2], { rot: [PI / 2, 0, 0] });
+        const legHolders: THREE.Group[] = [];
+        for (const [lx, lz] of [[-3, 7], [3, 7], [3, -5], [-3, -5]] as Array<[number, number]>) {
+          const leg = add(64, 32, group, [-2, 0, -2], [4, 12, 4], [0, 16], [lx, 12, lz]);
+          legs.push(leg);
+          legHolders.push(leg);
+        }
+        if (!mob.sheared) {
+          const furMat = makeMat(woolColor ?? 0xffffff, { textured: true });
+          sheepWoolMat = furMat;
+          // SheepFurModel cubes share the base pivots; attach them as children so the wool follows
+          // the animated head and legs. CubeDeformation inflate matches vanilla.
+          add(64, 32, head, [-3, -4, -4], [6, 6, 6], [0, 0], [0, 0, 0], { child: true, mat: furMat, inflate: 0.6 });
+          add(64, 32, body, [-4, -10, -7], [8, 16, 6], [28, 8], [0, 0, 0], { child: true, mat: furMat, inflate: 1.75 });
+          for (const leg of legHolders) {
+            add(64, 32, leg, [-2, 0, -2], [4, 6, 4], [0, 16], [0, 0, 0], { child: true, mat: furMat, inflate: 0.5 });
+          }
+        }
+      } else if (shortName === 'wolf') {
+        // WolfModel: head with real_head ears/muzzle, two-part body, tail
+        const head = add(64, 32, group, [-2, -3, -2], [6, 6, 4], [0, 0], [-1, 13.5, -7]);
+        add(64, 32, head, [-2, -5, 0], [2, 2, 1], [16, 14], [0, 0, 0], { child: true });
+        add(64, 32, head, [2, -5, 0], [2, 2, 1], [16, 14], [0, 0, 0], { child: true });
+        add(64, 32, head, [-0.5, -0.001, -5], [3, 3, 4], [0, 10], [0, 0, 0], { child: true });
+        headPivot = head;
+        add(64, 32, group, [-3, -2, -3], [6, 9, 6], [18, 14], [0, 14, 2], { rot: [PI / 2, 0, 0] });
+        add(64, 32, group, [-3, -3, -3], [8, 6, 7], [21, 0], [-1, 14, -3], { rot: [PI / 2, 0, 0] });
+        for (const [lx, lz] of [[-2.5, 7], [0.5, 7], [0.5, -4], [-2.5, -4]] as Array<[number, number]>) {
+          legs.push(add(64, 32, group, [0, 0, -1], [2, 8, 2], [0, 18], [lx, 16, lz]));
+        }
+        add(64, 32, group, [0, 0, -1], [2, 8, 2], [9, 18], [-1, 12, 8], { rot: [PI / 5, 0, 0] });
+      } else if (shortName === 'ocelot' || shortName === 'cat') {
+        // OcelotModel (shared by CatModel)
+        const head = add(64, 32, group, [-2.5, -2, -3], [5, 4, 5], [0, 0], [0, 15, -9]);
+        add(64, 32, head, [-1.5, -0.001, -4], [3, 2, 2], [0, 24], [0, 0, 0], { child: true });
+        add(64, 32, head, [-2, -3, 0], [1, 1, 2], [0, 10], [0, 0, 0], { child: true });
+        add(64, 32, head, [1, -3, 0], [1, 1, 2], [6, 10], [0, 0, 0], { child: true });
+        headPivot = head;
+        add(64, 32, group, [-2, 3, -8], [4, 16, 6], [20, 0], [0, 12, -10], { rot: [PI / 2, 0, 0] });
+        add(64, 32, group, [-0.5, 0, 0], [1, 8, 1], [0, 15], [0, 15, 8], { rot: [0.9, 0, 0] });
+        add(64, 32, group, [-0.5, 0, 0], [1, 8, 1], [4, 15], [0, 20, 14]);
+        legs.push(
+          add(64, 32, group, [-1, 0, 1], [2, 6, 2], [8, 13], [1.1, 18, 5]),
+          add(64, 32, group, [-1, 0, 1], [2, 6, 2], [8, 13], [-1.1, 18, 5]),
+          add(64, 32, group, [-1, 0, 0], [2, 10, 2], [40, 0], [-1.2, 14.1, -5]),
+          add(64, 32, group, [-1, 0, 0], [2, 10, 2], [40, 0], [1.2, 14.1, -5]),
+        );
+      } else if (shortName === 'fox') {
+        // FoxModel (48x32 texture)
+        const head = add(48, 32, group, [-3, -2, -5], [8, 6, 6], [1, 5], [-1, 16.5, -3]);
+        add(48, 32, head, [-3, -4, -4], [2, 2, 1], [8, 1], [0, 0, 0], { child: true });
+        add(48, 32, head, [3, -4, -4], [2, 2, 1], [15, 1], [0, 0, 0], { child: true });
+        add(48, 32, head, [-1, 2.01, -8], [4, 2, 3], [6, 18], [0, 0, 0], { child: true });
+        headPivot = head;
+        const body = add(48, 32, group, [-3, 3.999, -3.5], [6, 11, 6], [24, 15], [0, 16, -6], { rot: [PI / 2, 0, 0] });
+        add(48, 32, body, [2, 0, -1], [4, 9, 5], [30, 0], [-4, 15, -1], { child: true, rot: [-0.05235988, 0, 0] });
+        legs.push(
+          add(48, 32, group, [2, 0.5, -1], [2, 6, 2], [13, 24], [-5, 17.5, 7]),
+          add(48, 32, group, [2, 0.5, -1], [2, 6, 2], [4, 24], [-1, 17.5, 7]),
+          add(48, 32, group, [2, 0.5, -1], [2, 6, 2], [4, 24], [-1, 17.5, 0]),
+          add(48, 32, group, [2, 0.5, -1], [2, 6, 2], [13, 24], [-5, 17.5, 0]),
+        );
+      } else if (shortName === 'rabbit') {
+        // RabbitModel
+        add(64, 32, group, [-1, 5.5, -3.7], [2, 1, 7], [26, 24], [3, 17.5, 3.7]);
+        add(64, 32, group, [-1, 5.5, -3.7], [2, 1, 7], [8, 24], [-3, 17.5, 3.7]);
+        add(64, 32, group, [-1, 0, 0], [2, 4, 5], [30, 15], [3, 17.5, 3.7], { rot: [-PI / 9, 0, 0] });
+        add(64, 32, group, [-1, 0, 0], [2, 4, 5], [16, 15], [-3, 17.5, 3.7], { rot: [-PI / 9, 0, 0] });
+        add(64, 32, group, [-3, -2, -10], [6, 5, 10], [0, 0], [0, 19, 8], { rot: [-PI / 9, 0, 0] });
+        add(64, 32, group, [-1, 0, -1], [2, 7, 2], [8, 15], [3, 17, -1], { rot: [-PI / 18, 0, 0] });
+        add(64, 32, group, [-1, 0, -1], [2, 7, 2], [0, 15], [-3, 17, -1], { rot: [-PI / 18, 0, 0] });
+        const head = add(64, 32, group, [-2.5, -4, -5], [5, 4, 5], [32, 0], [0, 16, -1]);
+        add(64, 32, head, [-2.5, -9, -1], [2, 5, 1], [52, 0], [0, 0, 0], { child: true, rot: [0, -PI / 12, 0] });
+        add(64, 32, head, [0.5, -9, -1], [2, 5, 1], [58, 0], [0, 0, 0], { child: true, rot: [0, PI / 12, 0] });
+        add(64, 32, head, [-0.5, -2.5, -5.5], [1, 1, 1], [32, 9], [0, 0, 0], { child: true });
+        headPivot = head;
+        add(64, 32, group, [-1.5, -1.5, 0], [3, 3, 2], [52, 6], [0, 20, 7], { rot: [-0.3490659, 0, 0] });
+      } else if (shortName === 'polar_bear') {
+        // PolarBearModel (128x64 texture)
+        const head = add(128, 64, group, [-3.5, -3, -3], [7, 7, 7], [0, 0], [0, 10, -16]);
+        add(128, 64, head, [-2.5, 1, -6], [5, 3, 3], [0, 44], [0, 0, 0], { child: true });
+        add(128, 64, head, [-4.5, -4, -1], [2, 2, 1], [26, 0], [0, 0, 0], { child: true });
+        add(128, 64, head, [2.5, -4, -1], [2, 2, 1], [26, 0], [0, 0, 0], { child: true });
+        headPivot = head;
+        const body = add(128, 64, group, [-5, -13, -7], [14, 14, 11], [0, 19], [-2, 9, 12], { rot: [PI / 2, 0, 0] });
+        add(128, 64, body, [-4, -25, -7], [12, 12, 10], [39, 0], [0, 0, 0], { child: true });
+        legs.push(
+          add(128, 64, group, [-2, 0, -2], [4, 10, 8], [50, 22], [-4.5, 14, 6]),
+          add(128, 64, group, [-2, 0, -2], [4, 10, 8], [50, 22], [4.5, 14, 6]),
+          add(128, 64, group, [-2, 0, -2], [4, 10, 6], [50, 40], [3.5, 14, -8]),
+          add(128, 64, group, [-2, 0, -2], [4, 10, 6], [50, 40], [-3.5, 14, -8]),
+        );
+      } else if (shortName === 'panda') {
+        // PandaModel (64x64 texture)
+        const head = add(64, 64, group, [-6.5, -5, -4], [13, 10, 9], [0, 6], [0, 11.5, -17]);
+        add(64, 64, head, [-3.5, 0, -6], [7, 5, 2], [45, 16], [0, 0, 0], { child: true });
+        add(64, 64, head, [3.5, -8, -1], [5, 4, 1], [52, 25], [0, 0, 0], { child: true });
+        add(64, 64, head, [-8.5, -8, -1], [5, 4, 1], [52, 25], [0, 0, 0], { child: true });
+        headPivot = head;
+        add(64, 64, group, [-9.5, -13, -6.5], [19, 26, 13], [0, 25], [0, 10, 0], { rot: [PI / 2, 0, 0] });
+        for (const [lx, lz] of [[-5.5, 9], [5.5, 9], [5.5, -9], [-5.5, -9]] as Array<[number, number]>) {
+          legs.push(add(64, 64, group, [-3, 0, -3], [6, 9, 6], [40, 0], [lx, 15, lz]));
+        }
+      } else if (shortName === 'goat') {
+        // GoatModel (64x64 texture): head group with ears, goatee, horns and tilted nose
+        const head = add(64, 64, group, [-6, -11, -10], [3, 2, 1], [2, 61], [1, 14, 0]);
+        add(64, 64, head, [2, -11, -10], [3, 2, 1], [2, 61], [0, 0, 0], { child: true, mirror: true });
+        add(64, 64, head, [-0.5, -3, -14], [0, 7, 5], [23, 52], [0, 0, 0], { child: true });
+        add(64, 64, head, [-0.01, -16, -10], [2, 7, 2], [12, 55], [0, 0, 0], { child: true });
+        add(64, 64, head, [-2.99, -16, -10], [2, 7, 2], [12, 55], [0, 0, 0], { child: true });
+        add(64, 64, head, [-3, -4, -8], [5, 7, 10], [34, 46], [0, -8, -8], { child: true, rot: [0.9599, 0, 0] });
+        headPivot = head;
+        const body = add(64, 64, group, [-4, -17, -7], [9, 11, 16], [1, 1], [0, 24, 0]);
+        add(64, 64, body, [-5, -18, -8], [11, 14, 11], [0, 28], [0, 0, 0], { child: true });
+        legs.push(
+          add(64, 64, group, [0, 4, 0], [3, 6, 3], [49, 29], [-3, 14, 4]),
+          add(64, 64, group, [0, 4, 0], [3, 6, 3], [36, 29], [1, 14, 4]),
+          add(64, 64, group, [0, 0, 0], [3, 10, 3], [49, 2], [1, 14, -6]),
+          add(64, 64, group, [0, 0, 0], [3, 10, 3], [35, 2], [-3, 14, -6]),
+        );
+      } else if (shortName === 'llama' || shortName === 'trader_llama') {
+        // LlamaModel (128x64); chest overlay is omitted because the bridge does not send chested state
+        const head = add(128, 64, group, [-2, -14, -10], [4, 4, 9], [0, 0], [0, 7, -6]);
+        add(128, 64, head, [-4, -16, -6], [8, 18, 6], [0, 14], [0, 0, 0], { child: true });
+        add(128, 64, head, [-4, -19, -4], [3, 3, 2], [17, 0], [0, 0, 0], { child: true });
+        add(128, 64, head, [1, -19, -4], [3, 3, 2], [17, 0], [0, 0, 0], { child: true });
+        headPivot = head;
+        add(128, 64, group, [-6, -10, -7], [12, 18, 10], [29, 0], [0, 5, 2], { rot: [PI / 2, 0, 0] });
+        for (const [lx, lz] of [[-3.5, 6], [3.5, 6], [3.5, -5], [-3.5, -5]] as Array<[number, number]>) {
+          legs.push(add(128, 64, group, [-2, 0, -2], [4, 14, 4], [29, 29], [lx, 10, lz]));
+        }
+      } else if (shortName === 'camel') {
+        // CamelModel (128x128); saddle/reins/bridle overlays omitted (no equipped state in protocol)
+        const body = add(128, 128, group, [-7.5, -12, -23.5], [15, 12, 27], [0, 25], [0, 4, 9.5]);
+        add(128, 128, body, [-4.5, -5, -5.5], [9, 5, 11], [74, 0], [0, -12, -10], { child: true });
+        add(128, 128, body, [-1.5, 0, 0], [3, 14, 0], [122, 0], [0, -9, 3.5], { child: true });
+        const head = add(128, 128, body, [-3.5, -7, -15], [7, 8, 19], [60, 24], [0, -3, -19.5], { child: true });
+        add(128, 128, head, [-3.5, -21, -15], [7, 14, 7], [21, 0], [0, 0, 0], { child: true });
+        add(128, 128, head, [-2.5, -21, -21], [5, 5, 6], [50, 0], [0, 0, 0], { child: true });
+        add(128, 128, head, [-0.5, 0.5, -1], [3, 1, 2], [45, 0], [2.5, -21, -9.5], { child: true });
+        add(128, 128, head, [-2.5, 0.5, -1], [3, 1, 2], [67, 0], [-2.5, -21, -9.5], { child: true });
+        headPivot = head;
+        legs.push(
+          add(128, 128, group, [-2.5, 2, -2.5], [5, 21, 5], [94, 16], [-4.9, 1, 9.5]),
+          add(128, 128, group, [-2.5, 2, -2.5], [5, 21, 5], [58, 16], [4.9, 1, 9.5]),
+          add(128, 128, group, [-2.5, 2, -2.5], [5, 21, 5], [0, 0], [4.9, 1, -10.5]),
+          add(128, 128, group, [-2.5, 2, -2.5], [5, 21, 5], [0, 26], [-4.9, 1, -10.5]),
+        );
+      } else if (shortName === 'hoglin' || shortName === 'zoglin') {
+        // HoglinModel (128x64): body + mane, forward-tilted head with ears and horns, four legs
+        headBaseX = 0.87266463;
+        const body = add(128, 64, group, [-8, -7, -13], [16, 14, 26], [1, 1], [0, 7, 0]);
+        add(128, 64, body, [0, 0, -9], [0, 10, 19], [90, 33], [0, -14, -5], { child: true });
+        const head = add(128, 64, group, [-7, -3, -19], [14, 6, 19], [61, 1], [0, 2, -12], { rot: [headBaseX, 0, 0] });
+        add(128, 64, head, [-6, -1, -2], [6, 1, 4], [1, 1], [-6, -2, -3], { child: true, rot: [0, 0, -2 * PI / 9] });
+        add(128, 64, head, [0, -1, -2], [6, 1, 4], [1, 6], [6, -2, -3], { child: true, rot: [0, 0, 2 * PI / 9] });
+        add(128, 64, head, [-1, -11, -1], [2, 11, 2], [10, 13], [-7, 2, -12], { child: true });
+        add(128, 64, head, [-1, -11, -1], [2, 11, 2], [1, 13], [7, 2, -12], { child: true });
+        headPivot = head;
+        legs.push(
+          add(128, 64, group, [-2.5, 0, -2.5], [5, 11, 5], [21, 45], [-5, 13, 10]),
+          add(128, 64, group, [-2.5, 0, -2.5], [5, 11, 5], [0, 45], [5, 13, 10]),
+          add(128, 64, group, [-3, 0, -3], [6, 14, 6], [41, 42], [4, 10, -8.5]),
+          add(128, 64, group, [-3, 0, -3], [6, 14, 6], [66, 42], [-4, 10, -8.5]),
+        );
+      } else if (shortName === 'horse' || shortName === 'donkey' || shortName === 'mule' || shortName === 'skeleton_horse' || shortName === 'zombie_horse') {
+        // HorseModel (64x64) shared by horse/donkey/mule/skeleton_horse/zombie_horse; tack overlays omitted
+        headBaseX = PI / 6;
+        const body = add(64, 64, group, [-5, -8, -17], [10, 10, 22], [0, 32], [0, 11, 5]);
+        add(64, 64, body, [-1.5, 0, 0], [3, 14, 4], [42, 36], [0, -5, 2], { child: true, rot: [PI / 6, 0, 0] });
+        const neck = add(64, 64, group, [-2.05, -6, -2], [4, 12, 7], [0, 35], [0, 4, -12], { rot: [PI / 6, 0, 0] });
+        const head = add(64, 64, neck, [-3, -11, -2], [6, 5, 7], [0, 13], [0, 0, 0], { child: true });
+        add(64, 64, head, [0.55, -13, 4], [2, 3, 1], [19, 16], [0, 0, 0], { child: true });
+        add(64, 64, head, [-2.55, -13, 4], [2, 3, 1], [19, 16], [0, 0, 0], { child: true });
+        add(64, 64, neck, [-1, -11, 5.01], [2, 16, 2], [56, 36], [0, 0, 0], { child: true });
+        add(64, 64, neck, [-2, -11, -7], [4, 5, 5], [0, 25], [0, 0, 0], { child: true });
+        headPivot = neck;
+        legs.push(
+          add(64, 64, group, [-1, -1.01, -1], [4, 11, 4], [48, 21], [-4, 14, 7]),
+          add(64, 64, group, [-3, -1.01, -1], [4, 11, 4], [48, 21], [4, 14, 7], { mirror: true }),
+          add(64, 64, group, [-3, -1.01, -1.9], [4, 11, 4], [48, 21], [4, 14, -12], { mirror: true }),
+          add(64, 64, group, [-1, -1.01, -1.9], [4, 11, 4], [48, 21], [-4, 14, -12]),
+        );
+      } else {
+        // Generic fallback for the remaining exotic quadrupeds (sniffer, armadillo, ...)
+        const isSmall = shortName === 'armadillo';
+        const legH = isSmall ? 6 : 10;
+        const legW = isSmall ? 2 : 4;
+        const bodyW = isSmall ? 6 : 10;
+        const bodyH = isSmall ? 6 : 8;
+        const bodyL = isSmall ? 12 : 16;
+        const headW = isSmall ? 6 : 8;
+        const headH = isSmall ? 6 : 8;
+        const headD = isSmall ? 6 : 8;
+
+        const lxOff = (bodyW * 0.5 - legW * 0.5) * PX;
+        const lzOff = (bodyL * 0.5 - legW * 0.7) * PX;
+        for (const [lx, lz] of [[-lxOff, lzOff], [lxOff, lzOff], [lxOff, -lzOff], [-lxOff, -lzOff]] as Array<[number, number]>) {
+          const lp = new THREE.Group();
+          lp.position.set(lx, legH * PX, lz);
+          const leg = makeBox(legW, legH, legW, 0, 16, mainMat, 64, 32);
+          leg.position.y = -(legH * 0.5) * PX;
+          lp.add(leg);
+          legs.push(lp);
+          group.add(lp);
+        }
+        const body = makeBox(bodyW, bodyH, bodyL, 28, 8, bodyMat, 64, 32);
+        body.position.y = (legH + bodyH * 0.5) * PX;
+        group.add(body);
+        headPivot = new THREE.Group();
+        headPivot.position.set(0, (legH + bodyH * 0.75) * PX, (bodyL * 0.5 + 1) * PX);
+        const head = makeBox(headW, headH, headD, 0, 0, mainMat, 64, 32);
+        head.position.set(0, 0, headD * 0.35 * PX);
+        headPivot.add(head);
+        group.add(headPivot);
       }
-
-      const body = makeBox(bodyW, bodyH, bodyL, 28, 8, bodyMat, 64, 32);
-      body.position.y = (legH + bodyH * 0.5) * PX;
-      group.add(body);
-
-      headPivot = new THREE.Group();
-      headPivot.position.set(0, (legH + bodyH * 0.75) * PX, (bodyL * 0.5 + 1) * PX);
-      const head = makeBox(headW, headH, headD, 0, 0, mainMat, 64, 32);
-      head.position.set(0, (isTall ? 3 : 0) * PX, headD * 0.35 * PX);
-      headPivot.add(head);
-      group.add(headPivot);
     } else if (archetype === 'chicken') {
-      const legH = 5;
-      for (const lx of [-1.5, 1.5]) {
-        const lp = new THREE.Group();
-        lp.position.set(lx * PX, legH * PX, 0);
-        const leg = makeBox(2, legH, 2, 26, 0, mainMat, 64, 32);
-        leg.position.y = -(legH * 0.5) * PX;
-        lp.add(leg);
-        legs.push(lp);
-        group.add(lp);
-      }
-      const body = makeBox(6, 6, 8, 0, 9, mainMat, 64, 32);
-      body.position.y = (legH + 3) * PX;
-      group.add(body);
-
-      headPivot = new THREE.Group();
-      headPivot.position.set(0, (legH + 5) * PX, 4 * PX);
-      const head = makeBox(4, 6, 3, 0, 0, mainMat, 64, 32);
-      head.position.y = 2 * PX;
-      const beakMat = makeMat(0xe5a42e, { textured: false });
-      const beak = makeBox(2, 1.5, 2, 14, 0, beakMat, 64, 32);
-      beak.position.set(0, 1.5 * PX, 2.2 * PX);
-      headPivot.add(head, beak);
-      group.add(headPivot);
-
-      for (const side of [-1, 1]) {
-        const wp = new THREE.Group();
-        wp.position.set(side * 3.2 * PX, (legH + 5.5) * PX, 0);
-        const wing = makeBox(1, 4, 6, 24, 13, mainMat, 64, 32);
-        wing.position.set(side * 0.5 * PX, -2 * PX, 0);
-        wp.add(wing);
-        wings.push(wp);
-        group.add(wp);
+      // Vanilla ChickenModel (64x32). Parrot also lands here but has its own texture sheet.
+      const PI = Math.PI;
+      if (shortName === 'chicken') {
+        const head = addVanillaPart(group, [-2, -6, -2], [4, 6, 3], [0, 0], [0, 15, -4], { texW: 64, texH: 32 });
+        addVanillaPart(head, [-2, -4, -4], [4, 2, 2], [14, 0], [0, 0, 0], { texW: 64, texH: 32, child: true });
+        addVanillaPart(head, [-1, -2, -3], [2, 2, 2], [14, 4], [0, 0, 0], { texW: 64, texH: 32, child: true });
+        headPivot = head;
+        addVanillaPart(group, [-3, -4, -3], [6, 8, 6], [0, 9], [0, 16, 0], { texW: 64, texH: 32, rot: [PI / 2, 0, 0] });
+        legs.push(
+          addVanillaPart(group, [-1, 0, -3], [3, 5, 3], [26, 0], [-2, 19, 1], { texW: 64, texH: 32 }),
+          addVanillaPart(group, [-1, 0, -3], [3, 5, 3], [26, 0], [1, 19, 1], { texW: 64, texH: 32 }),
+        );
+        wings.push(
+          addVanillaPart(group, [0, 0, -3], [1, 4, 6], [24, 13], [-4, 13, 0], { texW: 64, texH: 32 }),
+          addVanillaPart(group, [-1, 0, -3], [1, 4, 6], [24, 13], [4, 13, 0], { texW: 64, texH: 32 }),
+        );
+      } else {
+        // Parrot approximation kept on the old compact model.
+        const legH = 5;
+        for (const lx of [-1.5, 1.5]) {
+          const lp = new THREE.Group();
+          lp.position.set(lx * PX, legH * PX, 0);
+          const leg = makeBox(2, legH, 2, 26, 0, mainMat, 64, 32);
+          leg.position.y = -(legH * 0.5) * PX;
+          lp.add(leg);
+          legs.push(lp);
+          group.add(lp);
+        }
+        const body = makeBox(6, 6, 8, 0, 9, mainMat, 64, 32);
+        body.position.y = (legH + 3) * PX;
+        group.add(body);
+        headPivot = new THREE.Group();
+        headPivot.position.set(0, (legH + 5) * PX, 4 * PX);
+        const head = makeBox(4, 6, 3, 0, 0, mainMat, 64, 32);
+        head.position.y = 2 * PX;
+        const beakMat = makeMat(0xe5a42e, { textured: false });
+        const beak = makeBox(2, 1.5, 2, 14, 0, beakMat, 64, 32);
+        beak.position.set(0, 1.5 * PX, 2.2 * PX);
+        headPivot.add(head, beak);
+        group.add(headPivot);
       }
     } else if (archetype === 'bee') {
       bounceRoot = new THREE.Group();
@@ -820,7 +1087,7 @@ export class MobEntityInstance {
       for (const side of [-1, 1]) {
         const wp = new THREE.Group();
         wp.position.set(side * 2 * PX, 9.8 * PX, 0.5 * PX);
-        const wingGeo = new THREE.BoxGeometry(9 * PX, 0.4 * PX, 6 * PX);
+        const wingGeo = applyBakedBoxShading(new THREE.BoxGeometry(9 * PX, 0.4 * PX, 6 * PX));
         geometries.push(wingGeo);
         const wing = new THREE.Mesh(wingGeo, wingMat);
         wing.position.set(side * 4.5 * PX, 0, 0);
@@ -865,14 +1132,14 @@ export class MobEntityInstance {
 
       const sz = Math.max(0.45, Math.min(2.6, mob.width || 1.0));
       const coreMat = makeMat(fallbackHex, { textured: true });
-      const coreGeo = new THREE.BoxGeometry(sz * 0.76, sz * 0.76, sz * 0.76);
+      const coreGeo = applyBakedBoxShading(new THREE.BoxGeometry(sz * 0.76, sz * 0.76, sz * 0.76));
       geometries.push(coreGeo);
       const core = new THREE.Mesh(coreGeo, coreMat);
       core.position.y = sz * 0.5;
       bounceRoot.add(core);
 
       const outerMat = makeMat(fallbackHex, { textured: true, transparent: true, opacity: 0.45 });
-      const outerGeo = new THREE.BoxGeometry(sz, sz, sz);
+      const outerGeo = applyBakedBoxShading(new THREE.BoxGeometry(sz, sz, sz));
       geometries.push(outerGeo);
       const outer = new THREE.Mesh(outerGeo, outerMat);
       outer.position.y = sz * 0.5;
@@ -897,14 +1164,14 @@ export class MobEntityInstance {
       group.add(bounceRoot);
 
       const sz = Math.max(1.2, Math.min(4.2, mob.width || 3.8));
-      const bodyGeo = new THREE.BoxGeometry(sz, sz, sz);
+      const bodyGeo = applyBakedBoxShading(new THREE.BoxGeometry(sz, sz, sz));
       geometries.push(bodyGeo);
       const body = new THREE.Mesh(bodyGeo, mainMat);
       body.position.y = sz * 0.65;
       bounceRoot.add(body);
 
       for (let i = 0; i < 6; i++) {
-        const tGeo = new THREE.BoxGeometry(sz * 0.12, sz * 0.45, sz * 0.12);
+        const tGeo = applyBakedBoxShading(new THREE.BoxGeometry(sz * 0.12, sz * 0.45, sz * 0.12));
         geometries.push(tGeo);
         const tentacle = new THREE.Mesh(tGeo, mainMat);
         const angle = (i / 6) * Math.PI * 2;
@@ -1023,6 +1290,49 @@ export class MobEntityInstance {
         const tail = addVanillaPart(group, [0, -1, 0], [0, 2, 7], [0, 0], [0, 22, 0], { texW: 16, texH: 16 });
         swayParts.push({ pivot: tail, axis: 'y', base: 0, amp: 0.25, speed: 6, phase: 0 });
       }
+    } else if (archetype === 'phantom') {
+      // Vanilla 1.21.1 PhantomModel: 5x3x9 body, 7x3x5 head, two-piece 6x2x9 + 13x1x9 wings and a
+      // two-piece tail. Vanilla model space is y-down around y=0 facing -Z; addVanillaPart's
+      // 24px feet offset does not apply here, so map directly with a small lift above the origin.
+      const PH_Y = 3.2;
+      const addPhantomPart = (
+        parent: THREE.Object3D,
+        origin: [number, number, number],
+        size: [number, number, number],
+        uv: [number, number],
+        pivot: [number, number, number],
+        opts?: { rot?: [number, number, number]; child?: boolean; mirror?: boolean },
+      ): THREE.Group => {
+        const [w, h, d] = size;
+        const [u, v] = uv;
+        const [rx, ry, rz] = opts?.rot ?? [0, 0, 0];
+        const holder = new THREE.Group();
+        holder.position.set(
+          pivot[0] * PX,
+          (opts?.child ? -pivot[1] : PH_Y - pivot[1]) * PX,
+          -pivot[2] * PX,
+        );
+        holder.rotation.set(rx, -ry, -rz);
+        const mesh = makeBox(w, h, d, u, v, mainMat, 64, 64, Boolean(opts?.mirror));
+        mesh.position.set(
+          (origin[0] + w * 0.5) * PX,
+          -(origin[1] + h * 0.5) * PX,
+          -(origin[2] + d * 0.5) * PX,
+        );
+        holder.add(mesh);
+        parent.add(holder);
+        return holder;
+      };
+
+      const body = addPhantomPart(group, [-3, -2, -8], [5, 3, 9], [0, 8], [0, 0, 0], { rot: [-0.1, 0, 0] });
+      const tailBase = addPhantomPart(body, [-2, 0, 0], [3, 2, 6], [3, 20], [0, -2, 1], { child: true });
+      const tailTip = addPhantomPart(tailBase, [-1, 0, 0], [1, 1, 6], [4, 29], [0, 0.5, 6], { child: true });
+      const leftWingBase = addPhantomPart(body, [0, 0, 0], [6, 2, 9], [23, 12], [2, -2, -8], { rot: [0, 0, 0.1], child: true });
+      const leftWingTip = addPhantomPart(leftWingBase, [0, 0, 0], [13, 1, 9], [16, 24], [6, 0, 0], { rot: [0, 0, 0.1], child: true });
+      const rightWingBase = addPhantomPart(body, [-6, 0, 0], [6, 2, 9], [23, 12], [-3, -2, -8], { rot: [0, 0, -0.1], child: true, mirror: true });
+      const rightWingTip = addPhantomPart(rightWingBase, [-13, 0, 0], [13, 1, 9], [16, 24], [-6, 0, 0], { rot: [0, 0, -0.1], child: true, mirror: true });
+      const head = addPhantomPart(body, [-4, -2, -5], [7, 3, 5], [0, 0], [0, 1, -7], { rot: [0.2, 0, 0], child: true });
+      phantomRig = { leftWingBase, leftWingTip, rightWingBase, rightWingTip, tailBase, tailTip, head };
     } else {
       // Tier 3: Generic stylized 3D hitbox model sized to mob.width x mob.height
       const w = Math.max(0.38, Math.min(3.5, mob.width || 0.75));
@@ -1032,7 +1342,7 @@ export class MobEntityInstance {
 
       const legH = Math.min(0.42, h * 0.26);
       const bodyH = Math.max(0.22, h - legH);
-      const bodyGeo = new THREE.BoxGeometry(w * 0.88, bodyH, w * 0.88);
+      const bodyGeo = applyBakedBoxShading(new THREE.BoxGeometry(w * 0.88, bodyH, w * 0.88));
       geometries.push(bodyGeo);
       const body = new THREE.Mesh(bodyGeo, mainMat);
       body.position.y = legH + bodyH * 0.5;
@@ -1042,7 +1352,7 @@ export class MobEntityInstance {
       for (const sx of [-1, 1]) {
         const lp = new THREE.Group();
         lp.position.set(sx * w * 0.22, legH, 0);
-        const lg = new THREE.BoxGeometry(w * 0.3, legH, w * 0.34);
+        const lg = applyBakedBoxShading(new THREE.BoxGeometry(w * 0.3, legH, w * 0.34));
         geometries.push(lg);
         const lm = new THREE.Mesh(lg, footMat);
         lm.position.y = -legH * 0.5;
@@ -1054,7 +1364,7 @@ export class MobEntityInstance {
       // Front eyes so facing direction is immediately readable
       const eyeMat = makeMat(mob.hostile ? 0xffe45c : 0xeef8ff, { textured: false });
       const eyeSize = Math.max(0.06, Math.min(0.16, w * 0.16));
-      const eyeGeo = new THREE.BoxGeometry(eyeSize, eyeSize, 0.04);
+      const eyeGeo = applyBakedBoxShading(new THREE.BoxGeometry(eyeSize, eyeSize, 0.04));
       geometries.push(eyeGeo);
       const eyeY = legH + bodyH * 0.72;
       const eyeZ = w * 0.44 + 0.015;
@@ -1091,6 +1401,8 @@ export class MobEntityInstance {
       uvSpecs,
       texturedMaterials,
       baseColors,
+      ...(headBaseX !== 0 ? { headBaseX } : {}),
+      ...(phantomRig ? { phantom: phantomRig } : {}),
     };
     this.modelGroup.add(group);
 
@@ -1214,7 +1526,17 @@ export class MobEntityInstance {
   }
 
   update(mob: WorldMobEntity): void {
+    const prev = this.mob;
     this.mob = mob;
+    if (
+      this.initialized &&
+      !this.geckoInstance &&
+      (Boolean(prev?.sheared) !== Boolean(mob.sheared) || prev?.color !== mob.color)
+    ) {
+      // Sheep wool overlay is conditionally built; rebuild when sheared/dye state changes.
+      this.disposeRig();
+      this.buildSkeletalModel(mob);
+    }
     const now = performance.now();
     if (this.initialized && this.lastUpdateAt > 0) {
       const elapsed = Math.max(0.016, Math.min(1.5, (now - this.lastUpdateAt) / 1000));
@@ -1302,7 +1624,7 @@ export class MobEntityInstance {
     if (rig.headPivot) {
       const relYaw = lerpAngleRad(0, this.curHeadYaw - this.curYaw, 1);
       rig.headPivot.rotation.y = Math.max(-1.2, Math.min(1.2, relYaw));
-      rig.headPivot.rotation.x = Math.max(-0.9, Math.min(0.9, this.curPitch));
+      rig.headPivot.rotation.x = (rig.headBaseX ?? 0) + Math.max(-0.9, Math.min(0.9, this.curPitch));
     }
 
     const walkAmp = Math.min(0.75, this.moveSpeed * 0.18);
@@ -1322,6 +1644,21 @@ export class MobEntityInstance {
         const restX = rig.zombieArms ? -Math.PI * 0.42 : 0;
         arm.rotation.x += (restX - arm.rotation.x) * 0.3;
       }
+    }
+
+    // Vanilla PhantomModel flap: f = ageInTicks * 7.448451° (20 ticks/s), wings ±16°, tail ±5°.
+    if (rig.phantom) {
+      this.wingPhase += animStep * 2.600;
+      const f = this.wingPhase;
+      const flap = Math.cos(f) * 16 * (Math.PI / 180);
+      rig.phantom.leftWingBase.rotation.z = -flap;
+      rig.phantom.leftWingTip.rotation.z = -flap;
+      rig.phantom.rightWingBase.rotation.z = flap;
+      rig.phantom.rightWingTip.rotation.z = flap;
+      const tail = -(5 + Math.cos(f * 2) * 5) * (Math.PI / 180);
+      rig.phantom.tailBase.rotation.x = tail;
+      rig.phantom.tailTip.rotation.x = tail;
+      rig.phantom.head.rotation.x = 0.2 + Math.max(-0.5, Math.min(0.5, this.curPitch));
     }
 
     // Flapping wings (chicken / bee)

@@ -347,7 +347,13 @@ class ClientAssetRegistry {
   private atlasObjectUrl: string | null = null;
   private listeners = new Set<() => void>();
   private loadingPromise: Promise<void> | null = null;
+  private manifestPromise: Promise<AssetManifest | null> | null = null;
+  private worldCoreSettled = false;
+  private notifyScheduled = false;
   private requestedModelIds = new Set<string>();
+  private settledModelIds = new Set<string>();
+  private loadedShards = new Set<string>();
+  private inFlightShards = new Map<string, Promise<void>>();
   private retryTimer: number | null = null;
   private retryCount = 0;
 
@@ -360,11 +366,54 @@ class ClientAssetRegistry {
     for (const fn of this.listeners) fn();
   }
 
+  private scheduleNotify() {
+    if (this.notifyScheduled) return;
+    this.notifyScheduled = true;
+    queueMicrotask(() => {
+      this.notifyScheduled = false;
+      this.notify();
+    });
+  }
+
   isReady(): boolean {
     if (!this.manifest) return false;
     if (this.manifest.iconsIndexUrl && !this.icons) return false;
     if (this.manifest.atlasImage && (!this.blockAtlas || !this.atlasImageEl)) return false;
     return true;
+  }
+
+  /**
+   * Returns true once core 3D rendering assets (atlas + blockFaces + gecko/obj manifests, plus
+   * the model shards for the given world palette) have all settled. Used to gate the very first
+   * chunk-mesh build on a cold start so the user sees the accurate world in a single pass.
+   */
+  isWorldRenderReady(paletteIds?: readonly string[]): boolean {
+    if (!this.worldCoreSettled) return false;
+    if (!this.manifest) return true;
+    const hasModelSource = Boolean(this.manifest.modelShardsBase || this.manifest.blockModelsEndpoint);
+    if (!hasModelSource || !paletteIds || paletteIds.length === 0) return true;
+
+    const shardCount = this.manifest.modelShardCount ?? 64;
+    const useShards = Boolean(this.manifest.modelShardsBase);
+    let missingAny = false;
+    const unrequested: string[] = [];
+    for (const id of paletteIds) {
+      if (!id || id === 'minecraft:air') continue;
+      if (this.settledModelIds.has(id)) continue;
+      if (useShards && this.loadedShards.has(fnv1aHexShard(id, shardCount))) {
+        this.requestedModelIds.add(id);
+        this.settledModelIds.add(id);
+        continue;
+      }
+      missingAny = true;
+      if (!this.requestedModelIds.has(id)) {
+        unrequested.push(id);
+      }
+    }
+    if (unrequested.length > 0) {
+      void this.ensureBlockModels(unrequested);
+    }
+    return !missingAny;
   }
 
   private clearRetryTimer(): void {
@@ -399,64 +448,87 @@ class ClientAssetRegistry {
     return this.loadingPromise;
   }
 
+  private ensureManifest(): Promise<AssetManifest | null> {
+    if (this.manifest) return Promise.resolve(this.manifest);
+    if (this.manifestPromise) return this.manifestPromise;
+    this.manifestPromise = (async () => {
+      try {
+        let manifest = await fetchJsonWithCache<AssetManifest>(appPath('api/assets/manifest'), { cacheFirst: false });
+        let staticBase: string | null = null;
+        if (!manifest) {
+          staticBase = '/pack/1.21.1';
+          manifest = await fetchJsonWithCache<AssetManifest>(`${staticBase}/manifest.json`, { cacheFirst: false });
+        }
+        if (!manifest) return null;
+        const mBase = resolveManifestUrl(manifest.assetsBase ?? staticBase, null);
+        manifest = {
+          ...manifest,
+          assetsBase: mBase,
+          atlasImage: resolveManifestUrl(manifest.atlasImage, mBase),
+          atlasIndex: resolveManifestUrl(manifest.atlasIndex, mBase),
+          blockFacesUrl: resolveManifestUrl(manifest.blockFacesUrl, mBase),
+          modelShardsBase: resolveManifestUrl(manifest.modelShardsBase, mBase),
+          iconsIndexUrl: resolveManifestUrl(manifest.iconsIndexUrl, mBase),
+          iconOverridesUrl: resolveManifestUrl(manifest.iconOverridesUrl, mBase),
+          geckoManifestUrl: resolveManifestUrl(manifest.geckoManifestUrl, mBase),
+          objManifestUrl: resolveManifestUrl(manifest.objManifestUrl, mBase),
+          entityManifestUrl: resolveManifestUrl(manifest.entityManifestUrl, mBase),
+          questAssetsManifestUrl: resolveManifestUrl(manifest.questAssetsManifestUrl, mBase),
+          guiManifestUrl: resolveManifestUrl(manifest.guiManifestUrl, mBase),
+          langUrl: resolveManifestUrl(manifest.langUrl, mBase),
+        };
+        this.manifest = manifest;
+        return manifest;
+      } catch {
+        return null;
+      } finally {
+        this.manifestPromise = null;
+      }
+    })();
+    return this.manifestPromise;
+  }
+
   private async doLoad(): Promise<void> {
     try {
-      let manifest = await fetchJsonWithCache<AssetManifest>(appPath('api/assets/manifest'), { cacheFirst: false });
-      let staticBase: string | null = null;
+      const manifest = await this.ensureManifest();
       if (!manifest) {
-        staticBase = '/pack/1.21.1';
-        manifest = await fetchJsonWithCache<AssetManifest>(`${staticBase}/manifest.json`, { cacheFirst: false });
-      }
-      if (!manifest) {
+        this.worldCoreSettled = true;
         this.scheduleRetry();
+        this.scheduleNotify();
         return;
       }
-      const mBase = resolveManifestUrl(manifest.assetsBase ?? staticBase, null);
-      manifest = {
-        ...manifest,
-        assetsBase: mBase,
-        atlasImage: resolveManifestUrl(manifest.atlasImage, mBase),
-        atlasIndex: resolveManifestUrl(manifest.atlasIndex, mBase),
-        blockFacesUrl: resolveManifestUrl(manifest.blockFacesUrl, mBase),
-        modelShardsBase: resolveManifestUrl(manifest.modelShardsBase, mBase),
-        iconsIndexUrl: resolveManifestUrl(manifest.iconsIndexUrl, mBase),
-        iconOverridesUrl: resolveManifestUrl(manifest.iconOverridesUrl, mBase),
-        geckoManifestUrl: resolveManifestUrl(manifest.geckoManifestUrl, mBase),
-        objManifestUrl: resolveManifestUrl(manifest.objManifestUrl, mBase),
-        entityManifestUrl: resolveManifestUrl(manifest.entityManifestUrl, mBase),
-        questAssetsManifestUrl: resolveManifestUrl(manifest.questAssetsManifestUrl, mBase),
-        guiManifestUrl: resolveManifestUrl(manifest.guiManifestUrl, mBase),
-        langUrl: resolveManifestUrl(manifest.langUrl, mBase),
-      };
-      this.manifest = manifest;
-      this.notify();
+      this.scheduleNotify();
 
-      const tasks: Promise<void>[] = [];
+      // Core 3D world-rendering tasks: bundled into one single notification when all settle so
+      // WorldChunkMeshSync does not run 3-4 redundant full-world rebuilds as each file arrives.
+      const worldCoreTasks: Promise<void>[] = [];
+      // Auxiliary UI/entity/lang/icon tasks: run concurrently without delaying worldCoreTasks.
+      const auxTasks: Promise<void>[] = [];
 
       if (manifest.iconsIndexUrl && !this.icons) {
-        tasks.push(
+        auxTasks.push(
           fetchJsonWithCache<IconSheetIndex>(manifest.iconsIndexUrl, { cacheFirst: true }).then((data) => {
             if (data?.items) {
               this.icons = data;
-              this.notify();
+              this.scheduleNotify();
             }
           }),
         );
       }
 
       if (manifest.iconOverridesUrl) {
-        tasks.push(
+        auxTasks.push(
           fetchJsonWithCache<{ items?: Record<string, string> }>(manifest.iconOverridesUrl, { cacheFirst: false }).then((data) => {
             if (data?.items && typeof data.items === 'object') {
               this.iconOverrides = data.items;
-              this.notify();
+              this.scheduleNotify();
             }
           }),
         );
       }
 
       if (manifest.blockFacesUrl && Object.keys(this.blockFaces).length === 0) {
-        tasks.push(
+        worldCoreTasks.push(
           fetchJsonWithCache<BlockFaceMap>(manifest.blockFacesUrl, { cacheFirst: true }).then((data) => {
             if (data) this.blockFaces = data;
           }),
@@ -464,11 +536,11 @@ class ClientAssetRegistry {
       }
 
       if (manifest.langUrl && Object.keys(this.zhLang).length === 0) {
-        tasks.push(
+        auxTasks.push(
           fetchJsonWithCache<{ zh_cn?: Record<string, string> }>(manifest.langUrl, { cacheFirst: true }).then((data) => {
             if (data?.zh_cn && typeof data.zh_cn === 'object') {
               this.zhLang = data.zh_cn;
-              this.notify();
+              this.scheduleNotify();
             }
           }),
         );
@@ -476,12 +548,11 @@ class ClientAssetRegistry {
 
       if (manifest.geckoManifestUrl && !this.geckoManifest) {
         const gUrl = manifest.geckoManifestUrl;
-        tasks.push(
+        worldCoreTasks.push(
           fetchJsonWithCache<GeckoManifest>(gUrl, { cacheFirst: true }).then((data) => {
             if (data?.blocks && typeof data.blocks === 'object') {
               this.geckoManifest = data;
               this.geckoBaseUrl = gUrl.replace(/\/manifest\.json(?:\?.*)?$/, '');
-              this.notify();
             }
           }),
         );
@@ -489,12 +560,11 @@ class ClientAssetRegistry {
 
       if (manifest.objManifestUrl && !this.objManifest) {
         const oUrl = manifest.objManifestUrl;
-        tasks.push(
+        worldCoreTasks.push(
           fetchJsonWithCache<ObjManifest>(oUrl, { cacheFirst: true }).then((data) => {
             if (data?.blocks && typeof data.blocks === 'object') {
               this.objManifest = data;
               this.objBaseUrl = oUrl.replace(/\/manifest\.json(?:\?.*)?$/, '');
-              this.notify();
             }
           }),
         );
@@ -502,7 +572,7 @@ class ClientAssetRegistry {
 
       if (manifest.entityManifestUrl && !this.entityManifest) {
         const eUrl = manifest.entityManifestUrl;
-        tasks.push(
+        auxTasks.push(
           fetchJsonWithCache<EntityManifest>(eUrl, { cacheFirst: true }).then((data) => {
             if (data && typeof data === 'object') {
               this.entityManifest = {
@@ -511,7 +581,7 @@ class ClientAssetRegistry {
                 gecko: data.gecko && typeof data.gecko === 'object' ? data.gecko : {},
               };
               this.entityBaseUrl = eUrl.replace(/\/manifest\.json(?:\?.*)?$/, '');
-              this.notify();
+              this.scheduleNotify();
             }
           }),
         );
@@ -519,7 +589,7 @@ class ClientAssetRegistry {
 
       if (manifest.questAssetsManifestUrl && !this.questAssetsManifest) {
         const qUrl = manifest.questAssetsManifestUrl;
-        tasks.push(
+        auxTasks.push(
           fetchJsonWithCache<QuestAssetsManifest>(qUrl, { cacheFirst: false }).then((data) => {
             if (data && typeof data === 'object') {
               this.questAssetsManifest = {
@@ -528,7 +598,7 @@ class ClientAssetRegistry {
                 textures: data.textures && typeof data.textures === 'object' ? data.textures : {},
               };
               this.questAssetsBaseUrl = qUrl.replace(/\/manifest\.json(?:\?.*)?$/, '');
-              this.notify();
+              this.scheduleNotify();
             }
           }),
         );
@@ -536,7 +606,7 @@ class ClientAssetRegistry {
 
       if (manifest.guiManifestUrl && !this.guiManifest) {
         const gUrl = manifest.guiManifestUrl;
-        tasks.push(
+        auxTasks.push(
           fetchJsonWithCache<GuiManifest>(gUrl, { cacheFirst: false }).then((data) => {
             if (data && typeof data === 'object' && data.textures && typeof data.textures === 'object') {
               this.guiManifest = {
@@ -547,7 +617,7 @@ class ClientAssetRegistry {
               };
               // Manifest entries already include the "gui/" prefix (relative to the pack index root)
               this.guiBaseUrl = gUrl.replace(/\/gui\/manifest\.json(?:\?.*)?$/, '');
-              this.notify();
+              this.scheduleNotify();
             }
           }),
         );
@@ -556,7 +626,7 @@ class ClientAssetRegistry {
       if (manifest.atlasIndex && manifest.atlasImage && (!this.blockAtlas || !this.atlasImageEl)) {
         const atlasIndexUrl = manifest.atlasIndex;
         const atlasImageUrl = manifest.atlasImage;
-        tasks.push(
+        worldCoreTasks.push(
           Promise.all([
             this.blockAtlas
               ? Promise.resolve(this.blockAtlas)
@@ -592,33 +662,149 @@ class ClientAssetRegistry {
               }
               this.blockAtlas = finalIdx;
               this.atlasImageEl = finalImg.img;
-              this.notify();
             }
           }),
         );
       }
 
-      await Promise.all(tasks);
+      const worldCorePromise = Promise.all(worldCoreTasks).then(() => {
+        this.worldCoreSettled = true;
+        this.scheduleNotify();
+      });
+
+      await Promise.all([worldCorePromise, ...auxTasks]);
       if (this.isReady()) {
         this.retryCount = 0;
         this.clearRetryTimer();
       } else {
         this.scheduleRetry();
       }
-      this.notify();
+      this.scheduleNotify();
     } catch {
+      this.worldCoreSettled = true;
       this.scheduleRetry();
+      this.scheduleNotify();
     }
+  }
+
+  private mergeModelChunk(data: { models?: BakedElement[][]; states?: Record<string, BlockStateModels> }): boolean {
+    if (!data?.models || !data?.states) return false;
+    if (!this.blockModels) {
+      this.blockModels = { models: [], states: {} };
+    }
+    const offset = this.blockModels.models.length;
+    if (data.models.length > 0) {
+      this.blockModels.models.push(...data.models);
+    }
+    let addedStates = 0;
+    for (const [id, st] of Object.entries(data.states)) {
+      const remapped: BlockStateModels = {};
+      if (st.variants) {
+        remapped.variants = {};
+        for (const [k, refs] of Object.entries(st.variants)) {
+          remapped.variants[k] = refs.map((r) => ({ ...r, m: r.m + offset }));
+        }
+      }
+      if (st.multipart) {
+        remapped.multipart = st.multipart.map((rule) => ({
+          ...(rule.when !== undefined ? { when: rule.when } : {}),
+          apply: rule.apply.map((r) => ({ ...r, m: r.m + offset })),
+        }));
+      }
+      this.blockModels.states[id] = remapped;
+      addedStates++;
+    }
+    return data.models.length > 0 || addedStates > 0;
   }
 
   async ensureBlockModels(ids: string[]): Promise<void> {
     if (!this.manifest) {
-      await this.load();
+      // Kick off full asset loading in background if not started, but ONLY await manifest so
+      // model shards download in parallel with atlas-v2.png instead of waiting in a waterfall.
+      if (!this.loadingPromise) void this.load();
+      await this.ensureManifest();
     }
     const shardsBase = this.manifest?.modelShardsBase;
     const shardCount = this.manifest?.modelShardCount ?? 64;
     const endpoint = this.manifest?.blockModelsEndpoint;
-    if ((!shardsBase && !endpoint) || ids.length === 0) return;
+    if ((!shardsBase && !endpoint) || ids.length === 0) {
+      let newlySettled = false;
+      for (const id of ids) {
+        if (id && id !== 'minecraft:air' && !this.settledModelIds.has(id)) {
+          this.settledModelIds.add(id);
+          newlySettled = true;
+        }
+      }
+      if (newlySettled) this.scheduleNotify();
+      return;
+    }
+
+    if (shardsBase) {
+      const shardsToWait = new Set<string>();
+      const idsByShard = new Map<string, string[]>();
+      let newlySettledFromCache = false;
+      for (const id of ids) {
+        if (!id || id === 'minecraft:air' || this.settledModelIds.has(id)) continue;
+        const hex = fnv1aHexShard(id, shardCount);
+        if (this.loadedShards.has(hex)) {
+          // Shard is already merged in memory: never re-fetch or re-append duplicate models.
+          this.requestedModelIds.add(id);
+          this.settledModelIds.add(id);
+          newlySettledFromCache = true;
+          continue;
+        }
+        this.requestedModelIds.add(id);
+        shardsToWait.add(hex);
+        let list = idsByShard.get(hex);
+        if (!list) {
+          list = [];
+          idsByShard.set(hex, list);
+        }
+        list.push(id);
+      }
+      if (shardsToWait.size === 0) {
+        if (newlySettledFromCache) this.scheduleNotify();
+        return;
+      }
+
+      await Promise.all(
+        Array.from(shardsToWait).map(async (hex) => {
+          let p = this.inFlightShards.get(hex);
+          if (!p) {
+            p = (async () => {
+              try {
+                const data = await fetchJsonWithCache<{ models?: BakedElement[][]; states?: Record<string, BlockStateModels> }>(
+                  `${shardsBase}/${hex}.json`,
+                  { cacheFirst: true },
+                );
+                if (data) {
+                  this.loadedShards.add(hex);
+                  this.mergeModelChunk(data);
+                  if (data.states) {
+                    for (const stateId of Object.keys(data.states)) {
+                      this.requestedModelIds.add(stateId);
+                      this.settledModelIds.add(stateId);
+                    }
+                  }
+                }
+              } finally {
+                this.inFlightShards.delete(hex);
+              }
+            })();
+            this.inFlightShards.set(hex, p);
+          }
+          await p;
+          const shardIds = idsByShard.get(hex);
+          if (shardIds) {
+            for (const id of shardIds) {
+              this.settledModelIds.add(id);
+            }
+          }
+        }),
+      );
+      this.scheduleNotify();
+      return;
+    }
 
     const missing: string[] = [];
     for (const id of ids) {
@@ -628,55 +814,6 @@ class ClientAssetRegistry {
     }
     if (missing.length === 0) return;
 
-    const mergeChunk = (data: { models?: BakedElement[][]; states?: Record<string, BlockStateModels> }) => {
-      if (!data?.models || !data?.states) return false;
-      if (!this.blockModels) {
-        this.blockModels = { models: [], states: {} };
-      }
-      const offset = this.blockModels.models.length;
-      if (data.models.length > 0) {
-        this.blockModels.models.push(...data.models);
-      }
-      let addedStates = 0;
-      for (const [id, st] of Object.entries(data.states)) {
-        const remapped: BlockStateModels = {};
-        if (st.variants) {
-          remapped.variants = {};
-          for (const [k, refs] of Object.entries(st.variants)) {
-            remapped.variants[k] = refs.map((r) => ({ ...r, m: r.m + offset }));
-          }
-        }
-        if (st.multipart) {
-          remapped.multipart = st.multipart.map((rule) => ({
-            ...(rule.when !== undefined ? { when: rule.when } : {}),
-            apply: rule.apply.map((r) => ({ ...r, m: r.m + offset })),
-          }));
-        }
-        this.blockModels.states[id] = remapped;
-        addedStates++;
-      }
-      return data.models.length > 0 || addedStates > 0;
-    };
-
-    if (shardsBase) {
-      const shardsToFetch = new Set<string>();
-      for (const id of missing) {
-        shardsToFetch.add(fnv1aHexShard(id, shardCount));
-      }
-      let changed = false;
-      await Promise.all(
-        Array.from(shardsToFetch).map(async (hex) => {
-          const data = await fetchJsonWithCache<{ models?: BakedElement[][]; states?: Record<string, BlockStateModels> }>(
-            `${shardsBase}/${hex}.json`,
-            { cacheFirst: true },
-          );
-          if (data && mergeChunk(data)) changed = true;
-        }),
-      );
-      if (changed) this.notify();
-      return;
-    }
-
     try {
       const res = await fetch(endpoint!, {
         method: 'POST',
@@ -684,7 +821,11 @@ class ClientAssetRegistry {
         body: JSON.stringify({ ids: missing }),
       });
       if (!res.ok) {
-        for (const id of missing) this.requestedModelIds.delete(id);
+        for (const id of missing) {
+          this.requestedModelIds.delete(id);
+          this.settledModelIds.add(id);
+        }
+        this.scheduleNotify();
         return;
       }
       const data = (await res.json()) as {
@@ -692,11 +833,15 @@ class ClientAssetRegistry {
         models?: BakedElement[][];
         states?: Record<string, BlockStateModels>;
       };
-      if (mergeChunk(data)) {
-        this.notify();
-      }
+      this.mergeModelChunk(data);
+      for (const id of missing) this.settledModelIds.add(id);
+      this.scheduleNotify();
     } catch {
-      for (const id of missing) this.requestedModelIds.delete(id);
+      for (const id of missing) {
+        this.requestedModelIds.delete(id);
+        this.settledModelIds.add(id);
+      }
+      this.scheduleNotify();
     }
   }
 

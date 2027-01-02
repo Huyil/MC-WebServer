@@ -8,6 +8,9 @@ import { showItemTooltip, moveItemTooltip, hideItemTooltip } from '../components
 import { QuestDetailFloat } from '../components/QuestDetailFloat';
 import { isMobileBrowser } from '../lib/mobile-input';
 
+const DESKTOP_MIN_ZOOM = 0.45;
+const MOBILE_MIN_ZOOM = 0.2;
+
 function QuestIcon({
   icon,
   iconTexture,
@@ -118,6 +121,8 @@ export function QuestBook() {
   const [detailPos, setDetailPos] = useState<{ x: number; y: number } | null>(null);
   const didAutoFitRef = useRef(false);
   const [busyAction, setBusyAction] = useState<'collect' | 'emergency' | null>(null);
+  const [claiming, setClaiming] = useState(false);
+  const backdropDownRef = useRef(false);
   const [bgFailed, setBgFailed] = useState(false);
   const [viewport, setViewport] = useState(() => (isMobileBrowser() ? { w: 0, h: 0 } : { w: 900, h: 560 }));
   const wrapRef = useRef<HTMLDivElement | null>(null);
@@ -140,13 +145,14 @@ export function QuestBook() {
   useEffect(() => {
     const el = wrapRef.current;
     if (!el) return;
+    const minZoom = isPhone ? MOBILE_MIN_ZOOM : DESKTOP_MIN_ZOOM;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
-      setZoom((z) => Math.max(0.45, Math.min(2.6, z * (e.deltaY < 0 ? 1.12 : 0.89))));
+      setZoom((z) => Math.max(minZoom, Math.min(2.6, z * (e.deltaY < 0 ? 1.12 : 0.89))));
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-  }, [quests]);
+  }, [quests, isPhone]);
 
   const groupedChapters = useMemo(() => {
     const groups = new Map<string, QuestChapter[]>();
@@ -221,7 +227,7 @@ export function QuestBook() {
   const SCALE = 78;
   const vbW = Math.max(480, (bounds.maxX - bounds.minX) * SCALE);
   const vbH = Math.max(360, (bounds.maxY - bounds.minY) * SCALE);
-  const mobileFitZoom = Math.max(0.45, Math.min(1, Math.max(1, viewport.w - 24) / vbW, Math.max(1, viewport.h - 24) / vbH));
+  const mobileFitZoom = Math.max(MOBILE_MIN_ZOOM, Math.min(1, Math.max(1, viewport.w - 24) / vbW, Math.max(1, viewport.h - 24) / vbH));
 
   useEffect(() => {
     if (!isPhone || didAutoFitRef.current || viewport.w <= 0 || viewport.h <= 0) return;
@@ -261,6 +267,18 @@ export function QuestBook() {
     }
   };
 
+  const handleClaimReward = async () => {
+    if (!activeQuest || claiming) return;
+    setClaiming(true);
+    try {
+      await claimReward(activeQuest.id);
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setClaiming(false);
+    }
+  };
+
   // Theme background: 16:9 image sized to cover the larger of graph bounds and viewport,
   // centered on the stage so it zooms/pans together with quest nodes.
   const bgAspectW = 16;
@@ -272,8 +290,27 @@ export function QuestBook() {
   const bgH = bgCover * bgAspectH;
 
   return (
-    <div className="modal-backdrop" onClick={() => togglePanel('quests', false)}>
-      <div className="modal-card xl quest-modal-fixed" onClick={(e) => e.stopPropagation()}>
+    <div
+      className="modal-backdrop"
+      onPointerDown={(e) => {
+        backdropDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        // Only a gesture that both started and ended on the backdrop may close the book.
+        // Re-rendering after a reward claim must never let a retargeted click dismiss the UI.
+        const fromBackdrop = backdropDownRef.current && e.target === e.currentTarget;
+        backdropDownRef.current = false;
+        if (fromBackdrop) togglePanel('quests', false);
+      }}
+    >
+      <div
+        className="modal-card xl quest-modal-fixed"
+        onPointerDown={(e) => {
+          e.stopPropagation();
+          backdropDownRef.current = false;
+        }}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="modal-header" style={{ flexShrink: 0 }}>
           <div>
             <div className="modal-title">FTB 任务书 · {quests.title}</div>
@@ -419,7 +456,7 @@ export function QuestBook() {
                 if (pinchRef.current && questPointersRef.current.size >= 2) {
                   const [a, b] = Array.from(questPointersRef.current.values());
                   const dist = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
-                  setZoom(Math.max(0.45, Math.min(2.6, pinchRef.current.zoom * (dist / pinchRef.current.dist))));
+                  setZoom(Math.max(isPhone ? MOBILE_MIN_ZOOM : DESKTOP_MIN_ZOOM, Math.min(2.6, pinchRef.current.zoom * (dist / pinchRef.current.dist))));
                   return;
                 }
               }
@@ -646,22 +683,26 @@ export function QuestBook() {
               onClose={() => setDetailOpen(false)}
             >
               <>
-                <div className="quest-detail-head">
-                  <QuestIcon icon={activeQuest.icon} iconTexture={activeQuest.iconTexture} size={36} />
-                  <div>
-                    <div className="quest-detail-title">{activeQuest.title}</div>
-                    {activeQuest.subtitle && <div className="panel-sub">{activeQuest.subtitle}</div>}
-                  </div>
-                </div>
+                <div className="quest-detail-cols">
+                  <div className="quest-detail-main">
+                    <div className="quest-detail-head">
+                      <QuestIcon icon={activeQuest.icon} iconTexture={activeQuest.iconTexture} size={36} />
+                      <div>
+                        <div className="quest-detail-title">{activeQuest.title}</div>
+                        {activeQuest.subtitle && <div className="panel-sub">{activeQuest.subtitle}</div>}
+                      </div>
+                    </div>
 
-                {activeQuest.description.length > 0 && (
-                  <div className="quest-desc">
-                    {activeQuest.description.map((line, i) => (
-                      <p key={i}>{line}</p>
-                    ))}
+                    {activeQuest.description.length > 0 && (
+                      <div className="quest-desc">
+                        {activeQuest.description.map((line, i) => (
+                          <p key={i}>{line}</p>
+                        ))}
+                      </div>
+                    )}
                   </div>
-                )}
 
+                  <div className="quest-detail-side">
                 <div className="section-label">任务目标</div>
                 <div className="quest-list">
                   {activeQuest.tasks.map((t) => (
@@ -719,20 +760,32 @@ export function QuestBook() {
                 </div>
 
                 <button
-                  className="primary-btn full"
-                  disabled={!isLoggedIn || !activeQuest.canClaim}
-                  onClick={() => void claimReward(activeQuest.id)}
+                  className="primary-btn full quest-claim-btn"
+                  disabled={!isLoggedIn || !activeQuest.canClaim || claiming}
+                  onPointerDown={(e) => {
+                    backdropDownRef.current = false;
+                    e.stopPropagation();
+                  }}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    void handleClaimReward();
+                  }}
                 >
-                  {!isLoggedIn
-                    ? '请先登录后领取奖励'
-                    : activeQuest.status === 'claimed'
-                      ? '已领取全部奖励'
-                      : activeQuest.canClaim
-                        ? '领取奖励至背包'
-                        : activeQuest.status === 'locked'
-                          ? '需先完成前置任务'
-                          : '目标未完成'}
+                  {claiming
+                    ? '领取中…'
+                    : !isLoggedIn
+                      ? '请先登录后领取奖励'
+                      : activeQuest.status === 'claimed'
+                        ? '已领取全部奖励'
+                        : activeQuest.canClaim
+                          ? '领取奖励至背包'
+                          : activeQuest.status === 'locked'
+                            ? '需先完成前置任务'
+                            : '目标未完成'}
                 </button>
+                  </div>
+                </div>
               </>
             </QuestDetailFloat>
           )}

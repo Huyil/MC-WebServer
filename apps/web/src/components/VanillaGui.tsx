@@ -117,6 +117,8 @@ export interface VanillaGuiProps {
   textureStretch?: boolean;
   /** Tint/color overlay applied to the background (e.g. 'rgba(0,0,0,0.2)') */
   tint?: string;
+  /** Background style when no texture/regions are supplied ('none' = transparent/frameless, 'dark' = dark industrial panel) */
+  bgVariant?: 'vanilla' | 'dark' | 'none';
   /** Slot frame texture resource location (default vanilla slot sprite) */
   slotTexture?: string | null;
   /** Composed background slices; when set, replaces the single background texture */
@@ -143,6 +145,7 @@ export function VanillaGui({
   textureSlice,
   textureStretch,
   tint,
+  bgVariant = 'vanilla',
   slotTexture,
   bgRegions,
   width,
@@ -215,9 +218,9 @@ export function VanillaGui({
       className={`vg-root ${className}`}
       style={{ width: width * scale, height: height * scale }}
     >
-      {!hasRegions && (
+      {!hasRegions && (texUrl || (texture !== null && bgVariant !== 'none') || tint) && (
         <div
-          className={`vg-bg ${texUrl ? '' : 'vg-bg-fallback'}`}
+          className={`vg-bg ${texUrl || texture === null || bgVariant === 'none' ? '' : bgVariant === 'dark' ? 'vg-bg-dark' : 'vg-bg-fallback'}`}
           style={{
             width: width * scale,
             height: height * scale,

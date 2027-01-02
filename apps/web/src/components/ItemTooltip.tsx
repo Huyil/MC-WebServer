@@ -5,10 +5,13 @@ import { clientAssets } from '../lib/assets';
 import { getLocalizedName } from '../lib/i18n';
 
 export interface HoveredItemTooltip {
-  itemId: string;
+  itemId?: string;
   count?: number;
   stack?: ItemStack | null;
   hint?: string;
+  /** Plain-text tooltip mode (buttons/tabs) rendered with the same mc-tooltip skin as item tooltips. */
+  textTitle?: string;
+  textLines?: string[];
   x: number;
   y: number;
   /** Mobile touch: pin as a floating card centered at the top instead of following the pointer. */
@@ -32,6 +35,13 @@ export function getHoveredItemId(): string | null {
 export function showItemTooltip(payload: HoveredItemTooltip): void {
   currentTooltip = payload;
   currentHoveredItemId = payload.itemId || null;
+  emitTooltip();
+}
+
+/** Show a plain-text tooltip using the exact same .mc-tooltip skin as item tooltips. */
+export function showTextTooltip(payload: { title: string; lines?: string[]; x: number; y: number }): void {
+  currentTooltip = { itemId: '', textTitle: payload.title, textLines: payload.lines, x: payload.x, y: payload.y };
+  currentHoveredItemId = null;
   emitTooltip();
 }
 
@@ -105,7 +115,29 @@ export function ItemTooltipOverlay() {
     };
   }, []);
 
-  if (!tip || !tip.itemId) return null;
+  if (!tip) return null;
+
+  if (!tip.itemId) {
+    if (!tip.textTitle) return null;
+    const lines = tip.textLines ?? [];
+    const estW = 260;
+    const estH = 40 + lines.length * 18;
+    let left = tip.x + 14;
+    let top = tip.y - 12;
+    if (typeof window !== 'undefined') {
+      if (left + estW > window.innerWidth - 14) left = Math.max(14, tip.x - estW - 14);
+      if (top + estH > window.innerHeight - 14) top = Math.max(14, window.innerHeight - estH - 14);
+      if (top < 14) top = 14;
+    }
+    return (
+      <div className="mc-tooltip" style={{ left, top }} role="tooltip">
+        <div className="mc-tooltip-title rarity-common">{tip.textTitle}</div>
+        {lines.map((line, i) => (
+          <div key={i} className="mc-tooltip-line">{line}</div>
+        ))}
+      </div>
+    );
+  }
 
   const def = itemMap.get(tip.itemId);
   const localizedName = getLocalizedName(tip.itemId, { def });

@@ -348,7 +348,7 @@ function paintBlockFace(ctx: CanvasRenderingContext2D, blockId: string, face: Fa
   ctx.strokeRect(0.5, 0.5, 15, 15);
 }
 
-const materialCache = new Map<string, THREE.MeshLambertMaterial | THREE.MeshLambertMaterial[]>();
+const materialCache = new Map<string, THREE.MeshBasicMaterial | THREE.MeshBasicMaterial[]>();
 const itemMaterialCache = new Map<string, THREE.MeshBasicMaterial>();
 const itemMatNeedsUpgrade = new Set<string>();
 const iconSheetCache = new Map<string, Promise<HTMLImageElement | null>>();
@@ -525,7 +525,7 @@ export function isFullOpaqueCube(id: string, shape?: string): boolean {
   return true;
 }
 
-export function getBlockMaterial(blockId: string): THREE.MeshLambertMaterial | THREE.MeshLambertMaterial[] {
+export function getBlockMaterial(blockId: string): THREE.MeshBasicMaterial | THREE.MeshBasicMaterial[] {
   const cached = materialCache.get(blockId);
   if (cached) return cached;
 
@@ -543,23 +543,12 @@ export function getBlockMaterial(blockId: string): THREE.MeshLambertMaterial | T
     tex.colorSpace = THREE.SRGBColorSpace;
 
     const translucent = isTranslucentBlock(blockId);
-    const emissive =
-      blockId === 'minecraft:lava'
-        ? 0xff5a14
-        : blockId === 'ae2:controller'
-          ? 0x3b2478
-          : blockId === 'minecraft:lantern' || blockId === 'minecraft:torch'
-            ? 0xffb833
-            : blockId === 'allthemodium:allthemodium_block'
-              ? 0x5c3600
-              : 0x000000;
-
-    return new THREE.MeshLambertMaterial({
+    // Unlit like the world's vertex-colored block mesh; MeshLambertMaterial here rendered held
+    // blocks / item drops darker than the surrounding blocks under the current scene lights.
+    return new THREE.MeshBasicMaterial({
       map: tex,
       transparent: translucent,
       opacity: blockId === 'minecraft:water' ? 0.72 : blockId === 'minecraft:glass' ? 0.58 : 1,
-      emissive,
-      emissiveIntensity: emissive ? 0.45 : 0,
     });
   };
 

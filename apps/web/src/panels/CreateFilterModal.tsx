@@ -596,25 +596,96 @@ function CreateFilterFloatingWindow({ modal }: { modal: CreateFilterModalState }
     const dockHeight = (dockOpen ? 238 : 46) * uiScale;
     return { x: 24, y: Math.max(64, Math.round(vh - dockHeight - 420)) };
   });
-  const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
+  const [viewport, setViewport] = useState(() => ({
+    w: typeof window !== 'undefined' ? window.innerWidth : 1280,
+    h: typeof window !== 'undefined' ? window.innerHeight : 800,
+    topbarBottom: 48,
+  }));
+  const [box, setBox] = useState({ w: 440, h: 320 });
+  const elRef = useRef<HTMLDivElement | null>(null);
+  const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number; curX: number; curY: number } | null>(null);
+
+  useEffect(() => {
+    const sync = () => {
+      const topbarBottom = Math.ceil(document.querySelector('.topbar')?.getBoundingClientRect().bottom ?? 48);
+      setViewport({ w: window.innerWidth, h: window.innerHeight, topbarBottom });
+    };
+    sync();
+    window.addEventListener('resize', sync);
+    window.addEventListener('orientationchange', sync);
+    window.visualViewport?.addEventListener('resize', sync);
+    return () => {
+      window.removeEventListener('resize', sync);
+      window.removeEventListener('orientationchange', sync);
+      window.visualViewport?.removeEventListener('resize', sync);
+    };
+  }, []);
+
+  useEffect(() => {
+    const el = elRef.current;
+    if (!el) return;
+    const measure = () => setBox({ w: el.offsetWidth || 440, h: el.offsetHeight || 320 });
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const margin = 8;
+  const baseW = 440;
+  const topMin = Math.max(42, Math.min(viewport.h - 100, viewport.topbarBottom + 4));
+  const maxVisualW = Math.max(120, viewport.w - margin * 2);
+  const maxVisualH = Math.max(120, viewport.h - topMin - margin);
+  const fitScale = Math.min(1, maxVisualW / baseW);
+  const visualW = (box.w || baseW) * fitScale;
+  const visualH = Math.min(box.h * fitScale, maxVisualH);
+  const maxLeft = Math.max(margin, viewport.w - margin - visualW);
+  const maxTop = Math.max(topMin, viewport.h - margin - visualH);
+  const left = Math.max(margin, Math.min(maxLeft, pos.x));
+  const top = Math.max(topMin, Math.min(maxTop, pos.y));
+  const boundsRef = useRef({ margin, topMin, maxLeft, maxTop, fitScale });
+  boundsRef.current = { margin, topMin, maxLeft, maxTop, fitScale };
 
   useEffect(() => {
     const onMove = (e: PointerEvent) => {
       const d = dragRef.current;
       if (!d) return;
-      setPos({
-        x: Math.max(8, Math.min(window.innerWidth - 180, d.origX + (e.clientX - d.startX))),
-        y: Math.max(8, Math.min(window.innerHeight - 100, d.origY + (e.clientY - d.startY))),
-      });
+      const b = boundsRef.current;
+      const nx = Math.max(b.margin, Math.min(b.maxLeft, d.origX + (e.clientX - d.startX)));
+      const ny = Math.max(b.topMin, Math.min(b.maxTop, d.origY + (e.clientY - d.startY)));
+      d.curX = nx;
+      d.curY = ny;
+      const el = elRef.current;
+      if (el) {
+        const dx = nx - d.origX;
+        const dy = ny - d.origY;
+        el.style.transform =
+          b.fitScale < 0.999
+            ? `translate3d(${dx}px, ${dy}px, 0) scale(${b.fitScale})`
+            : `translate3d(${dx}px, ${dy}px, 0)`;
+      }
     };
     const onUp = () => {
+      const d = dragRef.current;
+      if (!d) return;
       dragRef.current = null;
+      const el = elRef.current;
+      const b = boundsRef.current;
+      if (el) {
+        el.classList.remove('dragging');
+        el.style.transform = b.fitScale < 0.999 ? `scale(${b.fitScale})` : '';
+      }
+      if (d.curX !== d.origX || d.curY !== d.origY) {
+        setPos({ x: d.curX, y: d.curY });
+      }
     };
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
     return () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
     };
   }, []);
 
@@ -624,13 +695,26 @@ function CreateFilterFloatingWindow({ modal }: { modal: CreateFilterModalState }
     : getLocalizedNameFromMap(modal.itemId ?? 'create:filter', itemMap, modal.title ?? '列表过滤器');
 
   return (
-    <div className="float-win" style={{ left: pos.x, top: pos.y, width: 440, zIndex: 500 }}>
+    <div
+      ref={elRef}
+      className="float-win"
+      style={{
+        left,
+        top,
+        width: baseW,
+        maxHeight: Math.max(140, maxVisualH / fitScale),
+        zIndex: 500,
+        zoom: 1,
+        ...(fitScale < 0.999 ? { transform: `scale(${fitScale})`, transformOrigin: 'top left' } : {}),
+      }}
+    >
       <div
         className="float-win-header"
         onPointerDown={(e) => {
           if ((e.target as HTMLElement).closest('button,input,select,textarea')) return;
           e.preventDefault();
-          dragRef.current = { startX: e.clientX, startY: e.clientY, origX: pos.x, origY: pos.y };
+          dragRef.current = { startX: e.clientX, startY: e.clientY, origX: left, origY: top, curX: left, curY: top };
+          elRef.current?.classList.add('dragging');
         }}
       >
         <div className="float-win-title-wrap">
@@ -651,12 +735,14 @@ function CreateFilterFloatingWindow({ modal }: { modal: CreateFilterModalState }
               : '主手 Create 列表过滤器 · 拖动标题栏移动 · Esc 关闭'}
           </div>
         </div>
-        <button type="button" className="icon-btn" title="关闭 (Esc)" onClick={() => close()}>
-          ×
-        </button>
       </div>
       <div className="float-win-body">
         <CreateFilterPanel state={modal} />
+      </div>
+      <div className="float-win-corner-dock" onPointerDown={(e) => e.stopPropagation()}>
+        <button type="button" className="icon-btn float-win-close" title="关闭 (Esc)" aria-label="关闭窗口" onClick={() => close()}>
+          ×
+        </button>
       </div>
     </div>
   );

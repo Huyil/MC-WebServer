@@ -6,6 +6,16 @@
 >
 > **智能体/新贡献者请先读 [AGENTS.md](./AGENTS.md)**：项目现状快照、模块地图、构建部署 Runbook、服务器运维、命名规范与已知坑。
 
+## 版本规则
+
+版本号采用 `主版本.次版本.修订号`（`MAJOR.MINOR.PATCH`），当前版本为 **`0.25.0`**。
+
+- **每次修改**（功能、修复、资源或文档改动）将最后一位修订号 `PATCH` +1。
+- **每次 git 提交**将第二位次版本号 `MINOR` +1。
+- 两类递增累计生效，不自动清零其它位：例如 `0.9.0` 经一次修改后为 `0.9.1`，随后提交时再提升次版本号为 `0.10.1`。
+- 修改版本时需同步更新：`apps/web/src/lib/version.ts`（Web 左上角品牌栏与入口页显示的 `APP_VERSION`，改这里才会改变页面显示）、根 `package.json`、各 workspace 的 `package.json`（`apps/web`、`apps/gateway`、`packages/protocol`、`packages/assets`）以及 `package-lock.json` 中对应的根/workspace 版本条目。
+- `mods/bridge` 的 NeoForge `mod_version` 是桥接 Mod 的独立版本，不随 Web 产品版本变动（当前仍为 `2.0.0`）。
+
 ## 架构目录
 
 ```text

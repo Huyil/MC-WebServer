@@ -15,7 +15,7 @@ function hasVerts(g: THREE.BufferGeometry): boolean {
   return (g.getAttribute('position')?.count ?? 0) > 0;
 }
 
-function concatGeometries(parts: THREE.BufferGeometry[]): THREE.BufferGeometry | null {
+export function concatGeometries(parts: THREE.BufferGeometry[]): THREE.BufferGeometry | null {
   const valid = parts.filter(hasVerts);
   if (valid.length === 0) return null;
   if (valid.length === 1) return valid[0];

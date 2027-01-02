@@ -226,8 +226,8 @@ export function AdminOpsModal() {
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 4, fontSize: 12 }}>
                   <div>鉴权模式：<b style={{ color: '#4ade80' }}>Yggdrasil（{status.usingStaticToken ? '附加静态 Token' : '零额外密钥'}）</b></div>
                   <div>未登录访客：<b style={{ color: status.allowGuestSpectator ? '#38bdf8' : '#94a3b8' }}>{status.allowGuestSpectator ? (status.guestBuildEnabled ? '已开启（出生点可编辑）' : '已开启（只读）') : '已关闭'}</b></div>
-                  <div>创造模式 OP 锁：<b style={{ color: status.requireOpForCreative ? '#4ade80' : '#f87171' }}>{status.requireOpForCreative ? '已开启' : '未开启'}</b></div>
-                  <div>FTB 领地守卫：<b style={{ color: status.enforceFtbChunksClaim ? '#4ade80' : '#f87171' }}>{status.enforceFtbChunksClaim ? '已开启' : '未开启'}</b></div>
+                  <div>创造/取物权限等级：<b style={{ color: (status.creativePermissionLevel ?? 2) > 0 ? '#4ade80' : '#f87171' }}>需权限 ≥ {(status.creativePermissionLevel ?? 2)}</b></div>
+                  <div>FTB 领地守卫：<b style={{ color: (status.ftbChunksBypassPermissionLevel ?? 2) > 0 ? '#4ade80' : '#f87171' }}>{(status.ftbChunksBypassPermissionLevel ?? 2) > 0 ? `权限 ≥ ${status.ftbChunksBypassPermissionLevel ?? 2} 可绕过` : '未开启'}</b></div>
                   <div>WS 最大连接数：<b>{status.maxWsConnections}</b></div>
                   <div>单连接限流：<b>{status.maxRpcPerSecond} RPC/s</b></div>
                 </div>

@@ -158,6 +158,7 @@ const PRIORITY_NAMESPACES = [
   'ae2',
   'exdeorum',
   'mekanism',
+  'mekanismgenerators',
   'ironfurnaces',
   'allthemodium',
   'functionalstorage',
@@ -388,6 +389,8 @@ async function main() {
         if (!name.startsWith('assets/')) return false;
         if (name.endsWith('/lang/en_us.json') || name.endsWith('/lang/zh_cn.json')) return true;
         if (/^assets\/[^/]+\/textures\/block\/.+\.png$/.test(name)) return true;
+        if (/^assets\/(?:ae2|extendedae|advanced_ae|megacells|ae2things|appflux|arseng)\/textures\/part\/.+\.png$/.test(name)) return true;
+        if (/^assets\/mekanismgenerators\/render\/(?:wind_generator|turbine)\.png$/.test(name)) return true;
         if (/^assets\/[^/]+\/models\/(?:block|machine_casing)\/.+\.json$/.test(name)) return true;
         if (/^assets\/[^/]+\/blockstates\/[^/]+\.json$/.test(name)) return true;
         return false;
@@ -398,8 +401,13 @@ async function main() {
         } else if (name.endsWith('/lang/zh_cn.json')) {
           try { Object.assign(langZh, JSON.parse(buf.toString('utf8'))); } catch {}
         } else if (name.endsWith('.png')) {
-          const m = /^assets\/([^/]+)\/textures\/(block\/.+)\.png$/.exec(name);
-          if (m) blockTextures.set(`${m[1]}:${m[2]}`, buf);
+          const m = /^assets\/([^/]+)\/textures\/((?:block|part)\/.+)\.png$/.exec(name);
+          if (m) {
+            blockTextures.set(`${m[1]}:${m[2]}`, buf);
+          } else {
+            const mr = /^assets\/(mekanismgenerators)\/(render\/.+)\.png$/.exec(name);
+            if (mr) blockTextures.set(`${mr[1]}:${mr[2]}`, buf);
+          }
         } else if (name.includes('/models/block/') || name.includes('/models/machine_casing/')) {
           const m = /^assets\/([^/]+)\/models\/((?:block|machine_casing)\/.+)\.json$/.exec(name);
           if (m) {

@@ -26,7 +26,9 @@ export function Ae2VanillaTerminal() {
   const aeExtract = useGameStore((s) => s.aeExtract);
   const aeStore = useGameStore((s) => s.aeStore);
   const openAe2CraftReq = useGameStore((s) => s.openAe2CraftReq);
-  const scale = useGameStore((s) => s.vanillaGuiScale);
+  const defaultScale = useGameStore((s) => s.vanillaGuiScale);
+  const ownScale = useGameStore((s) => s.vanillaWindowScales['ae2']);
+  const scale = ownScale ?? defaultScale;
 
   const [query, setQuery] = useState('');
   const [page, setPage] = useState(0);
@@ -133,6 +135,7 @@ export function Ae2VanillaTerminal() {
   return (
     <VanillaWindow
       windowId="ae2"
+      theme="light"
       x={ae2Window.x}
       y={ae2Window.y}
       zIndex={ae2Window.zIndex}

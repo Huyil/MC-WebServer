@@ -32,7 +32,10 @@ function sameBlockState(a: BlockStateInfo, b: BlockStateInfo): boolean {
     a.id === b.id &&
     (a.shape ?? 'cube') === (b.shape ?? 'cube') &&
     !!a.waterlogged === !!b.waterlogged &&
-    JSON.stringify(a.props ?? {}) === JSON.stringify(b.props ?? {})
+    JSON.stringify(a.props ?? {}) === JSON.stringify(b.props ?? {}) &&
+    // Server-confirmed states carry real selection boxes; never reuse an optimistic entry that
+    // lacks them (it would keep full-cube targeting for slabs/stairs until a reload).
+    JSON.stringify(a.boxes ?? null) === JSON.stringify(b.boxes ?? null)
   );
 }
 
@@ -358,7 +361,14 @@ function collectMultipartValues(def: { multipart?: Array<{ when?: unknown }> }):
   return keys;
 }
 
-function defaultPropValue(key: string, values: Set<string> | undefined, desiredFacing: BlockFace | undefined, axis: string | undefined): string {
+function defaultPropValue(
+  key: string,
+  values: Set<string> | undefined,
+  desiredFacing: BlockFace | undefined,
+  axis: string | undefined,
+  face?: BlockFace,
+  wantsTopHalf = false,
+): string {
   if (key === 'facing' || key === 'orientation' || key === 'facing_direction') {
     const wanted = desiredFacing && desiredFacing !== 'up' && desiredFacing !== 'down' ? desiredFacing : 'north';
     if (!values || values.has(wanted)) return wanted;
@@ -369,7 +379,31 @@ function defaultPropValue(key: string, values: Set<string> | undefined, desiredF
     if (!values || values.has(wanted)) return wanted;
     return values.has('y') ? 'y' : [...(values ?? ['y'])][0];
   }
-  if (key === 'half' || key === 'type' || key === 'slab_type' || key === 'part') {
+  if (key === 'face' && values && (values.has('floor') || values.has('wall') || values.has('ceiling'))) {
+    // Buttons / levers: attach to the surface the player clicked.
+    const wanted = face === 'down' ? 'ceiling' : face && face !== 'up' ? 'wall' : 'floor';
+    return values.has(wanted) ? wanted : values.has('wall') ? 'wall' : [...values][0];
+  }
+  if (key === 'hanging' && values) {
+    return values.has(face === 'down' ? 'true' : 'false') ? (face === 'down' ? 'true' : 'false') : [...values][0];
+  }
+  if (key === 'half') {
+    if (values && (values.has('bottom') || values.has('top'))) {
+      const wanted = wantsTopHalf ? 'top' : 'bottom';
+      return values.has(wanted) ? wanted : values.has('bottom') ? 'bottom' : 'top';
+    }
+    if (!values || values.has('bottom')) return 'bottom';
+    return values.has('lower') ? 'lower' : [...values][0];
+  }
+  if (key === 'type' || key === 'slab_type') {
+    if (values && (values.has('bottom') || values.has('top'))) {
+      const wanted = wantsTopHalf ? 'top' : 'bottom';
+      return values.has(wanted) ? wanted : values.has('bottom') ? 'bottom' : 'top';
+    }
+    if (!values || values.has('bottom')) return 'bottom';
+    return [...values][0];
+  }
+  if (key === 'part') {
     if (!values || values.has('bottom')) return 'bottom';
     return values.has('lower') ? 'lower' : [...values][0];
   }
@@ -396,10 +430,20 @@ function defaultPropValue(key: string, values: Set<string> | undefined, desiredF
  * pick the props that match the requested facing (and sane defaults such as half=bottom), so the
  * optimistic block renders in roughly the right orientation until the authoritative delta lands.
  */
+export interface PlacementPredictionOptions {
+  /** Local Y (0..1) of the hit point on the clicked block, used for half-block placement. */
+  localY?: number;
+  /** State of the clicked block, used to predict same-block upgrades (e.g. double slabs). */
+  clickedState?: BlockStateInfo | null;
+  /** Allow predicting a replacement of the clicked block itself (ghost preview; vanilla double slab). */
+  allowReplaceClicked?: boolean;
+}
+
 export function predictPlacedBlockState(
   itemId: string,
   face: BlockFace | undefined,
   facing: BlockFace | undefined,
+  opts?: PlacementPredictionOptions,
 ): BlockStateInfo | null {
   if (!itemId) return null;
   const models = clientAssets.blockModels;
@@ -410,6 +454,19 @@ export function predictPlacedBlockState(
   const desiredFacing = facing ?? face;
   // Pillars (axis=x|y|z, e.g. logs) orient by the clicked face; directional blocks use the player facing.
   const desiredAxis = FACE_AXIS[face ?? facing ?? 'up'];
+  // Vanilla half-block rule: placing against the underside of a block (or the upper half of a side
+  // face) puts the new half on top; otherwise it sits in the bottom half.
+  const wantsTopHalf =
+    face === 'down' || (face !== undefined && face !== 'up' && opts?.localY !== undefined && opts.localY > 0.5);
+  // Facing-drag can explicitly pick up/down: the server applies that to slab TYPE (up -> top).
+  const slabWantsTop = facing === 'up' ? true : facing === 'down' ? false : wantsTopHalf;
+  const clicked = opts?.clickedState ?? null;
+  const clickedSlabType = clicked?.props?.type;
+  const upgradesToDoubleSlab =
+    opts?.allowReplaceClicked === true &&
+    clicked !== null &&
+    clicked.id === itemId &&
+    ((clickedSlabType === 'bottom' && face === 'up') || (clickedSlabType === 'top' && face === 'down'));
 
   const variants = def?.variants ? Object.entries(def.variants) : [];
   if (variants.length > 0) {
@@ -427,10 +484,22 @@ export function predictPlacedBlockState(
           if (desiredAxis && pv === desiredAxis) score += 7;
           else if (pv === 'y') score += 1;
           else score -= 2;
-        } else if (pk === 'half' || pk === 'type' || pk === 'slab_type' || pk === 'part') {
-          score += pv === 'bottom' ? 2 : pv === 'top' ? 0 : 0;
+        } else if (pk === 'type' || pk === 'slab_type') {
+          if (upgradesToDoubleSlab) score += pv === 'double' ? 12 : -4;
+          else if (pv === 'double') score -= 6;
+          else score += pv === (slabWantsTop ? 'top' : 'bottom') ? 3 : -2;
+        } else if (pk === 'half') {
+          if (pv === 'bottom' || pv === 'top') score += pv === (wantsTopHalf ? 'top' : 'bottom') ? 3 : -2;
+          else score += pv === 'lower' ? 2 : 0;
+        } else if (pk === 'part') {
+          score += pv === 'bottom' ? 2 : 0;
         } else if (pk === 'shape') {
           score += pv === 'straight' ? 4 : -1;
+        } else if (pk === 'hanging') {
+          score += pv === (face === 'down' ? 'true' : 'false') ? 3 : -3;
+        } else if (pk === 'face' && (pv === 'floor' || pv === 'wall' || pv === 'ceiling')) {
+          const wanted = face === 'down' ? 'ceiling' : face && face !== 'up' ? 'wall' : 'floor';
+          score += pv === wanted ? 4 : -2;
         } else if (pv === 'false' || pv === 'none' || pv === '0') {
           score += 1;
         } else if (pv === 'true') {
@@ -452,7 +521,7 @@ export function predictPlacedBlockState(
     const keys = collectMultipartValues(def);
     if (keys.size > 0) {
       const props: Record<string, string> = {};
-      for (const [key, values] of keys) props[key] = defaultPropValue(key, values, desiredFacing, desiredAxis);
+      for (const [key, values] of keys) props[key] = defaultPropValue(key, values, desiredFacing, desiredAxis, face, wantsTopHalf);
       return { id: itemId, props };
     }
   }
@@ -471,6 +540,8 @@ export interface PlacementPredictionContext {
   face: BlockFace | undefined;
   facing: BlockFace | undefined;
   itemId: string;
+  /** Local Y (0..1) of the hit point on the clicked block, when known. */
+  hitLocalY?: number;
 }
 
 /**
@@ -497,5 +568,6 @@ export function predictOptimisticPlacement(ctx: PlacementPredictionContext): Blo
   if (isLikelyInteractiveBlockId(clickedId)) return null;
   if (!isAirBlockId(targetId) && !isLikelyReplaceableBlockId(targetId)) return null;
 
-  return predictPlacedBlockState(itemId, face, facing);
+  const clickedState = world.palette[world.blocks[clickedLocal]] ?? null;
+  return predictPlacedBlockState(itemId, face, facing, { localY: ctx.hitLocalY, clickedState });
 }

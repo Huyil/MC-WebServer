@@ -1,14 +1,21 @@
 import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
-import type { BlockFace, Vec3, WorldMobEntity } from '@wmp/protocol';
+import type { BlockFace, BlockStateInfo, PlayerControlState, Vec3, WorldMobEntity } from '@wmp/protocol';
 import { matchesMouseBinding, useGameStore, type CreateScrollItem } from '../store/gameStore';
-import { CreateScrollHud } from '../components/CreateScrollHud';
-import { CreateValueBoard } from '../components/CreateValueBoard';
+import {
+  CreateScrollOverlayHost,
+  computeCreateValueBoardLayout,
+  createScrollOverlayStore,
+  localCoordToValue,
+  valueToLocalCoord,
+  type CreateValueBoardLayout,
+} from '../components/CreateValueBoard';
 import { MobileTouchControls } from '../components/MobileTouchControls';
 import { isMobileBrowser, type MobileTouchControlBridge, type MobileTouchMode } from '../lib/mobile-input';
 import { canEditWorldAt, worldEditDeniedMessage } from '../lib/guest-build';
 import { clientAssets } from '../lib/assets';
 import { heldItemIdOf } from '../lib/createFilter';
+import { isEmptyBucketItem, raycastBlockWorld } from '../lib/blockRaycast';
 import {
   DEFAULT_MINING_ESTIMATE_MS,
   getBlockIdAt,
@@ -21,9 +28,27 @@ import {
 } from '../lib/miningPrediction';
 import { getLocalizedNameFromMap } from '../lib/i18n';
 import { readHtml5Drag, registerDropZone, type DragItemPayload } from '../lib/itemDrag';
-import { isLikelyInteractiveBlockId } from '../lib/worldPrediction';
+import { isLikelyInteractiveBlockId, predictPlacedBlockState } from '../lib/worldPrediction';
 import { soundManager } from '../lib/sounds';
+import {
+  clampPitch,
+  createVoxelCollider,
+  normalizeYaw,
+  stepPlayerPhysics,
+  PLAYER_EYE_HEIGHT,
+  PLAYER_SNEAK_EYE_HEIGHT,
+  type ControlInputState,
+  type PredictedPlayer,
+  type VoxelCollider,
+} from '../lib/playerPhysics';
+import {
+  detectMachineOneShotEvents,
+  scanActiveMachineSounds,
+  selectNearestAmbientLoops,
+  type ActiveMachineSoundSource,
+} from '../lib/machineAudio';
 import { gatewayClient } from '../lib/ws-client';
+import { saveLocalCameraView, type CameraViewState, type LiveCameraState } from '../lib/cameraView';
 import {
   disposeWorldBlockMeshes,
   syncWorldBlockMeshes,
@@ -32,6 +57,7 @@ import {
 } from './WorldChunkMeshSync';
 import { getBlockMaterial, getItemDropMaterial, isBlockDropItem } from './ProceduralTextures';
 import { getBlockDropMesh, pruneBlockDropCache } from './BlockDropMeshes';
+import { BlockGhostPreview } from './BlockGhostPreview';
 import {
   WorldTextLabel,
   formatCreateRpm,
@@ -43,6 +69,12 @@ import { MobEntityInstance } from './MobEntity3D';
 import { GeckoBlockInstance } from './GeckoModel3D';
 import { Ae2InscriberInstance } from './Ae2Inscriber3D';
 import { Ae2CableBusInstance, type CableBusExtraData } from './Ae2CableBus3D';
+import {
+  MekanismWindGeneratorInstance,
+  MekanismTurbineRotorInstance,
+  type MekWindExtraData,
+  type MekTurbineExtraData,
+} from './MekanismMachine3D';
 import {
   CreateKineticInstance,
   KineticAnimationClock,
@@ -114,15 +146,6 @@ const dropRingMat = new THREE.MeshBasicMaterial({
   transparent: true,
   opacity: 0.78,
 });
-
-function normalToFace(n: THREE.Vector3): BlockFace {
-  if (n.y > 0.5) return 'up';
-  if (n.y < -0.5) return 'down';
-  if (n.z < -0.5) return 'north';
-  if (n.z > 0.5) return 'south';
-  if (n.x > 0.5) return 'east';
-  return 'west';
-}
 
 const FACING_LABEL: Record<BlockFace, string> = {
   north: '北 (North -Z)',
@@ -320,6 +343,7 @@ export function WorldCanvas() {
   const mobs = useGameStore((s) => s.mobs);
   const showMobs = useGameStore((s) => s.showMobs);
   const onlinePlayers = useGameStore((s) => s.onlinePlayers);
+  const playerControlMode = useGameStore((s) => s.playerControlMode);
   const itemMap = useGameStore((s) => s.itemMap);
   const assetVersion = useGameStore((s) => s.assetVersion);
   const showGhostPreview = useGameStore((s) => s.showGhostPreview);
@@ -327,20 +351,20 @@ export function WorldCanvas() {
   const ultimineHeld = useGameStore((s) => s.ultimineHeld);
   const player = useGameStore((s) => s.player);
   const cameraTargetRequest = useGameStore((s) => s.cameraTargetRequest);
-  const uiRenderMode = useGameStore((s) => s.uiRenderMode);
+  const cameraViewRequest = useGameStore((s) => s.cameraViewRequest);
+  const cameraFov = useGameStore((s) => s.cameraFov);
   const jade = useGameStore((s) => s.jade);
 
   const [facingHud, setFacingHud] = useState<BlockFace | null>(null);
   const [facingHudTouch, setFacingHudTouch] = useState(false);
+  const [worldAssetsPending, setWorldAssetsPending] = useState(false);
+  const [assetGateTimedOut, setAssetGateTimedOut] = useState(false);
   const [miningHud, setMiningHud] = useState<{ progress: number; secLeft: number; canHarvest: boolean } | null>(null);
   const [hoveredMobHud, setHoveredMobHud] = useState<{ mob: WorldMobEntity; x: number; y: number } | null>(null);
-  const [createScrollHud, setCreateScrollHud] = useState<{
-    x: number;
-    y: number;
-    items: CreateScrollItem[];
-    activeIdx: number;
-    curVal: number;
-  } | null>(null);
+  const machineSoundSourcesRef = useRef<ActiveMachineSoundSource[]>([]);
+  const machineOneShotStateRef = useRef<
+    Map<string, { pressRunning: boolean; pressTicks: number; inscriberSmash: boolean }>
+  >(new Map());
   const [dropPrompt, setDropPrompt] = useState<{
     itemId: string;
     max: number;
@@ -372,6 +396,8 @@ export function WorldCanvas() {
     inscriberInstances: Map<string, Ae2InscriberInstance>;
     cableBusGroup: THREE.Group;
     cableBusInstances: Map<string, Ae2CableBusInstance>;
+    mekMachineGroup: THREE.Group;
+    mekMachineInstances: Map<string, MekanismWindGeneratorInstance | MekanismTurbineRotorInstance>;
     dropsGroup: THREE.Group;
     displayItemGroup: THREE.Group;
     filterMarkerGroup: THREE.Group;
@@ -384,16 +410,17 @@ export function WorldCanvas() {
     pickTargets: THREE.Object3D[];
     dropPickMeshes: THREE.Object3D[];
     hoverBox: THREE.LineSegments;
-    ghostBox: THREE.Mesh;
+    ghostBox: THREE.Group;
     facingArrow: THREE.ArrowHelper;
     spectatorMarker: THREE.Group;
     target: THREE.Vector3;
     spherical: { radius: number; theta: number; phi: number };
-    updateCamera: () => void;
-    raycastVoxel: (clientX: number, clientY: number) => { x: number; y: number; z: number; nx: number; ny: number; nz: number } | null;
+    updateCamera: (immediate?: boolean) => void;
+    raycastVoxel: (clientX: number, clientY: number) => { x: number; y: number; z: number; nx: number; ny: number; nz: number; face: BlockFace; point: THREE.Vector3; fluid?: boolean } | null;
     refreshCrackTextures: () => void;
     atlasTexture: THREE.Texture | null;
     atlasImageEl: HTMLImageElement | null;
+    worldSolidMaterial: THREE.MeshBasicMaterial | null;
     worldOpaqueMaterial: THREE.MeshBasicMaterial | null;
     worldTransparentMaterial: THREE.MeshBasicMaterial | null;
     worldUnknownMaterial: THREE.MeshBasicMaterial | null;
@@ -410,7 +437,7 @@ export function WorldCanvas() {
     scene.background = new THREE.Color('#131c2e');
     scene.fog = new THREE.FogExp2('#131c2e', 0.0045);
 
-    const camera = new THREE.PerspectiveCamera(48, el.clientWidth / Math.max(1, el.clientHeight), 0.1, 450);
+    const camera = new THREE.PerspectiveCamera(useGameStore.getState().cameraFov, el.clientWidth / Math.max(1, el.clientHeight), 0.2, 450);
     const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(el.clientWidth, el.clientHeight);
@@ -428,6 +455,7 @@ export function WorldCanvas() {
     const kineticGroup = new THREE.Group();
     const inscriberGroup = new THREE.Group();
     const cableBusGroup = new THREE.Group();
+    const mekMachineGroup = new THREE.Group();
     const dropsGroup = new THREE.Group();
     const displayItemGroup = new THREE.Group();
     const filterMarkerGroup = new THREE.Group();
@@ -440,6 +468,7 @@ export function WorldCanvas() {
     scene.add(kineticGroup);
     scene.add(inscriberGroup);
     scene.add(cableBusGroup);
+    scene.add(mekMachineGroup);
     scene.add(dropsGroup);
     scene.add(displayItemGroup);
     scene.add(filterMarkerGroup);
@@ -480,10 +509,8 @@ export function WorldCanvas() {
     scene.add(touchHighlightFill);
     scene.add(touchHighlightEdges);
 
-    const ghostBox = new THREE.Mesh(
-      new THREE.BoxGeometry(1.005, 1.005, 1.005),
-      new THREE.MeshBasicMaterial({ color: '#53f2a8', transparent: true, opacity: 0.28, depthWrite: false }),
-    );
+    const ghostPreview = new BlockGhostPreview();
+    const ghostBox = ghostPreview.group;
     ghostBox.visible = false;
     scene.add(ghostBox);
 
@@ -684,6 +711,8 @@ export function WorldCanvas() {
       inscriberInstances: new Map<string, Ae2InscriberInstance>(),
       cableBusGroup,
       cableBusInstances: new Map<string, Ae2CableBusInstance>(),
+      mekMachineGroup,
+      mekMachineInstances: new Map<string, MekanismWindGeneratorInstance | MekanismTurbineRotorInstance>(),
       dropsGroup,
       displayItemGroup,
       filterMarkerGroup,
@@ -701,11 +730,12 @@ export function WorldCanvas() {
       spectatorMarker,
       target: goalTarget,
       spherical: goalSpherical,
-      updateCamera: () => updateCamera(true),
+      updateCamera: (immediate = true) => updateCamera(immediate),
       refreshCrackTextures,
-      raycastVoxel: (() => null) as (clientX: number, clientY: number) => { x: number; y: number; z: number; nx: number; ny: number; nz: number } | null,
+      raycastVoxel: (() => null) as (clientX: number, clientY: number) => { x: number; y: number; z: number; nx: number; ny: number; nz: number; face: BlockFace; point: THREE.Vector3; fluid?: boolean } | null,
       atlasTexture: null as THREE.Texture | null,
       atlasImageEl: null as HTMLImageElement | null,
+      worldSolidMaterial: null as THREE.MeshBasicMaterial | null,
       worldOpaqueMaterial: null as THREE.MeshBasicMaterial | null,
       worldTransparentMaterial: null as THREE.MeshBasicMaterial | null,
       worldUnknownMaterial: null as THREE.MeshBasicMaterial | null,
@@ -713,19 +743,246 @@ export function WorldCanvas() {
       worldMeshMeta: null as WorldMeshMeta | null,
     };
     sceneRef.current = state;
-
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
     let midAction: 'pan' | 'rotate' | 'vpan' | null = null;
     let midMovedPx = 0;
+    let lastWheelAt = 0;
+    let midDownAt = 0;
+    let midDownStartX = 0;
+    let midDownStartY = 0;
+    let midDownOnDom = false;
+    let midDownMatchedPick = false;
+    let midDownHitKey: string | null = null;
+    let midWheelDuringPress = false;
+    let standalonePickDown: {
+      button: number;
+      startX: number;
+      startY: number;
+      downAt: number;
+      hitKey: string | null;
+    } | null = null;
     let lastX = 0;
     let lastY = 0;
     let lastInspectKey = '';
     let lastInspectTs = 0;
     let lastHoverKey = '';
-    let lastHoverVoxel: { x: number; y: number; z: number } | null = null;
+    let lastHoverVoxel: { x: number; y: number; z: number; face?: BlockFace; hit?: { x: number; y: number; z: number } } | null = null;
     let lastUltimineKey = '';
     let ultimineReqSeq = 0;
+
+    // --- Web player entity control runtime (mirrors store.playerControlMode inside the effect) ---
+    const controlRef = {
+      mode: 'off' as 'off' | 'follow' | 'firstPerson',
+      pred: {
+        x: 0, y: 0, z: 0,
+        vx: 0, vy: 0, vz: 0,
+        yaw: 0, pitch: 0,
+        onGround: true, sneaking: false, inWater: false,
+      } as PredictedPlayer,
+      orbitBefore: null as { radius: number; theta: number; phi: number } | null,
+      collider: null as VoxelCollider | null,
+      colliderBlocks: null as number[] | null,
+      colliderPalette: null as unknown[] | null,
+      seq: 0,
+      history: new Map<number, { x: number; y: number; z: number }>(),
+      lastAckedSeq: -1,
+      tickAccum: 0,
+      stepDistAccum: 0,
+      prevOnGround: true,
+      prevVy: 0,
+      prevFootX: 0,
+      prevFootZ: 0,
+      lastInputSig: '',
+      lastInputSentAt: 0,
+      lastAimUpdate: 0,
+      server: { controlling: false, uuid: '', x: 0, y: 0, z: 0, yaw: 0, pitch: 0, seq: -1 },
+    };
+    const cameraBackwardVec = () => {
+      if (useGameStore.getState().playerControlMode === 'firstPerson') {
+        const yawRad = (controlRef.pred.yaw * Math.PI) / 180;
+        // Opposite of the first-person look direction: directional blocks face the player.
+        return new THREE.Vector3(Math.sin(yawRad), 0, -Math.cos(yawRad));
+      }
+      return new THREE.Vector3(Math.sin(goalSpherical.theta), 0, Math.cos(goalSpherical.theta));
+    };
+    // --- Placement ghost preview: predicts the held block's real state/shape at the target cell ---
+    interface GhostRequest {
+      tx: number;
+      ty: number;
+      tz: number;
+      face: BlockFace;
+      facing: BlockFace;
+      localY?: number;
+      clickedState?: BlockStateInfo | null;
+      clicked?: { x: number; y: number; z: number } | null;
+    }
+    let ghostRequest: GhostRequest | null = null;
+    let ghostLastEnv = '';
+    const worldStateAt = (x: number, y: number, z: number): BlockStateInfo | null => {
+      const world = useGameStore.getState().world;
+      if (!world) return null;
+      const [sx, sy, sz] = world.size;
+      const lx = x - world.origin.x;
+      const ly = y - world.origin.y;
+      const lz = z - world.origin.z;
+      if (lx < 0 || lx >= sx || ly < 0 || ly >= sy || lz < 0 || lz >= sz) return null;
+      return world.palette[world.blocks[lx + sx * (lz + sz * ly)]] ?? null;
+    };
+    const ghostEnvSig = (): string => {
+      const store = useGameStore.getState();
+      return `${ghostEnabledRef.current ? 1 : 0}|${heldItemIdOf(store.player) ?? ''}|${store.assetVersion}|${state.atlasTexture?.uuid ?? ''}|${clientAssets.blockModels?.models.length ?? 0}`;
+    };
+    const applyGhostRequest = (req: GhostRequest | null) => {
+      ghostRequest = req;
+      if (!req || !ghostEnabledRef.current) {
+        ghostBox.visible = false;
+        ghostLastEnv = ghostEnvSig();
+        return;
+      }
+      const store = useGameStore.getState();
+      const heldId = heldItemIdOf(store.player);
+      let predicted: BlockStateInfo | null = null;
+      if (heldId) {
+        predicted = predictPlacedBlockState(heldId, req.face, req.facing, {
+          localY: req.localY,
+          clickedState: req.clickedState ?? null,
+          allowReplaceClicked: true,
+        });
+        if (!predicted && store.itemMap.get(heldId)?.isBlock) predicted = { id: heldId };
+      }
+      let gx = req.tx;
+      let gy = req.ty;
+      let gz = req.tz;
+      // Vanilla double slab: clicking the matching half-slab's exposed half upgrades the clicked
+      // cell itself instead of placing into the adjacent cell.
+      if (
+        predicted &&
+        req.clicked &&
+        req.clickedState &&
+        predicted.id === req.clickedState.id &&
+        predicted.props?.type === 'double' &&
+        req.clickedState.props?.type !== 'double'
+      ) {
+        gx = req.clicked.x;
+        gy = req.clicked.y;
+        gz = req.clicked.z;
+      }
+      ghostBox.position.set(gx + 0.5, gy + 0.5, gz + 0.5);
+      if (!predicted) {
+        ghostBox.visible = false;
+        ghostLastEnv = ghostEnvSig();
+        return;
+      }
+      ghostBox.visible = true;
+      ghostLastEnv = ghostEnvSig();
+      ghostPreview.update(predicted, state.atlasTexture);
+    };
+    const setGhostFromHit = (hit: {
+      x: number;
+      y: number;
+      z: number;
+      nx: number;
+      ny: number;
+      nz: number;
+      face: BlockFace;
+      point: THREE.Vector3;
+      fluid?: boolean;
+    }) => {
+      if (!ghostEnabledRef.current || hit.fluid) {
+        applyGhostRequest(null);
+        return;
+      }
+      const store = useGameStore.getState();
+      const heldId = heldItemIdOf(store.player);
+      const facing = placementFacing(heldId, hit.face, cameraBackwardVec());
+      const clickedState = worldStateAt(hit.x, hit.y, hit.z);
+      const localY = hit.point ? hit.point.y - hit.y : undefined;
+      applyGhostRequest({
+        tx: hit.x + hit.nx,
+        ty: hit.y + hit.ny,
+        tz: hit.z + hit.nz,
+        face: hit.face,
+        facing,
+        ...(localY !== undefined ? { localY } : {}),
+        clickedState,
+        clicked: { x: hit.x, y: hit.y, z: hit.z },
+      });
+    };
+    const setGhostForTarget = (tx: number, ty: number, tz: number, face: BlockFace, facing: BlockFace) => {
+      if (!ghostEnabledRef.current) {
+        applyGhostRequest(null);
+        return;
+      }
+      const normal = FACING_VEC[face];
+      const clicked = { x: tx - Math.round(normal.x), y: ty - Math.round(normal.y), z: tz - Math.round(normal.z) };
+      applyGhostRequest({
+        tx,
+        ty,
+        tz,
+        face,
+        facing,
+        clickedState: worldStateAt(clicked.x, clicked.y, clicked.z),
+        clicked,
+      });
+    };
+
+    const restoreOrbitBehindPrediction = () => {
+      const p = controlRef.pred;
+      const yawRad = (p.yaw * Math.PI) / 180;
+      const pitchRad = (p.pitch * Math.PI) / 180;
+      const orbit = controlRef.orbitBefore;
+      goalTarget.set(p.x, p.y + 1.2, p.z);
+      target.copy(goalTarget);
+      goalSpherical.radius = Math.max(5, Math.min(130, orbit?.radius ?? 10));
+      goalSpherical.theta = Math.PI - yawRad;
+      goalSpherical.phi = Math.max(0.18, Math.min(Math.PI * 0.49, Math.PI / 2 - pitchRad));
+      spherical.radius = goalSpherical.radius;
+      spherical.theta = goalSpherical.theta;
+      spherical.phi = goalSpherical.phi;
+      updateCamera(true);
+    };
+    const reconcileControlState = (cs: PlayerControlState) => {
+      controlRef.server = {
+        controlling: Boolean(cs.controlling),
+        uuid: cs.uuid || '',
+        x: Number(cs.x) || 0,
+        y: Number(cs.y) || 0,
+        z: Number(cs.z) || 0,
+        yaw: Number(cs.yaw) || 0,
+        pitch: Number(cs.pitch) || 0,
+        seq: typeof cs.seq === 'number' ? cs.seq : -1,
+      };
+      if (!cs.controlling || controlRef.mode !== 'firstPerson') return;
+      const seq = typeof cs.seq === 'number' ? cs.seq : -1;
+      if (seq < 0 || seq <= controlRef.lastAckedSeq) return;
+      controlRef.lastAckedSeq = seq;
+      const predictedAtSeq = controlRef.history.get(seq);
+      for (const key of controlRef.history.keys()) {
+        if (key <= seq) controlRef.history.delete(key);
+      }
+      if (!predictedAtSeq) return;
+      const p = controlRef.pred;
+      const ex = (Number(cs.x) || 0) - predictedAtSeq.x;
+      const ey = (Number(cs.y) || 0) - predictedAtSeq.y;
+      const ez = (Number(cs.z) || 0) - predictedAtSeq.z;
+      const err = Math.hypot(ex, ey, ez);
+      if (err > 2.5) {
+        p.x = Number(cs.x) || 0;
+        p.y = Number(cs.y) || 0;
+        p.z = Number(cs.z) || 0;
+        p.vx = 0;
+        p.vy = 0;
+        p.vz = 0;
+        p.onGround = true;
+      } else if (err > 0.008) {
+        const k = 0.22;
+        p.x += ex * k;
+        p.y += ey * k;
+        p.z += ez * k;
+        if (Math.abs(ey) > 0.15) p.vy = 0;
+      }
+    };
 
     // Camera recentering: the loaded world snapshot follows the camera target when it pans away.
     // Only user panning arms it (teleports/spawn centering update worldCenter themselves).
@@ -770,8 +1027,6 @@ export function WorldCanvas() {
     } | null = null;
     let miningToken = 0;
     let continueTimer: number | null = null;
-    // Bedrock long-press look-drags pause retargeting until the finger rests.
-    let touchDragMoving = false;
     // Incremented whenever a touch break target changes or ends, invalidating stale auto-continue work.
     let touchBreakSeq = 0;
     // Latest Ultimine preview response, reused for crack overlays and optimistic removal.
@@ -865,7 +1120,7 @@ export function WorldCanvas() {
         if (activeBreakButton === null || mining) return;
         if (activeBreakButton === 'touch' && scheduledSeq !== touchBreakSeq) return;
         const st = useGameStore.getState();
-        if (!st.player || st.chatOpen || touchDragMoving) return;
+        if (!st.player || st.chatOpen) return;
         const hit = raycastVoxel(lastX, lastY);
         if (!hit) {
           if (activeBreakButton === 'touch') hideTouchHighlight();
@@ -876,7 +1131,7 @@ export function WorldCanvas() {
         if (st.player.creative) {
           if (activeBreakButton !== 'touch') return;
           void breakInCreative(hit, useUltimine).then((broken) => {
-            if (broken.length > 0 && activeBreakButton === 'touch' && scheduledSeq === touchBreakSeq && !touchDragMoving) {
+            if (broken.length > 0 && activeBreakButton === 'touch' && scheduledSeq === touchBreakSeq) {
               scheduleAutoContinue();
             }
           });
@@ -1043,7 +1298,16 @@ export function WorldCanvas() {
     };
     const onWasdDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-      if (useGameStore.getState().chatOpen) return;
+      const keyState = useGameStore.getState();
+      if (e.key === 'Escape' && keyState.playerControlMode !== 'off') {
+        e.preventDefault();
+        void keyState.exitPlayerControl();
+        return;
+      }
+      if (keyState.chatOpen) return;
+      if (keyState.playerControlMode === 'firstPerson' && (e.key === ' ' || e.key.startsWith('Arrow'))) {
+        e.preventDefault();
+      }
       const k = e.key.toLowerCase();
       // Track every physical key; the render loop matches them against panForward/Backward/Left/Right.
       pressedKeys.add(k);
@@ -1052,7 +1316,14 @@ export function WorldCanvas() {
       }
       const pickKey = useGameStore.getState().keybindings.pickBlock;
       if (pickKey && k === pickKey.toLowerCase() && lastHoverVoxel) {
-        void useGameStore.getState().pickBlockAt(lastHoverVoxel.x, lastHoverVoxel.y, lastHoverVoxel.z);
+        void useGameStore.getState().pickBlockAt(
+          lastHoverVoxel.x,
+          lastHoverVoxel.y,
+          lastHoverVoxel.z,
+          lastHoverVoxel.face || lastHoverVoxel.hit
+            ? { face: lastHoverVoxel.face, hit: lastHoverVoxel.hit }
+            : undefined,
+        );
       }
     };
     const onWasdUp = (e: KeyboardEvent) => {
@@ -1070,11 +1341,13 @@ export function WorldCanvas() {
       useGameStore.getState().setUltimineHeld(false);
       resetTouchInteraction?.();
       activeBreakButton = null;
+      standalonePickDown = null;
       cancelMining();
+      cancelRightHold();
       if (facingDrag) {
         endFacingDrag();
         activeMouseButton = null;
-        if (!ghostEnabledRef.current) ghostBox.visible = false;
+        applyGhostRequest(null);
       }
     };
     const onWindowFocus = () => {
@@ -1123,6 +1396,7 @@ export function WorldCanvas() {
     const applyFacing = (nextFacing: BlockFace) => {
       if (!facingDrag) return;
       facingDrag.facing = nextFacing;
+      if (ghostRequest) applyGhostRequest({ ...ghostRequest, facing: nextFacing });
       facingArrow.setDirection(FACING_VEC[nextFacing]);
       facingArrow.visible = nextFacing !== 'up' && nextFacing !== 'down';
       const upSelected = nextFacing === 'up';
@@ -1144,6 +1418,13 @@ export function WorldCanvas() {
     };
 
     const setPointer = (clientX: number, clientY: number) => {
+      if (useGameStore.getState().playerControlMode === 'firstPerson') {
+        // First-person aim is always the screen-center crosshair, independent of the OS cursor.
+        pointer.x = 0;
+        pointer.y = 0;
+        raycaster.setFromCamera(pointer, camera);
+        return;
+      }
       const rect = renderer.domElement.getBoundingClientRect();
       pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
       pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
@@ -1203,164 +1484,19 @@ export function WorldCanvas() {
     };
 
     const raycastVoxel = (clientX: number, clientY: number) => {
-      const world = useGameStore.getState().world;
+      const st = useGameStore.getState();
+      const world = st.world;
       if (!world) return null;
       setPointer(clientX, clientY);
-      const { origin, size, palette, blocks } = world;
-      const [sx, sy, sz] = size;
-      const ox = raycaster.ray.origin.x;
-      const oy = raycaster.ray.origin.y;
-      const oz = raycaster.ray.origin.z;
-      const dx = raycaster.ray.direction.x;
-      const dy = raycaster.ray.direction.y;
-      const dz = raycaster.ray.direction.z;
-
-      const minX = origin.x;
-      const minY = origin.y;
-      const minZ = origin.z;
-      const maxX = minX + sx;
-      const maxY = minY + sy;
-      const maxZ = minZ + sz;
-
-      // Slab test against world AABB
-      let tmin = -Infinity;
-      let tmax = Infinity;
-      let entryNx = 0;
-      let entryNy = 1;
-      let entryNz = 0;
-
-      if (Math.abs(dx) > 1e-8) {
-        const tx1 = (minX - ox) / dx;
-        const tx2 = (maxX - ox) / dx;
-        const tNear = Math.min(tx1, tx2);
-        const tFar = Math.max(tx1, tx2);
-        if (tNear > tmin) { tmin = tNear; entryNx = dx > 0 ? -1 : 1; entryNy = 0; entryNz = 0; }
-        tmax = Math.min(tmax, tFar);
-      } else if (ox < minX || ox >= maxX) {
-        return null;
-      }
-
-      if (Math.abs(dy) > 1e-8) {
-        const ty1 = (minY - oy) / dy;
-        const ty2 = (maxY - oy) / dy;
-        const tNear = Math.min(ty1, ty2);
-        const tFar = Math.max(ty1, ty2);
-        if (tNear > tmin) { tmin = tNear; entryNx = 0; entryNy = dy > 0 ? -1 : 1; entryNz = 0; }
-        tmax = Math.min(tmax, tFar);
-      } else if (oy < minY || oy >= maxY) {
-        return null;
-      }
-
-      if (Math.abs(dz) > 1e-8) {
-        const tz1 = (minZ - oz) / dz;
-        const tz2 = (maxZ - oz) / dz;
-        const tNear = Math.min(tz1, tz2);
-        const tFar = Math.max(tz1, tz2);
-        if (tNear > tmin) { tmin = tNear; entryNx = 0; entryNy = 0; entryNz = dz > 0 ? -1 : 1; }
-        tmax = Math.min(tmax, tFar);
-      } else if (oz < minZ || oz >= maxZ) {
-        return null;
-      }
-
-      if (tmax < 0 || tmin > tmax) return null;
-      const tStart = Math.max(0, tmin);
-      const px = ox + dx * (tStart + 1e-4);
-      const py = oy + dy * (tStart + 1e-4);
-      const pz = oz + dz * (tStart + 1e-4);
-
-      let x = Math.floor(px);
-      let y = Math.floor(py);
-      let z = Math.floor(pz);
-      const stepX = dx > 0 ? 1 : dx < 0 ? -1 : 0;
-      const stepY = dy > 0 ? 1 : dy < 0 ? -1 : 0;
-      const stepZ = dz > 0 ? 1 : dz < 0 ? -1 : 0;
-      const tDeltaX = stepX !== 0 ? Math.abs(1 / dx) : Infinity;
-      const tDeltaY = stepY !== 0 ? Math.abs(1 / dy) : Infinity;
-      const tDeltaZ = stepZ !== 0 ? Math.abs(1 / dz) : Infinity;
-      let tMaxX = stepX > 0 ? (x + 1 - px) / dx : stepX < 0 ? (px - x) / -dx : Infinity;
-      let tMaxY = stepY > 0 ? (y + 1 - py) / dy : stepY < 0 ? (py - y) / -dy : Infinity;
-      let tMaxZ = stepZ > 0 ? (z + 1 - pz) / dz : stepZ < 0 ? (pz - z) / -dz : Infinity;
-
-      // Detect whether camera starts inside a solid block so DDA can x-ray through it
-      const camLx = Math.floor(ox) - minX;
-      const camLy = Math.floor(oy) - minY;
-      const camLz = Math.floor(oz) - minZ;
-      let startedInsideSolid = false;
-      if (camLx >= 0 && camLx < sx && camLy >= 0 && camLy < sy && camLz >= 0 && camLz < sz) {
-        const startIdx = blocks[camLx + sx * (camLz + sz * camLy)];
-        if (startIdx > 0) {
-          const st = palette[startIdx];
-          if (st && st.id !== 'minecraft:air' && st.id !== 'minecraft:cave_air' && st.id !== 'minecraft:void_air') {
-            startedInsideSolid = true;
-          }
-        }
-      }
-      let exitedInsideSolid = !startedInsideSolid;
-
-      let nx = entryNx;
-      let ny = entryNy;
-      let nz = entryNz;
-      let t = tStart;
-      const maxSteps = sx + sy + sz + 8;
-
-      for (let i = 0; i < maxSteps; i++) {
-        const lx = x - minX;
-        const ly = y - minY;
-        const lz = z - minZ;
-        if (lx >= 0 && lx < sx && ly >= 0 && ly < sy && lz >= 0 && lz < sz) {
-          const pIdx = blocks[lx + sx * (lz + sz * ly)];
-          const st = pIdx > 0 ? palette[pIdx] : null;
-          const isSolid = Boolean(
-            st &&
-              st.id !== 'minecraft:air' &&
-              st.id !== 'minecraft:cave_air' &&
-              st.id !== 'minecraft:void_air' &&
-              st.id !== 'oritech:machine_core_hidden',
-          );
-          if (!exitedInsideSolid) {
-            if (!isSolid) exitedInsideSolid = true;
-          } else if (isSolid && t >= 0.12) {
-            const n = new THREE.Vector3(nx, ny, nz);
-            return {
-              x,
-              y,
-              z,
-              nx,
-              ny,
-              nz,
-              face: normalToFace(n),
-              point: new THREE.Vector3(ox + dx * t, oy + dy * t, oz + dz * t),
-            };
-          }
-        } else if (i > 0) {
-          break;
-        }
-
-        if (tMaxX < tMaxY) {
-          if (tMaxX < tMaxZ) {
-            t = tStart + tMaxX;
-            x += stepX;
-            tMaxX += tDeltaX;
-            nx = -stepX; ny = 0; nz = 0;
-          } else {
-            t = tStart + tMaxZ;
-            z += stepZ;
-            tMaxZ += tDeltaZ;
-            nx = 0; ny = 0; nz = -stepZ;
-          }
-        } else if (tMaxY < tMaxZ) {
-          t = tStart + tMaxY;
-          y += stepY;
-          tMaxY += tDeltaY;
-          nx = 0; ny = -stepY; nz = 0;
-        } else {
-          t = tStart + tMaxZ;
-          z += stepZ;
-          tMaxZ += tDeltaZ;
-          nx = 0; ny = 0; nz = -stepZ;
-        }
-      }
-      return null;
+      // Shape-aware targeting: partial blocks only intercept where their real selection boxes
+      // are, and pure fluids are passed through unless an empty bucket is held to scoop them.
+      const targetFluids = isEmptyBucketItem(heldItemIdOf(st.player));
+      const hit = raycastBlockWorld(world, raycaster.ray.origin, raycaster.ray.direction, { targetFluids });
+      if (!hit) return null;
+      return {
+        ...hit,
+        point: new THREE.Vector3(hit.point.x, hit.point.y, hit.point.z),
+      };
     };
     state.raycastVoxel = raycastVoxel;
 
@@ -1370,7 +1506,7 @@ export function WorldCanvas() {
         return;
       }
       hoverBox.visible = false;
-      ghostBox.visible = false;
+      applyGhostRequest(null);
       clearUltimineOutlines();
       updateHoveredMob(null);
       dom.style.cursor = 'default';
@@ -1387,9 +1523,11 @@ export function WorldCanvas() {
 
     let activeMouseButton: number | null = null;
     let activeBreakButton: number | 'touch' | null = null;
+    let suppressUseClick = false;
 
     interface RightHoldState {
       button: number;
+      pointerId: number;
       hit: { x: number; y: number; z: number; nx: number; ny: number; nz: number; face: BlockFace };
       startX: number;
       startY: number;
@@ -1401,14 +1539,39 @@ export function WorldCanvas() {
       curVal: number;
       dirty: boolean;
       lastSendTs: number;
+      lastSoundTs: number;
+      boardLayout: CreateValueBoardLayout | null;
+      virtualX: number;
+      virtualY: number;
+      cursorOffsetX: number;
+      cursorOffsetY: number;
+      pointerLocked: boolean;
     }
+    const playCreateSliderTick = (rh: RightHoldState, item: CreateScrollItem, val: number) => {
+      const now = performance.now();
+      if (now - rh.lastSoundTs < 35) return;
+      rh.lastSoundTs = now;
+      const signed = item.min < 0 && item.max > 0;
+      const ratio = signed
+        ? Math.max(0, Math.min(1, Math.abs(val) / Math.max(1, item.max)))
+        : Math.max(0, Math.min(1, (val - item.min) / Math.max(1, item.max - item.min)));
+      const pitch = 0.72 + ratio * 0.72 + (signed && val < 0 ? -0.06 : 0);
+      soundManager.playEvent('minecraft:ui.button.click', {
+        volume: 0.28,
+        pitch,
+        pitchJitter: 0,
+      });
+    };
     let rightHold: RightHoldState | null = null;
     const cancelRightHold = () => {
       if (rightHold) {
         window.clearTimeout(rightHold.timer);
+        try {
+          renderer.domElement.releasePointerCapture(rightHold.pointerId);
+        } catch {}
         rightHold = null;
       }
-      setCreateScrollHud(null);
+      createScrollOverlayStore.set(null);
     };
 
     const onPointerDown = (e: PointerEvent) => {
@@ -1417,49 +1580,125 @@ export function WorldCanvas() {
       lastY = e.clientY;
       const store = useGameStore.getState();
       const mb = store.mouseBindings;
+      suppressUseClick = false;
+
+      // First-person gameplay captures the mouse. If the browser dropped pointer lock, the next
+      // canvas click only re-acquires it instead of mining/using a block.
+      if (store.playerControlMode === 'firstPerson' && e.target === dom && document.pointerLockElement !== dom) {
+        e.preventDefault();
+        // This click only re-acquires pointer lock; the following pointerup must not place/use.
+        suppressUseClick = true;
+        lockMouse();
+        return;
+      }
+
+      // Helper: raycast crosshair center when pointer-locked in first-person, else cursor coords
+      const raycastPickAt = (cx: number, cy: number) => {
+        if (store.playerControlMode === 'firstPerson' && document.pointerLockElement === dom) {
+          const rect = dom.getBoundingClientRect();
+          return raycastVoxel(rect.left + rect.width * 0.5, rect.top + rect.height * 0.5);
+        }
+        return raycastVoxel(cx, cy);
+      };
 
       // Customizable camera Rotate / Vertical Y-Pan / Horizontal Pan (hold & drag)
-      if (matchesMouseBinding(e, mb.mouseRotate)) {
+      if (store.playerControlMode !== 'firstPerson' && matchesMouseBinding(e, mb.mouseRotate)) {
         e.preventDefault();
         midMovedPx = 0;
         midAction = 'rotate';
         activeMouseButton = e.button;
+        midDownAt = performance.now();
+        midDownStartX = e.clientX;
+        midDownStartY = e.clientY;
+        midDownOnDom = e.target === dom;
+        midDownMatchedPick = matchesMouseBinding(e, mb.mousePick);
+        midWheelDuringPress = false;
+        const downHit = midDownOnDom && midDownMatchedPick ? raycastPickAt(e.clientX, e.clientY) : null;
+        midDownHitKey = downHit ? `${downHit.x},${downHit.y},${downHit.z}` : null;
         return;
       }
-      if (matchesMouseBinding(e, mb.mouseVerticalPan)) {
+      if (store.playerControlMode !== 'firstPerson' && matchesMouseBinding(e, mb.mouseVerticalPan)) {
         e.preventDefault();
         midMovedPx = 0;
         midAction = 'vpan';
         activeMouseButton = e.button;
+        midDownAt = performance.now();
+        midDownStartX = e.clientX;
+        midDownStartY = e.clientY;
+        midDownOnDom = e.target === dom;
+        midDownMatchedPick = matchesMouseBinding(e, mb.mousePick);
+        midWheelDuringPress = false;
+        const downHit = midDownOnDom && midDownMatchedPick ? raycastPickAt(e.clientX, e.clientY) : null;
+        midDownHitKey = downHit ? `${downHit.x},${downHit.y},${downHit.z}` : null;
         return;
       }
-      if (matchesMouseBinding(e, mb.mousePan)) {
+      if (store.playerControlMode !== 'firstPerson' && matchesMouseBinding(e, mb.mousePan)) {
         e.preventDefault();
         midMovedPx = 0;
         midAction = 'pan';
         activeMouseButton = e.button;
+        midDownAt = performance.now();
+        midDownStartX = e.clientX;
+        midDownStartY = e.clientY;
+        midDownOnDom = e.target === dom;
+        midDownMatchedPick = matchesMouseBinding(e, mb.mousePick);
+        midWheelDuringPress = false;
+        const downHit = midDownOnDom && midDownMatchedPick ? raycastPickAt(e.clientX, e.clientY) : null;
+        midDownHitKey = downHit ? `${downHit.x},${downHit.y},${downHit.z}` : null;
+        return;
+      }
+
+      // Standalone Pick Block binding (default Alt+middle in free cam, or plain middle in first-person)
+      const isFirstPersonMiddlePick =
+        store.playerControlMode === 'firstPerson' &&
+        e.button === 1 &&
+        !e.ctrlKey &&
+        !e.shiftKey &&
+        !e.altKey;
+      if (e.target === dom && (matchesMouseBinding(e, mb.mousePick) || isFirstPersonMiddlePick)) {
+        e.preventDefault();
+        const downHit = raycastPickAt(e.clientX, e.clientY);
+        midWheelDuringPress = false;
+        standalonePickDown = {
+          button: e.button,
+          startX: e.clientX,
+          startY: e.clientY,
+          downAt: performance.now(),
+          hitKey: downHit ? `${downHit.x},${downHit.y},${downHit.z}` : null,
+        };
         return;
       }
 
       // Customizable Facing-drag placement (skips block use!)
-      if (matchesMouseBinding(e, mb.mouseFacingDrag) && e.target === dom) {
+      if (store.playerControlMode === 'off' && matchesMouseBinding(e, mb.mouseFacingDrag) && e.target === dom) {
         e.preventDefault();
         const hit = raycastVoxel(e.clientX, e.clientY);
         if (!hit) return;
         const tx = hit.x + hit.nx;
         const ty = hit.y + hit.ny;
         const tz = hit.z + hit.nz;
-        const camBackward = new THREE.Vector3(Math.sin(goalSpherical.theta), 0, Math.cos(goalSpherical.theta));
+        const camBackward = cameraBackwardVec();
         const selectedItem = store.player?.hotbar?.[store.player.selectedHotbar ?? 0];
         const initFacing = placementFacing(selectedItem, hit.face, camBackward);
         facingDrag = { tx, ty, tz, face: hit.face, startX: e.clientX, startY: e.clientY, facing: initFacing };
         activeMouseButton = e.button;
-        ghostBox.visible = true;
-        ghostBox.position.set(tx + 0.5, ty + 0.5, tz + 0.5);
+        setGhostForTarget(tx, ty, tz, hit.face, initFacing);
         facingArrow.position.set(tx + 0.5, ty + 0.55, tz + 0.5);
         showFacingArrows();
         applyFacing(initFacing);
         dom.style.cursor = 'default';
+        return;
+      }
+
+      // RTS command: Alt + right-click ground/block walks the real entity there via server A*.
+      // Plain right-click always stays placement/use; no avatar selection step is required.
+      if (matchesMouseBinding(e, mb.mouseMovePlayer) && e.target === dom && store.playerControlMode !== 'firstPerson') {
+        e.preventDefault();
+        suppressUseClick = true;
+        const hit = raycastVoxel(e.clientX, e.clientY);
+        if (hit) {
+          void store.moveControlledPlayerTo({ x: hit.x + hit.nx, y: hit.y + hit.ny, z: hit.z + hit.nz });
+        }
         return;
       }
 
@@ -1477,6 +1716,7 @@ export function WorldCanvas() {
           const btn = e.button;
           const rh: RightHoldState = {
             button: btn,
+            pointerId: e.pointerId,
             hit,
             startX,
             startY,
@@ -1485,17 +1725,37 @@ export function WorldCanvas() {
               if (rightHold !== rh) return;
               void store.getCreateScroll(hit.x, hit.y, hit.z).then((items) => {
                 if (rightHold !== rh || items.length === 0) return;
+                const domRect = renderer.domElement.getBoundingClientRect();
+                const layout = computeCreateValueBoardLayout(
+                  items[0],
+                  items[0].value,
+                  useGameStore.getState().vanillaGuiScale,
+                  startX,
+                  startY,
+                  { left: domRect.left, top: domRect.top, width: domRect.width, height: domRect.height },
+                );
                 rh.active = true;
                 rh.items = items;
                 rh.activeIdx = 0;
                 rh.startVal = items[0].value;
                 rh.curVal = items[0].value;
-                setCreateScrollHud({
-                  x: Math.min(window.innerWidth - 240, startX + 16),
-                  y: Math.max(16, Math.min(window.innerHeight - 130, startY - 24)),
+                rh.boardLayout = layout;
+                rh.virtualX = layout.left + layout.initCursorLocalX * layout.effectiveScale;
+                rh.virtualY = layout.top + layout.initCursorLocalY * layout.effectiveScale;
+                rh.cursorOffsetX = rh.virtualX - lastX;
+                rh.cursorOffsetY = rh.virtualY - lastY;
+                try {
+                  renderer.domElement.setPointerCapture(rh.pointerId);
+                } catch {}
+                rh.pointerLocked = false;
+                createScrollOverlayStore.set({
+                  x: layout.left,
+                  y: layout.top,
                   items,
                   activeIdx: 0,
                   curVal: items[0].value,
+                  boardLayout: layout,
+                  pointerLocked: false,
                 });
               });
             }, 260),
@@ -1505,6 +1765,13 @@ export function WorldCanvas() {
             curVal: 0,
             dirty: false,
             lastSendTs: 0,
+            lastSoundTs: 0,
+            boardLayout: null,
+            virtualX: startX,
+            virtualY: startY,
+            cursorOffsetX: 0,
+            cursorOffsetY: 0,
+            pointerLocked: false,
           };
           rightHold = rh;
         }
@@ -1556,11 +1823,37 @@ export function WorldCanvas() {
       lastX = e.clientX;
       lastY = e.clientY;
 
+      // First-person mouse look: pointer-locked movement drives the local camera immediately.
+      // Alt+middle drag also works as a fallback when pointer lock is unavailable.
+      if (useGameStore.getState().playerControlMode === 'firstPerson') {
+        if (document.pointerLockElement === dom) {
+          const sens = 0.15;
+          controlRef.pred.yaw = normalizeYaw(controlRef.pred.yaw + (e.movementX || 0) * sens);
+          controlRef.pred.pitch = clampPitch(controlRef.pred.pitch + (e.movementY || 0) * sens);
+        } else if (midAction === 'rotate') {
+          controlRef.pred.yaw = normalizeYaw(controlRef.pred.yaw + dx * 0.22);
+          controlRef.pred.pitch = clampPitch(controlRef.pred.pitch + dy * 0.22);
+        }
+      }
+
       if (rightHold?.active) {
         const curItem = rightHold.items[rightHold.activeIdx];
         if (curItem) {
           let nextVal: number;
-          if (curItem.min < 0 && curItem.max > 0) {
+          const L = rightHold.boardLayout;
+          if (L && useGameStore.getState().uiRenderMode === 'vanilla') {
+            const rawX = e.clientX + rightHold.cursorOffsetX;
+            const clampedX = Math.max(L.barLeftScreen, Math.min(L.barRightScreen, rawX));
+            if (rawX !== clampedX) rightHold.cursorOffsetX = clampedX - e.clientX;
+            const rawY = e.clientY + rightHold.cursorOffsetY;
+            const clampedY = Math.max(L.barTopScreen, Math.min(L.barBottomScreen, rawY));
+            if (rawY !== clampedY) rightHold.cursorOffsetY = clampedY - e.clientY;
+            rightHold.virtualX = clampedX;
+            rightHold.virtualY = clampedY;
+            const localX = (rightHold.virtualX - L.left) / L.effectiveScale;
+            const localY = (rightHold.virtualY - L.top) / L.effectiveScale;
+            nextVal = localCoordToValue(L, curItem, localX, localY);
+          } else if (curItem.min < 0 && curItem.max > 0) {
             // Signed range (e.g. Creative Motor): |value| = speed, sign = rotation direction
             const maxMag = Math.max(1, curItem.max);
             const startMag = Math.max(1, Math.abs(rightHold.startVal));
@@ -1580,8 +1873,9 @@ export function WorldCanvas() {
           if (nextVal !== rightHold.curVal) {
             rightHold.curVal = nextVal;
             rightHold.dirty = true;
+            playCreateSliderTick(rightHold, curItem, nextVal);
             const rhSnap = rightHold;
-            setCreateScrollHud((prev) => (prev ? { ...prev, curVal: nextVal } : prev));
+            createScrollOverlayStore.update((prev) => (prev ? { ...prev, curVal: nextVal } : prev));
             const now = performance.now();
             if (now - rhSnap.lastSendTs > 120) {
               rhSnap.lastSendTs = now;
@@ -1591,7 +1885,7 @@ export function WorldCanvas() {
                 .then((updated) => {
                   if (!updated || rightHold !== rhSnap) return;
                   rhSnap.items = rhSnap.items.map((it) => (it.index === updated.index ? updated : it));
-                  setCreateScrollHud((prev) => (prev ? { ...prev, items: rhSnap.items } : prev));
+                  createScrollOverlayStore.update((prev) => (prev ? { ...prev, items: rhSnap.items } : prev));
                 });
             }
           }
@@ -1599,9 +1893,16 @@ export function WorldCanvas() {
         return;
       }
 
+      if (standalonePickDown && Math.hypot(e.clientX - standalonePickDown.startX, e.clientY - standalonePickDown.startY) > 5) {
+        standalonePickDown = null;
+      }
+
       if (midAction) {
         midMovedPx += Math.hypot(dx, dy);
-        if (midAction === 'rotate') {
+        if (useGameStore.getState().playerControlMode === 'firstPerson') {
+          return;
+        }
+        if (midAction === 'rotate' && midMovedPx > 3) {
           goalSpherical.theta -= dx * 0.007;
           goalSpherical.phi = Math.max(0.18, Math.min(Math.PI * 0.49, goalSpherical.phi - dy * 0.007));
         } else if (midAction === 'vpan' && midMovedPx > 3) {
@@ -1659,7 +1960,7 @@ export function WorldCanvas() {
       if (dropHit) {
         dom.style.cursor = 'pointer';
         hoverBox.visible = false;
-        ghostBox.visible = false;
+        applyGhostRequest(null);
         updateHoveredMob(null);
         const dKey = `d:${dropHit.entityId}`;
         if (dKey !== lastHoverKey) {
@@ -1673,7 +1974,7 @@ export function WorldCanvas() {
       if (mobHitId !== null) {
         dom.style.cursor = 'pointer';
         hoverBox.visible = false;
-        ghostBox.visible = false;
+        applyGhostRequest(null);
         clearUltimineOutlines();
         updateHoveredMob(mobHitId, e.clientX, e.clientY);
         if (lastInspectKey) {
@@ -1700,16 +2001,17 @@ export function WorldCanvas() {
       }
 
       hoverBox.visible = true;
-      lastHoverVoxel = { x: hit.x, y: hit.y, z: hit.z };
+      lastHoverVoxel = {
+        x: hit.x,
+        y: hit.y,
+        z: hit.z,
+        face: hit.face,
+        hit: hit.point ? { x: hit.point.x - hit.x, y: hit.point.y - hit.y, z: hit.point.z - hit.z } : undefined,
+      };
       hoverBox.position.set(hit.x + 0.5, hit.y + 0.5, hit.z + 0.5);
       (hoverBox.material as THREE.LineBasicMaterial).color.set('#64d9ff');
 
-      if (ghostEnabledRef.current) {
-        ghostBox.visible = true;
-        ghostBox.position.set(hit.x + hit.nx + 0.5, hit.y + hit.ny + 0.5, hit.z + hit.nz + 0.5);
-      } else {
-        ghostBox.visible = false;
-      }
+      setGhostFromHit(hit);
 
       const key = `${hit.x},${hit.y},${hit.z}`;
       if (key !== lastHoverKey) {
@@ -1743,32 +2045,78 @@ export function WorldCanvas() {
       const store = useGameStore.getState();
       const mb = store.mouseBindings;
 
-      // Finish camera pan/rotate; if clicked without drag, dispatch Pick or Use/Place binding
+      // Finish camera pan/rotate; only trigger Pick Block on an unambiguous short click on the same voxel
       if (midAction && e.button === activeMouseButton) {
         const wasClick = midMovedPx < 5;
+        const holdMs = performance.now() - midDownAt;
+        const dist = Math.hypot(e.clientX - midDownStartX, e.clientY - midDownStartY);
+        const recentWheel = midWheelDuringPress || (performance.now() - lastWheelAt < 300);
+        const canPick =
+          midDownOnDom &&
+          e.target === dom &&
+          midDownMatchedPick &&
+          matchesMouseBinding(e, mb.mousePick) &&
+          !recentWheel &&
+          midMovedPx < 4 &&
+          dist < 4 &&
+          holdMs < 220;
+        const downKey = midDownHitKey;
         midAction = null;
         activeMouseButton = null;
-        if (wasClick && e.target === dom) {
-          if (matchesMouseBinding(e, mb.mousePick)) {
-            const hit = raycastVoxel(e.clientX, e.clientY);
-            if (hit) void store.pickBlockAt(hit.x, hit.y, hit.z);
-          } else if (matchesMouseBinding(e, mb.mouseUseOrPlace)) {
-            const hit = raycastVoxel(e.clientX, e.clientY);
-            if (hit) {
-              const camBackward = new THREE.Vector3(Math.sin(goalSpherical.theta), 0, Math.cos(goalSpherical.theta));
-              const selectedItem = store.player?.hotbar?.[store.player.selectedHotbar ?? 0];
-              const facing = placementFacing(selectedItem, hit.face, camBackward);
-              void store.smartRightClick(hit.x, hit.y, hit.z, hit.nx, hit.ny, hit.nz, hit.face, facing);
-            }
+        midDownOnDom = false;
+        midDownMatchedPick = false;
+        midDownHitKey = null;
+        midWheelDuringPress = false;
+        if (canPick && downKey) {
+          const hit = raycastVoxel(e.clientX, e.clientY);
+          if (hit && `${hit.x},${hit.y},${hit.z}` === downKey) {
+            const hitLocal = hit.point ? { x: hit.point.x - hit.x, y: hit.point.y - hit.y, z: hit.point.z - hit.z } : undefined;
+            void store.pickBlockAt(hit.x, hit.y, hit.z, { face: hit.face, ...(hitLocal ? { hit: hitLocal } : {}) });
+          }
+        } else if (wasClick && e.target === dom && matchesMouseBinding(e, mb.mouseUseOrPlace)) {
+          const hit = raycastVoxel(e.clientX, e.clientY);
+          if (hit) {
+            const camBackward = cameraBackwardVec();
+            const selectedItem = store.player?.hotbar?.[store.player.selectedHotbar ?? 0];
+            const facing = placementFacing(selectedItem, hit.face, camBackward);
+            const hitLocal = hit.point ? { x: hit.point.x - hit.x, y: hit.point.y - hit.y, z: hit.point.z - hit.z } : undefined;
+            void store.smartRightClick(hit.x, hit.y, hit.z, hit.nx, hit.ny, hit.nz, hit.face, facing, {
+              ...(hitLocal ? { hit: hitLocal } : {}),
+              ...(e.shiftKey ? { shift: true } : {}),
+              look: { x: raycaster.ray.direction.x, y: raycaster.ray.direction.y, z: raycaster.ray.direction.z },
+            });
           }
         }
         return;
       }
 
-      // Standalone Pick Block binding (when bound to a button not used by pan/rotate/vpan)
-      if (matchesMouseBinding(e, mb.mousePick) && e.target === dom) {
-        const hit = raycastVoxel(e.clientX, e.clientY);
-        if (hit) void store.pickBlockAt(hit.x, hit.y, hit.z);
+      // Guarded standalone Pick Block binding (requires matching pointerdown, no wheel/drag, same voxel)
+      if (standalonePickDown && e.button === standalonePickDown.button) {
+        const sp = standalonePickDown;
+        standalonePickDown = null;
+        const recentWheel = midWheelDuringPress || (performance.now() - lastWheelAt < 300);
+        midWheelDuringPress = false;
+        const dist = Math.hypot(e.clientX - sp.startX, e.clientY - sp.startY);
+        const holdMs = performance.now() - sp.downAt;
+        if (
+          e.target === dom &&
+          !recentWheel &&
+          dist < 5 &&
+          holdMs < 350 &&
+          sp.hitKey
+        ) {
+          const hit =
+            store.playerControlMode === 'firstPerson' && document.pointerLockElement === dom
+              ? (() => {
+                  const rect = dom.getBoundingClientRect();
+                  return raycastVoxel(rect.left + rect.width * 0.5, rect.top + rect.height * 0.5);
+                })()
+              : raycastVoxel(e.clientX, e.clientY);
+          if (hit && `${hit.x},${hit.y},${hit.z}` === sp.hitKey) {
+            const hitLocal = hit.point ? { x: hit.point.x - hit.x, y: hit.point.y - hit.y, z: hit.point.z - hit.z } : undefined;
+            void store.pickBlockAt(hit.x, hit.y, hit.z, { face: hit.face, ...(hitLocal ? { hit: hitLocal } : {}) });
+          }
+        }
         return;
       }
 
@@ -1778,7 +2126,7 @@ export function WorldCanvas() {
         endFacingDrag();
         activeMouseButton = null;
         dom.style.cursor = 'default';
-        if (!ghostEnabledRef.current) ghostBox.visible = false;
+        applyGhostRequest(null);
         void store.placeBlock(tx, ty, tz, face, facing, true);
         return;
       }
@@ -1791,6 +2139,10 @@ export function WorldCanvas() {
           const curItem = rh.items[rh.activeIdx];
           if (curItem && rh.dirty) {
             void store.setCreateScroll(rh.hit.x, rh.hit.y, rh.hit.z, curItem.index, rh.curVal);
+            soundManager.playEvent('create:confirm_2', {
+              volume: 0.45,
+              position: { x: rh.hit.x + 0.5, y: rh.hit.y + 0.5, z: rh.hit.z + 0.5 },
+            });
           }
           return;
         }
@@ -1798,6 +2150,10 @@ export function WorldCanvas() {
 
       // Plain Use / Place (directional blocks face toward the player just like vanilla MC)
       if (matchesMouseBinding(e, mb.mouseUseOrPlace) && e.target === dom) {
+        if (suppressUseClick) {
+          suppressUseClick = false;
+          return;
+        }
         const mobHitId = raycastMob(e.clientX, e.clientY);
         if (mobHitId !== null) {
           void store.interactEntity(mobHitId);
@@ -1805,10 +2161,17 @@ export function WorldCanvas() {
         }
         const hit = raycastVoxel(e.clientX, e.clientY);
         if (hit) {
-          const camBackward = new THREE.Vector3(Math.sin(goalSpherical.theta), 0, Math.cos(goalSpherical.theta));
+          const camBackward = cameraBackwardVec();
           const selectedItem = store.player?.hotbar?.[store.player.selectedHotbar ?? 0];
           const facing = placementFacing(selectedItem, hit.face, camBackward);
-          void store.smartRightClick(hit.x, hit.y, hit.z, hit.nx, hit.ny, hit.nz, hit.face, facing);
+          const hitLocal = hit.point ? { x: hit.point.x - hit.x, y: hit.point.y - hit.y, z: hit.point.z - hit.z } : undefined;
+          void store.smartRightClick(hit.x, hit.y, hit.z, hit.nx, hit.ny, hit.nz, hit.face, facing, {
+            ...(hitLocal ? { hit: hitLocal } : {}),
+            ...(e.shiftKey ? { shift: true } : {}),
+            look: { x: raycaster.ray.direction.x, y: raycaster.ray.direction.y, z: raycaster.ray.direction.z },
+          });
+        } else {
+          void store.useHeldItem({ ...(e.shiftKey ? { shift: true } : {}) });
         }
         return;
       }
@@ -1822,6 +2185,9 @@ export function WorldCanvas() {
 
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
+      lastWheelAt = performance.now();
+      if (midAction || standalonePickDown) midWheelDuringPress = true;
+      if (useGameStore.getState().playerControlMode === 'firstPerson') return;
       if (rightHold?.active) {
         const curItem = rightHold.items[rightHold.activeIdx];
         if (curItem) {
@@ -1842,15 +2208,23 @@ export function WorldCanvas() {
             rightHold.startX = lastX;
             rightHold.startY = lastY;
             rightHold.dirty = true;
+            if (rightHold.boardLayout) {
+              const c = valueToLocalCoord(rightHold.boardLayout, curItem, nextVal);
+              rightHold.virtualX = rightHold.boardLayout.left + c.x * rightHold.boardLayout.effectiveScale;
+              rightHold.virtualY = rightHold.boardLayout.top + c.y * rightHold.boardLayout.effectiveScale;
+              rightHold.cursorOffsetX = rightHold.virtualX - lastX;
+              rightHold.cursorOffsetY = rightHold.virtualY - lastY;
+            }
+            playCreateSliderTick(rightHold, curItem, nextVal);
             const rhSnap = rightHold;
-            setCreateScrollHud((prev) => (prev ? { ...prev, curVal: nextVal } : prev));
+            createScrollOverlayStore.update((prev) => (prev ? { ...prev, curVal: nextVal } : prev));
             void useGameStore
               .getState()
               .setCreateScroll(rhSnap.hit.x, rhSnap.hit.y, rhSnap.hit.z, curItem.index, nextVal)
               .then((updated) => {
                 if (!updated || rightHold !== rhSnap) return;
                 rhSnap.items = rhSnap.items.map((it) => (it.index === updated.index ? updated : it));
-                setCreateScrollHud((prev) => (prev ? { ...prev, items: rhSnap.items } : prev));
+                createScrollOverlayStore.update((prev) => (prev ? { ...prev, items: rhSnap.items } : prev));
               });
           }
         }
@@ -1865,6 +2239,33 @@ export function WorldCanvas() {
     const onContext = (e: MouseEvent) => e.preventDefault();
 
     const dom = renderer.domElement;
+    const lockMouse = () => {
+      try {
+        const result = dom.requestPointerLock?.() as unknown as Promise<void> | undefined;
+        if (result && typeof result.catch === 'function') result.catch(() => {});
+      } catch {}
+    };
+    const onPointerLockChange = () => {
+      const locked = document.pointerLockElement === dom;
+      useGameStore.getState().setPointerLocked(locked);
+      if (!locked && useGameStore.getState().playerControlMode === 'firstPerson') {
+        // Esc / Alt-Tab released the mouse: stop moving and cancel held actions; the HUD then
+        // shows "click to resume". Pressing V (or Esc again) exits first person.
+        pressedKeys.clear();
+        activeBreakButton = null;
+        cancelMining();
+        cancelRightHold();
+        controlRef.pred.vx = 0;
+        controlRef.pred.vz = 0;
+        controlRef.lastInputSig = '';
+      }
+    };
+    const onPointerLockError = () => {
+      useGameStore.getState().setPointerLocked(false);
+      if (useGameStore.getState().playerControlMode === 'firstPerson') {
+        useGameStore.getState().pushToast('info', '鼠标锁定失败：点击画面继续控制视角，或按 V 退出第一视角');
+      }
+    };
 
     // Mobile touch gestures. Left-hand mode buttons live in MobileTouchControls; the right hand
     // drives the canvas. Every touch pointer is tracked separately so a held button never leaks
@@ -1872,13 +2273,11 @@ export function WorldCanvas() {
     const TOUCH_DRAG_SLOP = 9;
     const TOUCH_LONG_PRESS_MS = 380;
     const TOUCH_PLACE_HOLD_MS = 320;
-    const TOUCH_REST_MS = 140;
     const touchWorld = new Map<number, TouchWorldPoint>();
     const touchIgnored = new Set<number>();
     let touchGesture: TouchGestureState | null = null;
     let touchHeldMode: MobileTouchMode | null = null;
     let touchObserveLatched = false;
-    let touchRestTimer: number | null = null;
     let touchFacingActive = false;
     let resetTouchInteraction: (() => void) | null = null;
 
@@ -1892,9 +2291,54 @@ export function WorldCanvas() {
     const highlightToneForMode = (mode: MobileTouchMode | null): TouchHighlightTone =>
       mode === 'place' ? 'place' : mode === 'break' ? 'break' : mode === 'ultimine' ? 'ultimine' : 'default';
 
+    const clearTouchHover = () => {
+      hoverBox.visible = false;
+      if (lastInspectKey) {
+        lastInspectKey = '';
+        useGameStore.getState().clearJade();
+      }
+      if (lastHoverKey) {
+        lastHoverKey = '';
+        lastHoverVoxel = null;
+        useGameStore.getState().setHoverPos(null);
+      }
+    };
+
     const hideTouchHighlight = () => {
       touchHighlightFill.visible = false;
       touchHighlightEdges.visible = false;
+      clearTouchHover();
+    };
+
+    /** Touch equivalent of mouse hover: thin selection box + Jade top HUD for the finger target. */
+    const updateTouchHover = (x: number, y: number, tone: TouchHighlightTone) => {
+      const hit = raycastVoxel(x, y);
+      if (!hit) {
+        clearTouchHover();
+        return null;
+      }
+      hoverBox.visible = true;
+      lastHoverVoxel = {
+        x: hit.x,
+        y: hit.y,
+        z: hit.z,
+        face: hit.face,
+        hit: hit.point ? { x: hit.point.x - hit.x, y: hit.point.y - hit.y, z: hit.point.z - hit.z } : undefined,
+      };
+      hoverBox.position.set(hit.x + 0.5, hit.y + 0.5, hit.z + 0.5);
+      (hoverBox.material as THREE.LineBasicMaterial).color.set(TOUCH_HIGHLIGHT_COLORS[tone]);
+      const key = `${hit.x},${hit.y},${hit.z}`;
+      if (key !== lastHoverKey) {
+        lastHoverKey = key;
+        useGameStore.getState().setHoverPos({ x: hit.x + 0.5, y: hit.y + 1, z: hit.z + 0.5 });
+      }
+      const now = performance.now();
+      if (key !== lastInspectKey && now - lastInspectTs > 60) {
+        lastInspectKey = key;
+        lastInspectTs = now;
+        void useGameStore.getState().inspectBlock(hit.x, hit.y, hit.z);
+      }
+      return hit;
     };
 
     const showTouchHighlight = (hit: { x: number; y: number; z: number } | null, tone: TouchHighlightTone) => {
@@ -1921,8 +2365,10 @@ export function WorldCanvas() {
         hideTouchHighlight();
         return;
       }
+      const tone = highlightToneForMode(mode);
       const hit = raycastVoxel(x, y);
-      showTouchHighlight(hit, highlightToneForMode(mode));
+      showTouchHighlight(hit, tone);
+      updateTouchHover(x, y, tone);
     };
 
     const effectiveTouchMode = (): MobileTouchMode | null =>
@@ -1934,19 +2380,14 @@ export function WorldCanvas() {
         window.clearTimeout(g.longPressTimer);
         g.longPressTimer = null;
       }
-      if (touchRestTimer !== null) {
-        window.clearTimeout(touchRestTimer);
-        touchRestTimer = null;
-      }
       touchGesture = null;
-      touchDragMoving = false;
       hideTouchHighlight();
       touchBreakSeq++;
       if (touchFacingActive) {
         touchFacingActive = false;
         setFacingHudTouch(false);
         if (facingDrag) endFacingDrag();
-        if (!ghostEnabledRef.current) ghostBox.visible = false;
+        applyGhostRequest(null);
       }
       if (activeBreakButton === 'touch') {
         activeBreakButton = null;
@@ -1966,7 +2407,9 @@ export function WorldCanvas() {
         return false;
       }
       const useUltimine = forceUltimine || ultimineEnabledRef.current;
-      showTouchHighlight(hit, useUltimine ? 'ultimine' : 'break');
+      const breakTone: TouchHighlightTone = useUltimine ? 'ultimine' : 'break';
+      showTouchHighlight(hit, breakTone);
+      updateTouchHover(x, y, breakTone);
       const breakSeq = ++touchBreakSeq;
       if (touchGesture?.kind === 'single') touchGesture.actionKey = miningKeyOf(hit);
       activeBreakButton = 'touch';
@@ -1976,7 +2419,7 @@ export function WorldCanvas() {
       cancelMining();
       if (st.player.creative) {
         void breakInCreative(hit, useUltimine).then((broken) => {
-          if (broken.length > 0 && breakSeq === touchBreakSeq && activeBreakButton === 'touch' && !touchDragMoving) {
+          if (broken.length > 0 && breakSeq === touchBreakSeq && activeBreakButton === 'touch') {
             scheduleAutoContinue();
           }
         });
@@ -2012,8 +2455,15 @@ export function WorldCanvas() {
         return;
       }
       const hit = raycastVoxel(x, y);
-      if (!hit) return;
-      void st.useBlock(hit.x, hit.y, hit.z, hit.face);
+      if (!hit) {
+        void st.useHeldItem();
+        return;
+      }
+      const hitLocal = hit.point ? { x: hit.point.x - hit.x, y: hit.point.y - hit.y, z: hit.point.z - hit.z } : undefined;
+      void st.useBlock(hit.x, hit.y, hit.z, hit.face, false, {
+        ...(hitLocal ? { hit: hitLocal } : {}),
+        look: { x: raycaster.ray.direction.x, y: raycaster.ray.direction.y, z: raycaster.ray.direction.z },
+      });
     };
 
     const performBedrockTap = (x: number, y: number) => {
@@ -2030,8 +2480,11 @@ export function WorldCanvas() {
         return;
       }
       const hit = raycastVoxel(x, y);
-      if (!hit) return;
-      const camBackward = new THREE.Vector3(Math.sin(goalSpherical.theta), 0, Math.cos(goalSpherical.theta));
+      if (!hit) {
+        void st.useHeldItem();
+        return;
+      }
+      const camBackward = cameraBackwardVec();
       const selectedItem = st.player?.hotbar?.[st.player.selectedHotbar ?? 0];
       const facing = placementFacing(selectedItem, hit.face, camBackward);
       const heldId = heldItemIdOf(st.player);
@@ -2048,7 +2501,11 @@ export function WorldCanvas() {
         void st.placeBlock(hit.x + hit.nx, hit.y + hit.ny, hit.z + hit.nz, hit.face, facing);
         return;
       }
-      void st.smartRightClick(hit.x, hit.y, hit.z, hit.nx, hit.ny, hit.nz, hit.face, facing);
+      const hitLocal = hit.point ? { x: hit.point.x - hit.x, y: hit.point.y - hit.y, z: hit.point.z - hit.z } : undefined;
+      void st.smartRightClick(hit.x, hit.y, hit.z, hit.nx, hit.ny, hit.nz, hit.face, facing, {
+        ...(hitLocal ? { hit: hitLocal } : {}),
+        look: { x: raycaster.ray.direction.x, y: raycaster.ray.direction.y, z: raycaster.ray.direction.z },
+      });
     };
 
     const performTouchPlaceOnce = (x: number, y: number) => {
@@ -2069,7 +2526,7 @@ export function WorldCanvas() {
         st.pushToast('info', worldEditDeniedMessage(auth));
         return;
       }
-      const camBackward = new THREE.Vector3(Math.sin(goalSpherical.theta), 0, Math.cos(goalSpherical.theta));
+      const camBackward = cameraBackwardVec();
       const selectedItem = st.player.hotbar?.[st.player.selectedHotbar ?? 0];
       const facing = placementFacing(selectedItem, hit.face, camBackward);
       void st.placeBlock(tx, ty, tz, hit.face, facing);
@@ -2084,7 +2541,7 @@ export function WorldCanvas() {
       const hit = raycastVoxel(g.lastX, g.lastY);
       if (!hit) return;
       if (facingDrag) endFacingDrag();
-      const camBackward = new THREE.Vector3(Math.sin(goalSpherical.theta), 0, Math.cos(goalSpherical.theta));
+      const camBackward = cameraBackwardVec();
       const selectedItem = st.player.hotbar?.[st.player.selectedHotbar ?? 0];
       const initFacing = placementFacing(selectedItem, hit.face, camBackward);
       const tx = hit.x + hit.nx;
@@ -2094,8 +2551,7 @@ export function WorldCanvas() {
       g.facingActive = true;
       touchFacingActive = true;
       setFacingHudTouch(true);
-      ghostBox.visible = true;
-      ghostBox.position.set(tx + 0.5, ty + 0.5, tz + 0.5);
+      setGhostForTarget(tx, ty, tz, hit.face, initFacing);
       facingArrow.position.set(tx + 0.5, ty + 0.55, tz + 0.5);
       showFacingArrows();
       applyFacing(initFacing);
@@ -2135,7 +2591,10 @@ export function WorldCanvas() {
       }
       lastX = x;
       lastY = y;
-      showTouchHighlight(hit, highlightToneForMode(g.mode));
+      const breakTone: TouchHighlightTone =
+        g.mode === 'ultimine' || (g.mode === null && ultimineEnabledRef.current) ? 'ultimine' : 'break';
+      showTouchHighlight(hit, breakTone);
+      updateTouchHover(x, y, breakTone);
       if (miningKeyOf(hit) === g.actionKey) return;
       startTouchBreakAt(x, y, g.mode === 'ultimine');
     };
@@ -2361,6 +2820,18 @@ export function WorldCanvas() {
         return;
       }
 
+      if (g.longPressTriggered) {
+        // Bedrock long-press mining: once the long press has started mining, the same finger
+        // becomes a block cursor. Dragging retargets other blocks and keeps breaking; it must
+        // never orbit the camera. (Moving before the long press fires still rotates normally.)
+        g.moved = true;
+        g.moving = true;
+        g.lastX = e.clientX;
+        g.lastY = e.clientY;
+        updateTouchBreakTarget(g, e.clientX, e.clientY);
+        return;
+      }
+
       if (!g.moved) {
         if (Math.hypot(e.clientX - g.startX, e.clientY - g.startY) <= TOUCH_DRAG_SLOP) return;
         g.moved = true;
@@ -2371,17 +2842,18 @@ export function WorldCanvas() {
           window.clearTimeout(g.longPressTimer);
           g.longPressTimer = null;
         }
-        if (g.longPressTriggered) {
-          touchDragMoving = true;
-          g.moving = true;
-        }
       }
       const dx = e.clientX - g.lastX;
       const dy = e.clientY - g.lastY;
       g.lastX = e.clientX;
       g.lastY = e.clientY;
 
-      if (g.mode === 'pan') {
+      if (g.mode === 'lift') {
+        // Lift/lower: slide up to raise the camera target on Y, slide down to lower it.
+        const panSpeed = goalSpherical.radius * 0.00145;
+        goalTarget.y = Math.max(-64, Math.min(320, goalTarget.y - dy * panSpeed));
+        lastPanInputAt = performance.now();
+      } else if (g.mode === 'pan') {
         const panSpeed = goalSpherical.radius * 0.00145;
         const forward = new THREE.Vector3(-Math.sin(goalSpherical.theta), 0, -Math.cos(goalSpherical.theta));
         const right = new THREE.Vector3(Math.cos(goalSpherical.theta), 0, -Math.sin(goalSpherical.theta));
@@ -2394,22 +2866,6 @@ export function WorldCanvas() {
         goalSpherical.phi = Math.max(0.18, Math.min(Math.PI * 0.49, goalSpherical.phi - dy * 0.007));
       }
 
-      if (g.longPressTriggered) {
-        touchDragMoving = true;
-        g.moving = true;
-        if (touchRestTimer !== null) window.clearTimeout(touchRestTimer);
-        touchRestTimer = window.setTimeout(() => {
-          touchRestTimer = null;
-          if (touchGesture !== g || !g.moved || !touchWorld.has(g.pointerId)) return;
-          g.moving = false;
-          touchDragMoving = false;
-          if (activeBreakButton === 'touch') {
-            lastX = g.lastX;
-            lastY = g.lastY;
-            if (!mining) startTouchBreakAt(g.lastX, g.lastY);
-          }
-        }, TOUCH_REST_MS);
-      }
     };
 
     const onTouchPointerUp = (e: PointerEvent, cancelled: boolean) => {
@@ -2454,7 +2910,7 @@ export function WorldCanvas() {
         touchFacingActive = false;
         setFacingHudTouch(false);
         endFacingDrag();
-        if (!ghostEnabledRef.current) ghostBox.visible = false;
+        applyGhostRequest(null);
       }
       abortTouchGesture();
       if (cancelled) return;
@@ -2490,6 +2946,11 @@ export function WorldCanvas() {
         abortTouchGesture({ ignorePointers: true });
         touchObserveLatched = latched;
       },
+      orbitBy: (dx, dy) => {
+        // Dragging a held 放置/破坏 button orbits around goalTarget, i.e. the view center.
+        goalSpherical.theta -= dx * 0.007;
+        goalSpherical.phi = Math.max(0.18, Math.min(Math.PI * 0.49, goalSpherical.phi - dy * 0.007));
+      },
     };
     resetTouchInteraction = () => {
       abortTouchGesture();
@@ -2517,6 +2978,12 @@ export function WorldCanvas() {
     document.addEventListener('visibilitychange', onVisibilityChange);
     dom.addEventListener('wheel', onWheel, { passive: false });
     dom.addEventListener('contextmenu', onContext);
+    document.addEventListener('pointerlockchange', onPointerLockChange);
+    document.addEventListener('pointerlockerror', onPointerLockError);
+    const offPlayerMoved = gatewayClient.onEvent((event, payload) => {
+      if (event !== 'player.moved' || !payload) return;
+      reconcileControlState(payload as PlayerControlState);
+    });
 
     const resizeObserver = new ResizeObserver(() => {
       const w = el.clientWidth;
@@ -2527,11 +2994,74 @@ export function WorldCanvas() {
     });
     resizeObserver.observe(el);
 
+    // First-person crosshair targeting: refreshes hover box / Jade / mining target from the screen
+    // center every ~50 ms so looking around or strafing updates the aimed block without mouse move.
+    const updateFirstPersonAim = () => {
+      const hit = raycastVoxel(0, 0);
+      if (!hit) {
+        hoverBox.visible = false;
+        applyGhostRequest(null);
+        if (lastInspectKey) {
+          lastInspectKey = '';
+          useGameStore.getState().clearJade();
+        }
+        if (lastHoverKey) {
+          lastHoverKey = '';
+          lastHoverVoxel = null;
+          useGameStore.getState().setHoverPos(null);
+        }
+        return;
+      }
+      hoverBox.visible = true;
+      lastHoverVoxel = {
+        x: hit.x,
+        y: hit.y,
+        z: hit.z,
+        face: hit.face,
+        hit: hit.point ? { x: hit.point.x - hit.x, y: hit.point.y - hit.y, z: hit.point.z - hit.z } : undefined,
+      };
+      hoverBox.position.set(hit.x + 0.5, hit.y + 0.5, hit.z + 0.5);
+      (hoverBox.material as THREE.LineBasicMaterial).color.set('#64d9ff');
+      setGhostFromHit(hit);
+      const key = `${hit.x},${hit.y},${hit.z}`;
+      if (key !== lastHoverKey) {
+        lastHoverKey = key;
+        useGameStore.getState().setHoverPos({ x: hit.x + 0.5, y: hit.y + 1, z: hit.z + 0.5 });
+      }
+      if (mining && (mining.x !== hit.x || mining.y !== hit.y || mining.z !== hit.z)) {
+        cancelMining();
+        if (activeBreakButton !== null) startSurvivalMining(hit, ultimineEnabledRef.current);
+      } else if (!mining && activeBreakButton !== null && key !== lastUnbreakableKey) {
+        const st = useGameStore.getState();
+        if (st.player && !st.player.creative && !st.chatOpen) startSurvivalMining(hit, ultimineEnabledRef.current);
+      }
+      const now = performance.now();
+      if (key !== lastInspectKey && now - lastInspectTs > 60) {
+        lastInspectKey = key;
+        lastInspectTs = now;
+        void useGameStore.getState().inspectBlock(hit.x, hit.y, hit.z);
+      }
+      if (ultimineEnabledRef.current) {
+        requestUltiminePreview(hit);
+      } else if (ultimineGroup.children.length > 0) {
+        clearUltimineOutlines();
+      }
+    };
+
     let raf = 0;
     let lastFrameTime = performance.now();
     const renderLoop = (t: number) => {
       raf = requestAnimationFrame(renderLoop);
       const frameStore = useGameStore.getState();
+      // Placement ghost depends on the held item, predicted state and loaded model shards/atlas:
+      // rebuild it whenever any of those change (hotbar switch, model shard finished loading, ...).
+      if (ghostRequest) {
+        const ghostEnv = `${ghostEnabledRef.current ? 1 : 0}|${heldItemIdOf(frameStore.player) ?? ''}|${frameStore.assetVersion}|${state.atlasTexture?.uuid ?? ''}|${clientAssets.blockModels?.models.length ?? 0}`;
+        if (ghostEnv !== ghostLastEnv) {
+          ghostLastEnv = ghostEnv;
+          applyGhostRequest(ghostRequest);
+        }
+      }
       // Background FPS cap: while the tab is hidden or the window unfocused, skip whole frames
       // (panning, animation stepping, camera sync and rendering) until the target interval elapses.
       // backgroundFps === 0 keeps the original uncapped behaviour. lastFrameTime only advances on
@@ -2550,8 +3080,182 @@ export function WorldCanvas() {
       const dt = Math.min(0.05, Math.max(0.001, (t - lastFrameTime) * 0.001));
       lastFrameTime = t;
 
+      // --- Web player entity control: mode transitions, first-person prediction & camera follow ---
+      const pcMode = frameStore.playerControlMode;
+      if (pcMode !== controlRef.mode) {
+        const prevMode = controlRef.mode;
+        controlRef.mode = pcMode;
+        if (pcMode === 'firstPerson') {
+          if (prevMode !== 'firstPerson') {
+            controlRef.orbitBefore = { radius: goalSpherical.radius, theta: goalSpherical.theta, phi: goalSpherical.phi };
+            const ownUuid = frameStore.player?.uuid ?? '';
+            const ownAvatar = frameStore.onlinePlayers.find((pl) => pl.uuid === ownUuid);
+            const srv = controlRef.server;
+            const useServer = srv.controlling && srv.uuid === ownUuid;
+            const sx = useServer ? srv.x : ownAvatar?.x ?? frameStore.player?.position.x ?? target.x;
+            const sy = useServer ? srv.y : ownAvatar?.y ?? frameStore.player?.position.y ?? target.y;
+            const sz = useServer ? srv.z : ownAvatar?.z ?? frameStore.player?.position.z ?? target.z;
+            const look = useServer
+              ? { yaw: srv.yaw, pitch: srv.pitch }
+              : ownAvatar
+                ? { yaw: ownAvatar.yaw, pitch: ownAvatar.pitch }
+                : { yaw: 0, pitch: 0 };
+            controlRef.pred = {
+              x: sx, y: sy, z: sz,
+              vx: 0, vy: 0, vz: 0,
+              yaw: normalizeYaw(look.yaw),
+              pitch: clampPitch(look.pitch),
+              onGround: true,
+              sneaking: false,
+              inWater: false,
+            };
+            controlRef.history.clear();
+            controlRef.seq = 0;
+            controlRef.lastAckedSeq = -1;
+            controlRef.tickAccum = 0;
+            controlRef.stepDistAccum = 0;
+            controlRef.prevOnGround = true;
+            controlRef.prevVy = 0;
+            controlRef.prevFootX = sx;
+            controlRef.prevFootZ = sz;
+            controlRef.lastInputSig = '';
+            controlRef.lastInputSentAt = 0;
+            controlRef.lastAimUpdate = 0;
+            controlRef.collider = null;
+            controlRef.colliderBlocks = null;
+            controlRef.colliderPalette = null;
+            goalTarget.set(sx, sy + 1.2, sz);
+            target.copy(goalTarget);
+            panDirty = true;
+            lastPanInputAt = performance.now();
+          }
+        } else if (pcMode === 'off') {
+          if (prevMode === 'firstPerson') restoreOrbitBehindPrediction();
+          controlRef.history.clear();
+          controlRef.lastAckedSeq = -1;
+          controlRef.lastInputSig = '';
+          if (document.pointerLockElement === dom) {
+            try { document.exitPointerLock?.(); } catch {}
+          }
+        }
+      }
+
+      if (controlRef.mode === 'firstPerson') {
+        const p = controlRef.pred;
+        // When the browser releases pointer lock (Esc / UI panel), gameplay input pauses until the
+        // player clicks the canvas again; gravity still settles locally.
+        const fpLocked = document.pointerLockElement === dom;
+        // Arrow keys rotate the view as a fallback / accessibility option.
+        const turnSpeed = 110 * dt;
+        if (fpLocked && pressedKeys.has('arrowleft')) p.yaw = normalizeYaw(p.yaw - turnSpeed);
+        if (fpLocked && pressedKeys.has('arrowright')) p.yaw = normalizeYaw(p.yaw + turnSpeed);
+        if (fpLocked && pressedKeys.has('arrowup')) p.pitch = clampPitch(p.pitch - turnSpeed * 0.75);
+        if (fpLocked && pressedKeys.has('arrowdown')) p.pitch = clampPitch(p.pitch + turnSpeed * 0.75);
+
+        const kb = frameStore.keybindings;
+        const keyDown = (name: string) => fpLocked && name !== '' && pressedKeys.has(name.toLowerCase());
+        const forward = (keyDown(kb.panForward) ? 1 : 0) - (keyDown(kb.panBackward) ? 1 : 0);
+        const strafe = (keyDown(kb.panRight) ? 1 : 0) - (keyDown(kb.panLeft) ? 1 : 0);
+        const input: ControlInputState = {
+          forward,
+          strafe,
+          jump: fpLocked && pressedKeys.has(' '),
+          sneak: fpLocked && pressedKeys.has('shift'),
+          sprint: fpLocked && pressedKeys.has('control'),
+        };
+        const worldNow = frameStore.world;
+        if (worldNow && (controlRef.collider === null || controlRef.colliderBlocks !== worldNow.blocks || controlRef.colliderPalette !== worldNow.palette)) {
+          controlRef.collider = createVoxelCollider(worldNow);
+          controlRef.colliderBlocks = worldNow.blocks;
+          controlRef.colliderPalette = worldNow.palette;
+        }
+        if (controlRef.collider) {
+          controlRef.tickAccum += dt;
+          let guard = 0;
+          while (controlRef.tickAccum >= 0.05 && guard++ < 3) {
+            controlRef.tickAccum -= 0.05;
+            const prevOnGround = p.onGround;
+            const prevVy = p.vy;
+            const prevX = p.x;
+            const prevZ = p.z;
+            stepPlayerPhysics(controlRef.collider, p, input);
+            // First-person footsteps & landing sounds based on the block directly underfoot
+            if (worldNow && frameStore.enteredWorld) {
+              const bx = Math.floor(p.x);
+              const by = Math.floor(p.y - 0.08);
+              const bz = Math.floor(p.z);
+              const lx = bx - worldNow.origin.x;
+              const ly = by - worldNow.origin.y;
+              const lz = bz - worldNow.origin.z;
+              const [wsx, wsy, wsz] = worldNow.size;
+              const groundId =
+                lx >= 0 && lx < wsx && ly >= 0 && ly < wsy && lz >= 0 && lz < wsz
+                  ? worldNow.palette[worldNow.blocks[lx + wsx * (lz + wsz * ly)]]?.id ?? 'minecraft:stone'
+                  : 'minecraft:stone';
+              if (!prevOnGround && p.onGround && prevVy < -0.22) {
+                controlRef.stepDistAccum = 0;
+                soundManager.playFootstepSound(groundId, {
+                  volume: Math.min(0.45, 0.22 + Math.abs(prevVy) * 0.25),
+                  pitch: 0.78,
+                });
+              } else if (p.onGround && !p.sneaking) {
+                const moved = Math.hypot(p.x - prevX, p.z - prevZ);
+                if (moved > 0.005) {
+                  controlRef.stepDistAccum += moved;
+                  const stride = input.sprint ? 1.55 : 1.85;
+                  if (controlRef.stepDistAccum >= stride) {
+                    controlRef.stepDistAccum -= stride;
+                    soundManager.playFootstepSound(groundId, {
+                      volume: input.sprint ? 0.26 : 0.18,
+                      pitch: input.sprint ? 1.04 : 0.94,
+                    });
+                  }
+                }
+              }
+            }
+            controlRef.prevOnGround = p.onGround;
+            controlRef.prevVy = p.vy;
+            controlRef.prevFootX = p.x;
+            controlRef.prevFootZ = p.z;
+            controlRef.seq++;
+            controlRef.history.set(controlRef.seq, { x: p.x, y: p.y, z: p.z });
+            if (controlRef.history.size > 160) {
+              const oldest = controlRef.history.keys().next().value;
+              if (typeof oldest === 'number') controlRef.history.delete(oldest);
+            }
+            // Send immediately when keys/look change; otherwise a 4 Hz heartbeat keeps the
+            // server input fresh without spamming 20 packets per second while standing still.
+            const yawRounded = Math.round(p.yaw * 100) / 100;
+            const pitchRounded = Math.round(p.pitch * 100) / 100;
+            const sig = `${forward}|${strafe}|${input.jump ? 1 : 0}|${input.sneak ? 1 : 0}|${input.sprint ? 1 : 0}|${yawRounded}|${pitchRounded}`;
+            const nowInput = performance.now();
+            if (sig !== controlRef.lastInputSig || nowInput - controlRef.lastInputSentAt >= 250) {
+              controlRef.lastInputSig = sig;
+              controlRef.lastInputSentAt = nowInput;
+              void gatewayClient
+                .call('player.input', {
+                  seq: controlRef.seq,
+                  forward,
+                  strafe,
+                  jump: input.jump,
+                  sneak: input.sneak,
+                  sprint: input.sprint,
+                  yaw: yawRounded,
+                  pitch: pitchRounded,
+                })
+                .catch(() => {});
+            }
+          }
+        }
+        // Keep the orbit target co-located with the predicted player for recenter/autosave/audio.
+        goalTarget.set(p.x, p.y + 1.2, p.z);
+        target.copy(goalTarget);
+        panDirty = true;
+        lastPanInputAt = performance.now();
+      }
+
       // Camera panning via the rebindable panForward/panBackward/panLeft/panRight keybindings
-      if (frameStore.wasdPan && pressedKeys.size > 0) {
+      if (controlRef.mode === 'off' && frameStore.wasdPan && pressedKeys.size > 0) {
         const kb = frameStore.keybindings;
         const forwardKey = kb.panForward ? kb.panForward.toLowerCase() : '';
         const backwardKey = kb.panBackward ? kb.panBackward.toLowerCase() : '';
@@ -2636,11 +3340,98 @@ export function WorldCanvas() {
       }
 
       const damp = 0.24;
-      target.lerp(goalTarget, damp);
-      spherical.radius += (goalSpherical.radius - spherical.radius) * damp;
-      spherical.theta += (goalSpherical.theta - spherical.theta) * damp;
-      spherical.phi += (goalSpherical.phi - spherical.phi) * damp;
-      updateCamera(false);
+      if (controlRef.mode === 'firstPerson') {
+        const p = controlRef.pred;
+        const eye = p.sneaking ? PLAYER_SNEAK_EYE_HEIGHT : PLAYER_EYE_HEIGHT;
+        const yawRad = (p.yaw * Math.PI) / 180;
+        const pitchRad = (p.pitch * Math.PI) / 180;
+        const cp = Math.cos(pitchRad);
+        camera.position.set(p.x, p.y + eye, p.z);
+        camera.lookAt(
+          p.x - Math.sin(yawRad) * cp,
+          p.y + eye - Math.sin(pitchRad),
+          p.z + Math.cos(yawRad) * cp,
+        );
+        camera.updateMatrixWorld();
+        target.set(p.x, p.y + 1.2, p.z);
+      } else {
+        target.lerp(goalTarget, damp);
+        spherical.radius += (goalSpherical.radius - spherical.radius) * damp;
+        spherical.theta += (goalSpherical.theta - spherical.theta) * damp;
+        spherical.phi += (goalSpherical.phi - spherical.phi) * damp;
+        updateCamera(false);
+      }
+      if (controlRef.mode === 'firstPerson' && document.pointerLockElement === dom) {
+        const aimNow = performance.now();
+        if (aimNow - controlRef.lastAimUpdate >= 50) {
+          controlRef.lastAimUpdate = aimNow;
+          updateFirstPersonAim();
+        }
+      }
+
+      // Local view autosave (goal pose is what the user is steering toward, including FOV).
+      // Never overwrite the saved free-camera view while first-person gameplay owns the camera.
+      const viewNow = performance.now();
+      if (controlRef.mode !== 'firstPerson' && viewNow - lastViewSaveTs > 650) {
+        lastViewSaveTs = viewNow;
+        const stNow = useGameStore.getState();
+        if (stNow.enteredWorld) {
+        const view: Omit<CameraViewState, 'updatedAt'> = {
+          x: goalTarget.x,
+          y: goalTarget.y,
+          z: goalTarget.z,
+          radius: goalSpherical.radius,
+          theta: goalSpherical.theta,
+          phi: goalSpherical.phi,
+          fov: camera.fov,
+          ...(stNow.world?.dimension ? { dimension: stNow.world.dimension } : {}),
+        };
+        const scope = stNow.activeServer || gatewayClient.getServer();
+        const key = `${scope}|${view.x.toFixed(2)},${view.y.toFixed(2)},${view.z.toFixed(2)},${view.radius.toFixed(2)},${view.theta.toFixed(3)},${view.phi.toFixed(3)},${view.fov.toFixed(1)},${view.dimension ?? ''}`;
+        if (key !== lastViewSaveKey) {
+          lastViewSaveKey = key;
+          const saved = saveLocalCameraView(scope, view);
+          if (saved) useGameStore.setState({ cameraView: saved });
+        }
+        }
+      }
+
+      // Live camera pose for the minimap (throttled ~10 Hz, only when the pose actually changes).
+      if (viewNow - lastLiveCamTs > 90) {
+        lastLiveCamTs = viewNow;
+        const stLive = useGameStore.getState();
+        if (stLive.enteredWorld) {
+          let cam: LiveCameraState;
+          if (controlRef.mode === 'firstPerson') {
+            const p = controlRef.pred;
+            const yawRad = (p.yaw * Math.PI) / 180;
+            cam = {
+              x: p.x,
+              y: p.y + 1.62,
+              z: p.z,
+              dirX: -Math.sin(yawRad),
+              dirZ: Math.cos(yawRad),
+              mode: 'firstPerson',
+              ...(stLive.world?.dimension ? { dimension: stLive.world.dimension } : {}),
+            };
+          } else {
+            cam = {
+              x: goalTarget.x,
+              y: goalTarget.y,
+              z: goalTarget.z,
+              dirX: -Math.sin(goalSpherical.theta),
+              dirZ: -Math.cos(goalSpherical.theta),
+              mode: 'orbit',
+              ...(stLive.world?.dimension ? { dimension: stLive.world.dimension } : {}),
+            };
+          }
+          const liveKey = `${cam.x.toFixed(2)},${cam.z.toFixed(2)},${cam.dirX.toFixed(3)},${cam.dirZ.toFixed(3)},${cam.mode},${cam.dimension ?? ''}`;
+          if (liveKey !== lastLiveCamKey) {
+            lastLiveCamKey = liveKey;
+            stLive.setLiveCamera(cam);
+          }
+        }
+      }
 
       // Pan the loaded world snapshot along with the camera: once the target drifts past the
       // threshold, fetch a snapshot centered on it. Debounced 350ms after the last pan input, or
@@ -2653,12 +3444,19 @@ export function WorldCanvas() {
         lastSeenCenterKey = centerKey;
         panDirty = false;
       }
-      if (panDirty && frameStore.world && frameStore.connected && !frameStore.loading && frameStore.enteredWorld && !recenterInFlight) {
+      const rwCheck = frameStore.world;
+      const outOfSnapshot = rwCheck
+        ? goalTarget.x < rwCheck.origin.x + 2 ||
+          goalTarget.x > rwCheck.origin.x + rwCheck.size[0] - 2 ||
+          goalTarget.z < rwCheck.origin.z + 2 ||
+          goalTarget.z > rwCheck.origin.z + rwCheck.size[2] - 2
+        : false;
+      if ((panDirty || outOfSnapshot) && frameStore.world && frameStore.connected && !frameStore.loading && frameStore.enteredWorld && !recenterInFlight) {
         const rw = frameStore.world;
         const wc = frameStore.worldCenter;
         const centerMismatch = Boolean(wc?.dimension && wc.dimension !== rw.dimension);
         const nowMs = performance.now();
-        if (!centerMismatch && nowMs >= recenterFailBackoffUntil) {
+        if ((!centerMismatch || outOfSnapshot) && nowMs >= recenterFailBackoffUntil) {
           const cx = wc ? wc.x : rw.origin.x + rw.size[0] / 2;
           const cz = wc ? wc.z : rw.origin.z + rw.size[2] / 2;
           const radius = frameStore.worldRadius;
@@ -2666,17 +3464,17 @@ export function WorldCanvas() {
           const threshold = Math.min(Math.max(24, radius * 0.4), Math.max(8, radius - 4));
           const dx = goalTarget.x - cx;
           const dz = goalTarget.z - cz;
-          if (dx * dx + dz * dz >= threshold * threshold) {
+          if (outOfSnapshot || dx * dx + dz * dz >= threshold * threshold) {
             const idleMs = nowMs - lastPanInputAt;
             const sinceAttemptMs = nowMs - lastRecenterAttemptAt;
-            if (idleMs >= 350 || sinceAttemptMs >= 1200) {
+            if (outOfSnapshot || idleMs >= 350 || sinceAttemptMs >= 1200) {
               const reqX = Math.floor(goalTarget.x);
               const reqZ = Math.floor(goalTarget.z);
               const beforeVersion = frameStore.worldVersion;
               lastRecenterAttemptAt = nowMs;
               recenterInFlight = true;
               void frameStore
-                .recenterWorld(reqX, reqZ, rw.dimension)
+                .recenterWorld(reqX, reqZ, wc?.dimension ?? rw.dimension)
                 .then(() => {
                   const after = useGameStore.getState();
                   const succeeded =
@@ -2753,6 +3551,9 @@ export function WorldCanvas() {
         for (const ins of state.inscriberInstances.values()) {
           ins.tick(animStep);
         }
+        for (const mm of state.mekMachineInstances.values()) {
+          mm.tick(animStep);
+        }
       }
 
       // Throttled camera sync (tamed further in direct cross-province mode to lower PPS)
@@ -2761,11 +3562,11 @@ export function WorldCanvas() {
       const minInterval = isDirect ? 500 : 220;
       const moveThresh = isDirect ? 0.16 : 0.04;
       const yawThresh = isDirect ? 10 : 6;
-      if (canSyncCam && t - lastCamSyncTs > minInterval && useGameStore.getState().connected) {
+      if (canSyncCam && controlRef.mode !== 'firstPerson' && t - lastCamSyncTs > minInterval && useGameStore.getState().connected) {
         const yawDeg = (-goalSpherical.theta * 180) / Math.PI;
         const pitchDeg = ((goalSpherical.phi - Math.PI * 0.5) * 180) / Math.PI;
-        const moved = lastCamSyncPos.distanceToSquared(target);
-        const turned = Math.abs(yawDeg - lastCamSyncYaw);
+        const moved = Number.isFinite(lastCamSyncPos.x) ? lastCamSyncPos.distanceToSquared(target) : Infinity;
+        const turned = Number.isFinite(lastCamSyncYaw) ? Math.abs(yawDeg - lastCamSyncYaw) : Infinity;
         if (moved > moveThresh || turned > yawThresh) {
           lastCamSyncTs = t;
           lastCamSyncPos.copy(target);
@@ -2778,23 +3579,55 @@ export function WorldCanvas() {
               z: Math.round(target.z * 100) / 100,
               yaw: Math.round(yawDeg * 10) / 10,
               pitch: Math.round(pitchDeg * 10) / 10,
+              radius: Math.round(goalSpherical.radius * 100) / 100,
+              fov: Math.round(camera.fov * 10) / 10,
               ...(dim ? { dimension: dim } : {}),
             })
             .catch(() => {});
         }
       }
 
-      // Feed the audio listener with the camera pose so positional SFX pan left/right across stereo channels.
+      // Feed the audio listener with the camera pose (right + forward vectors) so positional SFX
+      // pan left/right and damp behind-the-head frequencies accurately in both orbit and first-person.
       {
         const m = camera.matrixWorld.elements;
         soundManager.setListener(
           { x: camera.position.x, y: camera.position.y, z: camera.position.z },
           { x: m[0], z: m[2] },
+          { x: -m[8], z: -m[10] },
         );
+        if (t - lastAmbientSyncTs >= 250) {
+          lastAmbientSyncTs = t;
+          if (frameStore.enteredWorld && !document.hidden) {
+            const isFp = controlRef.mode === 'firstPerson';
+            const focusPos = isFp
+              ? { x: camera.position.x, y: camera.position.y, z: camera.position.z }
+              : { x: target.x, y: target.y, z: target.z };
+            const maxDist = isFp ? 18 : 26;
+            const zoomGain = isFp
+              ? 1
+              : Math.max(0.25, Math.min(1, 36 / Math.max(12, spherical.radius)));
+            const loops = selectNearestAmbientLoops(
+              machineSoundSourcesRef.current,
+              focusPos,
+              4,
+              maxDist,
+              zoomGain,
+            );
+            soundManager.syncAmbientLoops(loops);
+          } else {
+            soundManager.syncAmbientLoops([]);
+          }
+        }
       }
       renderer.render(scene, camera);
     };
+    let lastAmbientSyncTs = 0;
     let lastCamSyncTs = 0;
+    let lastViewSaveTs = 0;
+    let lastViewSaveKey = '';
+    let lastLiveCamTs = 0;
+    let lastLiveCamKey = '';
     const lastCamSyncPos = new THREE.Vector3(NaN, NaN, NaN);
     let lastCamSyncYaw = NaN;
     raf = requestAnimationFrame(renderLoop);
@@ -2812,8 +3645,14 @@ export function WorldCanvas() {
       window.removeEventListener('blur', onWindowBlur);
       window.removeEventListener('focus', onWindowFocus);
       document.removeEventListener('visibilitychange', onVisibilityChange);
+      cancelRightHold();
+      ghostPreview.dispose();
+      soundManager.stopAllAmbientLoops();
       dom.removeEventListener('wheel', onWheel);
       dom.removeEventListener('contextmenu', onContext);
+      document.removeEventListener('pointerlockchange', onPointerLockChange);
+      document.removeEventListener('pointerlockerror', onPointerLockError);
+      offPlayerMoved();
       if (touchUiEnabled) {
         dom.removeEventListener('pointerdown', onTouchPointerDown);
         window.removeEventListener('pointermove', onTouchPointerMove);
@@ -2848,6 +3687,10 @@ export function WorldCanvas() {
         cb.dispose();
       }
       state.cableBusInstances.clear();
+      for (const mm of state.mekMachineInstances.values()) {
+        mm.dispose();
+      }
+      state.mekMachineInstances.clear();
       for (const inst of state.mobInstances.values()) {
         inst.dispose();
       }
@@ -2884,24 +3727,97 @@ export function WorldCanvas() {
     ctx.target.set(cameraTargetRequest.x + 0.5, cameraTargetRequest.y + 0.5, cameraTargetRequest.z + 0.5);
   }, [cameraTargetRequest]);
 
-  // Update standing Spectator body marker for logged-in account
+  // Restore a saved camera view (local snapshot or server fallback) directly without any teleport RPC.
+  useEffect(() => {
+    const ctx = sceneRef.current;
+    if (!ctx || !cameraViewRequest) return;
+    const v = cameraViewRequest.view;
+    ctx.target.set(v.x, v.y, v.z);
+    ctx.spherical.radius = v.radius;
+    ctx.spherical.theta = v.theta;
+    ctx.spherical.phi = v.phi;
+    ctx.camera.fov = v.fov;
+    ctx.camera.updateProjectionMatrix();
+    ctx.updateCamera(true);
+    const st = useGameStore.getState();
+    if (st.cameraFov !== v.fov) st.setCameraFov(v.fov);
+  }, [cameraViewRequest]);
+
   useEffect(() => {
     const ctx = sceneRef.current;
     if (!ctx) return;
-    if (player?.loggedIn) {
+    ctx.camera.fov = cameraFov;
+    ctx.camera.updateProjectionMatrix();
+  }, [cameraFov]);
+
+  // Persist the complete view locally so the next launch resumes here instead of teleporting to spawn.
+  useEffect(() => {
+    const flush = () => {
+      const ctx = sceneRef.current;
+      if (!ctx) return;
+      const st = useGameStore.getState();
+      if (!st.enteredWorld || st.playerControlMode === 'firstPerson') return;
+      const view: Omit<CameraViewState, 'updatedAt'> = {
+        x: ctx.target.x,
+        y: ctx.target.y,
+        z: ctx.target.z,
+        radius: ctx.spherical.radius,
+        theta: ctx.spherical.theta,
+        phi: ctx.spherical.phi,
+        fov: ctx.camera.fov,
+        ...(st.world?.dimension ? { dimension: st.world.dimension } : {}),
+      };
+      saveLocalCameraView(st.activeServer || gatewayClient.getServer(), view);
+    };
+    window.addEventListener('pagehide', flush);
+    return () => {
+      window.removeEventListener('pagehide', flush);
+      flush();
+    };
+  }, []);
+
+  // Update standing Spectator body marker for logged-in account (hidden while driving the avatar)
+  useEffect(() => {
+    const ctx = sceneRef.current;
+    if (!ctx) return;
+    if (player?.loggedIn && playerControlMode === 'off') {
       ctx.spectatorMarker.visible = true;
       ctx.spectatorMarker.position.set(player.position.x, player.position.y, player.position.z);
     } else {
       ctx.spectatorMarker.visible = false;
     }
-  }, [player?.loggedIn, player?.position.x, player?.position.y, player?.position.z]);
+  }, [player?.loggedIn, player?.position.x, player?.position.y, player?.position.z, playerControlMode]);
+
+  // Safety valve for the initial cold-start asset gate: if the asset CDN is unreachable or
+  // very slow, unblock fallback rendering after 6s instead of waiting indefinitely.
+  useEffect(() => {
+    if (!worldAssetsPending || assetGateTimedOut) return;
+    const timer = window.setTimeout(() => {
+      setAssetGateTimedOut(true);
+    }, 6000);
+    return () => window.clearTimeout(timer);
+  }, [worldAssetsPending, assetGateTimedOut]);
 
   // World block meshes: rebuilt incrementally (per 16x16 chunk) only when block content or
   // mesh-relevant assets actually change. Block-entity-only world replacements (e.g. useBlock on a
   // door/chest) keep the same `blocks` reference and skip geometry work entirely.
   useEffect(() => {
     const ctx = sceneRef.current;
-    if (!ctx || !world) return;
+    if (!ctx || !world) {
+      setWorldAssetsPending(false);
+      return;
+    }
+    // Cold-start first-frame gate: before the very first mesh is built, wait for core world
+    // assets (atlas + blockFaces + gecko/obj manifests + initial palette model shards) to settle
+    // so we bake the accurate world in ONE pass instead of flashing wrong fallback cubes.
+    if (!ctx.worldMeshMeta && !assetGateTimedOut) {
+      const paletteIds = world.palette.map((p) => p.id);
+      if (!clientAssets.isWorldRenderReady(paletteIds)) {
+        setWorldAssetsPending(true);
+        return;
+      }
+    }
+    setWorldAssetsPending(false);
     const result = syncWorldBlockMeshes(ctx, world);
     // Only the very first full build centers the camera; recentered snapshots never move the target.
     if (result.centroid && !centeredRef.current) {
@@ -2909,84 +3825,40 @@ export function WorldCanvas() {
       ctx.target.copy(result.centroid);
       ctx.updateCamera();
     }
-  }, [world, assetVersion]);
+  }, [world, assetVersion, assetGateTimedOut]);
+
+  // Keep cached active machine sound index in sync with world updates & trigger stroke one-shots
+  useEffect(() => {
+    const ctx = sceneRef.current;
+    if (!world) {
+      machineSoundSourcesRef.current = [];
+      machineOneShotStateRef.current.clear();
+      return;
+    }
+    machineSoundSourcesRef.current = scanActiveMachineSounds(world);
+    if (ctx && useGameStore.getState().enteredWorld) {
+      const isFp = useGameStore.getState().playerControlMode === 'firstPerson';
+      const pos = isFp ? ctx.camera.position : ctx.target;
+      detectMachineOneShotEvents(
+        machineOneShotStateRef.current,
+        world,
+        { x: pos.x, y: pos.y, z: pos.z },
+        isFp ? 20 : 28,
+      );
+    }
+  }, [world, worldVersion]);
 
   // Sync animated/3D block-entity instances (GeckoLib, Create kinetic/OBJ, AE2 inscriber/cables).
   // Kept separate from the block-mesh effect so block-entity-only updates never trigger remeshing.
   useEffect(() => {
     const ctx = sceneRef.current;
-    if (!ctx || !world) return;
+    if (!ctx || !world || !ctx.worldMeshMeta) return;
 
-    // Sync GeckoLib 3D animated block instances (Oritech, etc.) without resetting unchanged animations
+    // Sync animated/3D block-entity instances (GeckoLib, Create kinetic/OBJ, AE2 inscriber/cables, Mekanism BERs)
+    // in a SINGLE pass over world.blocks using a palette bitmask (avoids 5x full 3D array scans per delta).
     const [sx, sy, sz] = world.size;
     const { origin, palette, blocks, blockEntities } = world;
-    const geckoPaletteFlags = palette.map((st) => clientAssets.hasGeckoModel(st.id));
-    const hasAnyGeckoInPalette = geckoPaletteFlags.some(Boolean);
-    const activeGeckoKeys = new Set<string>();
 
-    if (hasAnyGeckoInPalette) {
-      for (let ly = 0; ly < sy; ly++) {
-        const wy = origin.y + ly;
-        const yOff = sz * ly;
-        for (let lz = 0; lz < sz; lz++) {
-          const wz = origin.z + lz;
-          const rowOff = sx * (lz + yOff);
-          for (let lx = 0; lx < sx; lx++) {
-            const pIdx = blocks[lx + rowOff];
-            if (pIdx === 0 || !geckoPaletteFlags[pIdx]) continue;
-            const st = palette[pIdx];
-            const wx = origin.x + lx;
-            const key = `${wx},${wy},${wz}`;
-            activeGeckoKeys.add(key);
-            const be = blockEntities?.[key];
-
-            const existing = ctx.geckoInstances.get(key);
-            if (existing && existing.blockId === st.id) {
-              existing.instance?.setState(st.props, be?.extra);
-              continue;
-            }
-            if (existing) {
-              existing.disposed = true;
-              if (existing.instance) {
-                ctx.geckoGroup.remove(existing.instance.root);
-                existing.instance.dispose();
-              }
-              ctx.geckoInstances.delete(key);
-            }
-
-            const slot: { blockId: string; instance: GeckoBlockInstance | null; disposed: boolean } = {
-              blockId: st.id,
-              instance: null,
-              disposed: false,
-            };
-            ctx.geckoInstances.set(key, slot);
-            const propsSnap = st.props;
-            const extraSnap = be?.extra;
-            void clientAssets.loadGeckoBundle(st.id).then((bundle) => {
-              if (!bundle || slot.disposed || ctx.geckoInstances.get(key) !== slot) return;
-              const inst = new GeckoBlockInstance(bundle);
-              inst.root.position.set(wx + 0.5, wy, wz + 0.5);
-              inst.setState(propsSnap, extraSnap);
-              slot.instance = inst;
-              ctx.geckoGroup.add(inst.root);
-            });
-          }
-        }
-      }
-    }
-
-    for (const [key, entry] of ctx.geckoInstances) {
-      if (!activeGeckoKeys.has(key)) {
-        entry.disposed = true;
-        if (entry.instance) {
-          ctx.geckoGroup.remove(entry.instance.root);
-          entry.instance.dispose();
-        }
-        ctx.geckoInstances.delete(key);
-      }
-    }
-
-    // Sync Create kinetic rotating blocks & OBJ block meshes with shared atlas material
     if (ctx.atlasTexture) {
       if (!ctx.kineticMaterial) {
         ctx.kineticMaterial = new THREE.MeshBasicMaterial({
@@ -3005,13 +3877,39 @@ export function WorldCanvas() {
         ctx.kineticMaterial.needsUpdate = true;
       }
     }
-    const kineticPaletteFlags = palette.map(
-      (st) => isCreateKineticBlock(st.id) || isCreateKineticOverlayBlock(st.id) || clientAssets.hasObjModel(st.id),
-    );
-    const hasAnyKinetic = kineticPaletteFlags.some(Boolean);
-    const activeKineticKeys = new Set<string>();
 
-    if (hasAnyKinetic && ctx.kineticMaterial) {
+    const DYN_GECKO = 1;
+    const DYN_KINETIC = 2;
+    const DYN_INSCRIBER = 4;
+    const DYN_CABLE_BUS = 8;
+    const DYN_MEK_WIND = 16;
+    const DYN_MEK_ROTOR = 32;
+
+    const dynMask = new Uint8Array(palette.length);
+    let anyDyn = 0;
+    for (let i = 1; i < palette.length; i++) {
+      const id = palette[i]?.id;
+      if (!id) continue;
+      let m = 0;
+      if (clientAssets.hasGeckoModel(id)) m |= DYN_GECKO;
+      if (ctx.kineticMaterial && (isCreateKineticBlock(id) || isCreateKineticOverlayBlock(id) || clientAssets.hasObjModel(id))) {
+        m |= DYN_KINETIC;
+      }
+      if (id === 'ae2:inscriber') m |= DYN_INSCRIBER;
+      else if (id === 'ae2:cable_bus') m |= DYN_CABLE_BUS;
+      else if (id === 'mekanismgenerators:wind_generator') m |= DYN_MEK_WIND;
+      else if (id === 'mekanismgenerators:turbine_rotor') m |= DYN_MEK_ROTOR;
+      dynMask[i] = m;
+      anyDyn |= m;
+    }
+
+    const activeGeckoKeys = new Set<string>();
+    const activeKineticKeys = new Set<string>();
+    const activeInscriberKeys = new Set<string>();
+    const activeCableKeys = new Set<string>();
+    const activeMekKeys = new Set<string>();
+
+    if (anyDyn !== 0) {
       const kMat = ctx.kineticMaterial;
       const atlasIdx = clientAssets.blockAtlas;
       for (let ly = 0; ly < sy; ly++) {
@@ -3022,77 +3920,170 @@ export function WorldCanvas() {
           const rowOff = sx * (lz + yOff);
           for (let lx = 0; lx < sx; lx++) {
             const pIdx = blocks[lx + rowOff];
-            if (pIdx === 0 || !kineticPaletteFlags[pIdx]) continue;
+            if (pIdx === 0) continue;
+            const mask = dynMask[pIdx];
+            if (mask === 0) continue;
             const st = palette[pIdx];
             const wx = origin.x + lx;
             const key = `${wx},${wy},${wz}`;
-            activeKineticKeys.add(key);
             const be = blockEntities?.[key];
-            const overlayBlock = isCreateKineticOverlayBlock(st.id);
-            // Overlay instances bake their rotating parts from blockstate props (axis, facing,
-            // top/bottom shaft, belt slope…), so rebuild when any of them change.
-            const axisSig = overlayBlock
-              ? `ov|${st.props?.axis ?? st.props?.facing ?? 'y'}|${JSON.stringify(st.props ?? {})}`
-              : String(be?.extra?.createAxis ?? st.props?.axis ?? st.props?.facing ?? 'y');
 
-            const existing = ctx.kineticInstances.get(key);
-            if (existing && existing.blockId === st.id && existing.axisSig === axisSig) {
-              existing.instance?.setState(st.props, be?.extra);
-              continue;
-            }
-            if (existing) {
-              existing.disposed = true;
-              if (existing.instance) {
-                ctx.kineticGroup.remove(existing.instance.mesh);
-                existing.instance.dispose();
-              }
-              ctx.kineticInstances.delete(key);
-            }
-
-            const slot: { blockId: string; axisSig: string; instance: CreateKineticInstance | null; disposed: boolean } = {
-              blockId: st.id,
-              axisSig,
-              instance: null,
-              disposed: false,
-            };
-            ctx.kineticInstances.set(key, slot);
-
-            const propsSnap = st.props;
-            const extraSnap = be?.extra;
-            if (clientAssets.hasObjModel(st.id)) {
-              const axisNorm = (['x', 'y', 'z'].includes(axisSig)
-                ? axisSig
-                : axisSig === 'east' || axisSig === 'west'
-                  ? 'x'
-                  : axisSig === 'north' || axisSig === 'south'
-                    ? 'z'
-                    : 'y') as 'x' | 'y' | 'z';
-              void clientAssets.loadObjMesh(st.id).then((objData) => {
-                if (!objData || slot.disposed || ctx.kineticInstances.get(key) !== slot) return;
-                const geom = isCreateKineticBlock(st.id)
-                  ? buildObjKineticGeometry(objData, axisNorm, clientAssets.blockAtlas)
-                  : buildStaticObjGeometry(objData, propsSnap, clientAssets.blockAtlas);
-                if (!geom) return;
-                const inst = new CreateKineticInstance(st.id, geom, kMat, wx, wy, wz, propsSnap, extraSnap);
-                slot.instance = inst;
-                ctx.kineticGroup.add(inst.mesh);
-              });
-            } else if (overlayBlock) {
-              // Static casing is already meshed by VoxelMesher; add Flywheel-style rotating parts.
-              const inst = new CreateKineticInstance(st.id, null, kMat, wx, wy, wz, propsSnap, extraSnap, atlasIdx);
-              if (inst.isUsable()) {
-                slot.instance = inst;
-                ctx.kineticGroup.add(inst.mesh);
+            if ((mask & DYN_GECKO) !== 0) {
+              activeGeckoKeys.add(key);
+              const existing = ctx.geckoInstances.get(key);
+              if (existing && existing.blockId === st.id) {
+                existing.instance?.setState(st.props, be?.extra);
               } else {
-                // Overlay not buildable yet (e.g. atlas image still loading) — retry on next sync.
-                ctx.kineticInstances.delete(key);
+                if (existing) {
+                  existing.disposed = true;
+                  if (existing.instance) {
+                    ctx.geckoGroup.remove(existing.instance.root);
+                    existing.instance.dispose();
+                  }
+                  ctx.geckoInstances.delete(key);
+                }
+                const slot: { blockId: string; instance: GeckoBlockInstance | null; disposed: boolean } = {
+                  blockId: st.id,
+                  instance: null,
+                  disposed: false,
+                };
+                ctx.geckoInstances.set(key, slot);
+                const propsSnap = st.props;
+                const extraSnap = be?.extra;
+                void clientAssets.loadGeckoBundle(st.id).then((bundle) => {
+                  if (!bundle || slot.disposed || ctx.geckoInstances.get(key) !== slot) return;
+                  const inst = new GeckoBlockInstance(bundle);
+                  inst.root.position.set(wx + 0.5, wy, wz + 0.5);
+                  inst.setState(propsSnap, extraSnap);
+                  slot.instance = inst;
+                  ctx.geckoGroup.add(inst.root);
+                });
               }
-            } else {
-              const geom = buildElementKineticGeometry(st.id, propsSnap, atlasIdx);
-              if (geom) {
-                const inst = new CreateKineticInstance(st.id, geom, kMat, wx, wy, wz, propsSnap, extraSnap);
-                slot.instance = inst;
-                ctx.kineticGroup.add(inst.mesh);
+            }
+
+            if ((mask & DYN_KINETIC) !== 0 && kMat) {
+              activeKineticKeys.add(key);
+              const overlayBlock = isCreateKineticOverlayBlock(st.id);
+              const axisSig = overlayBlock
+                ? `ov|${st.props?.axis ?? st.props?.facing ?? 'y'}|${JSON.stringify(st.props ?? {})}`
+                : String(be?.extra?.createAxis ?? st.props?.axis ?? st.props?.facing ?? 'y');
+              const existing = ctx.kineticInstances.get(key);
+              if (existing && existing.blockId === st.id && existing.axisSig === axisSig) {
+                existing.instance?.setState(st.props, be?.extra);
+              } else {
+                if (existing) {
+                  existing.disposed = true;
+                  if (existing.instance) {
+                    ctx.kineticGroup.remove(existing.instance.mesh);
+                    existing.instance.dispose();
+                  }
+                  ctx.kineticInstances.delete(key);
+                }
+                const slot: { blockId: string; axisSig: string; instance: CreateKineticInstance | null; disposed: boolean } = {
+                  blockId: st.id,
+                  axisSig,
+                  instance: null,
+                  disposed: false,
+                };
+                ctx.kineticInstances.set(key, slot);
+                const propsSnap = st.props;
+                const extraSnap = be?.extra;
+                if (clientAssets.hasObjModel(st.id)) {
+                  const axisNorm = (['x', 'y', 'z'].includes(axisSig)
+                    ? axisSig
+                    : axisSig === 'east' || axisSig === 'west'
+                      ? 'x'
+                      : axisSig === 'north' || axisSig === 'south'
+                        ? 'z'
+                        : 'y') as 'x' | 'y' | 'z';
+                  void clientAssets.loadObjMesh(st.id).then((objData) => {
+                    if (!objData || slot.disposed || ctx.kineticInstances.get(key) !== slot) return;
+                    const geom = isCreateKineticBlock(st.id)
+                      ? buildObjKineticGeometry(objData, axisNorm, clientAssets.blockAtlas)
+                      : buildStaticObjGeometry(objData, propsSnap, clientAssets.blockAtlas);
+                    if (!geom) return;
+                    const inst = new CreateKineticInstance(st.id, geom, kMat, wx, wy, wz, propsSnap, extraSnap);
+                    slot.instance = inst;
+                    ctx.kineticGroup.add(inst.mesh);
+                  });
+                } else if (overlayBlock) {
+                  const inst = new CreateKineticInstance(st.id, null, kMat, wx, wy, wz, propsSnap, extraSnap, atlasIdx);
+                  if (inst.isUsable()) {
+                    slot.instance = inst;
+                    ctx.kineticGroup.add(inst.mesh);
+                  } else {
+                    ctx.kineticInstances.delete(key);
+                  }
+                } else {
+                  const geom = buildElementKineticGeometry(st.id, propsSnap, atlasIdx);
+                  if (geom) {
+                    const inst = new CreateKineticInstance(st.id, geom, kMat, wx, wy, wz, propsSnap, extraSnap);
+                    slot.instance = inst;
+                    ctx.kineticGroup.add(inst.mesh);
+                  }
+                }
+              }
+            }
+
+            if ((mask & DYN_INSCRIBER) !== 0) {
+              activeInscriberKeys.add(key);
+              const existing = ctx.inscriberInstances.get(key);
+              if (existing) {
+                existing.updateExtra(be?.extra as any);
+              } else {
+                const inst = new Ae2InscriberInstance(wx, wy, wz, be?.extra as any);
+                ctx.inscriberInstances.set(key, inst);
+                ctx.inscriberGroup.add(inst.group);
+              }
+            }
+
+            if ((mask & DYN_CABLE_BUS) !== 0) {
+              activeCableKeys.add(key);
+              const cbData = be?.extra?.cableBus as CableBusExtraData | undefined;
+              const existing = ctx.cableBusInstances.get(key);
+              if (existing) {
+                existing.updateExtra(cbData, ctx.atlasTexture);
+              } else {
+                const inst = new Ae2CableBusInstance(wx, wy, wz, cbData, ctx.atlasTexture);
+                ctx.cableBusInstances.set(key, inst);
+                ctx.cableBusGroup.add(inst.group);
+              }
+            }
+
+            if ((mask & DYN_MEK_WIND) !== 0) {
+              activeMekKeys.add(key);
+              const windData = be?.extra?.mekWind as MekWindExtraData | undefined;
+              const facing = st.props?.facing;
+              const existing = ctx.mekMachineInstances.get(key);
+              if (existing instanceof MekanismWindGeneratorInstance) {
+                existing.update(facing, windData);
+              } else {
+                if (existing) {
+                  ctx.mekMachineGroup.remove(existing.group);
+                  existing.dispose();
+                }
+                const inst = new MekanismWindGeneratorInstance(
+                  wx, wy, wz, facing, windData, ctx.atlasTexture, atlasIdx,
+                );
+                ctx.mekMachineInstances.set(key, inst);
+                ctx.mekMachineGroup.add(inst.group);
+              }
+            } else if ((mask & DYN_MEK_ROTOR) !== 0) {
+              activeMekKeys.add(key);
+              const rotorData = be?.extra?.mekTurbine as MekTurbineExtraData | undefined;
+              const existing = ctx.mekMachineInstances.get(key);
+              if (existing instanceof MekanismTurbineRotorInstance) {
+                existing.update(rotorData);
+              } else {
+                if (existing) {
+                  ctx.mekMachineGroup.remove(existing.group);
+                  existing.dispose();
+                }
+                const inst = new MekanismTurbineRotorInstance(
+                  wx, wy, wz, rotorData, ctx.atlasTexture, atlasIdx,
+                );
+                ctx.mekMachineInstances.set(key, inst);
+                ctx.mekMachineGroup.add(inst.group);
               }
             }
           }
@@ -3100,6 +4091,16 @@ export function WorldCanvas() {
       }
     }
 
+    for (const [key, entry] of ctx.geckoInstances) {
+      if (!activeGeckoKeys.has(key)) {
+        entry.disposed = true;
+        if (entry.instance) {
+          ctx.geckoGroup.remove(entry.instance.root);
+          entry.instance.dispose();
+        }
+        ctx.geckoInstances.delete(key);
+      }
+    }
     for (const [key, entry] of ctx.kineticInstances) {
       if (!activeKineticKeys.has(key)) {
         entry.disposed = true;
@@ -3110,72 +4111,11 @@ export function WorldCanvas() {
         ctx.kineticInstances.delete(key);
       }
     }
-
-    // Sync animated AE2 Inscriber 3D press plates & floating slot items
-    const activeInscriberKeys = new Set<string>();
-    const inscriberPaletteFlags = palette.map((st) => st.id === 'ae2:inscriber');
-    if (inscriberPaletteFlags.some(Boolean)) {
-      for (let ly = 0; ly < sy; ly++) {
-        const wy = origin.y + ly;
-        const yOff = ly * sz * sx;
-        for (let lz = 0; lz < sz; lz++) {
-          const wz = origin.z + lz;
-          const rowOff = yOff + lz * sx;
-          for (let lx = 0; lx < sx; lx++) {
-            const pIdx = blocks[lx + rowOff];
-            if (pIdx === 0 || !inscriberPaletteFlags[pIdx]) continue;
-            const wx = origin.x + lx;
-            const key = `${wx},${wy},${wz}`;
-            activeInscriberKeys.add(key);
-            const be = blockEntities?.[key];
-            const existing = ctx.inscriberInstances.get(key);
-            if (existing) {
-              existing.updateExtra(be?.extra as any);
-            } else {
-              const inst = new Ae2InscriberInstance(wx, wy, wz, be?.extra as any);
-              ctx.inscriberInstances.set(key, inst);
-              ctx.inscriberGroup.add(inst.group);
-            }
-          }
-        }
-      }
-    }
     for (const [key, inst] of ctx.inscriberInstances) {
       if (!activeInscriberKeys.has(key)) {
         ctx.inscriberGroup.remove(inst.group);
         inst.dispose();
         ctx.inscriberInstances.delete(key);
-      }
-    }
-
-    // Sync AE2 multipart cable_bus (cables + attached terminals / providers / buses)
-    const activeCableKeys = new Set<string>();
-    const cableBusPaletteFlags = palette.map((st) => st.id === 'ae2:cable_bus');
-    if (cableBusPaletteFlags.some(Boolean)) {
-      for (let ly = 0; ly < sy; ly++) {
-        const wy = origin.y + ly;
-        const yOff = ly * sz * sx;
-        for (let lz = 0; lz < sz; lz++) {
-          const wz = origin.z + lz;
-          const rowOff = yOff + lz * sx;
-          for (let lx = 0; lx < sx; lx++) {
-            const pIdx = blocks[lx + rowOff];
-            if (pIdx === 0 || !cableBusPaletteFlags[pIdx]) continue;
-            const wx = origin.x + lx;
-            const key = `${wx},${wy},${wz}`;
-            activeCableKeys.add(key);
-            const be = blockEntities?.[key];
-            const cbData = be?.extra?.cableBus as CableBusExtraData | undefined;
-            const existing = ctx.cableBusInstances.get(key);
-            if (existing) {
-              existing.updateExtra(cbData);
-            } else {
-              const inst = new Ae2CableBusInstance(wx, wy, wz, cbData);
-              ctx.cableBusInstances.set(key, inst);
-              ctx.cableBusGroup.add(inst.group);
-            }
-          }
-        }
       }
     }
     for (const [key, inst] of ctx.cableBusInstances) {
@@ -3185,13 +4125,20 @@ export function WorldCanvas() {
         ctx.cableBusInstances.delete(key);
       }
     }
+    for (const [key, inst] of ctx.mekMachineInstances) {
+      if (!activeMekKeys.has(key)) {
+        ctx.mekMachineGroup.remove(inst.group);
+        inst.dispose();
+        ctx.mekMachineInstances.delete(key);
+      }
+    }
 
-  }, [world, worldVersion, assetVersion]);
+  }, [world, worldVersion, assetVersion, assetGateTimedOut]);
 
   // Rebuild floating held-item stacks & Create filter markers without remeshing the world
   useEffect(() => {
     const ctx = sceneRef.current;
-    if (!ctx || !world) return;
+    if (!ctx || !world || !ctx.worldMeshMeta) return;
 
     const [sx, sy, sz] = world.size;
     const { origin, palette, blocks, blockEntities } = world;
@@ -3282,7 +4229,7 @@ export function WorldCanvas() {
       sprite.position.set(px, by + spec.y, pz);
       ctx.filterMarkerGroup.add(sprite);
     }
-  }, [world, worldVersion, assetVersion, itemMap]);
+  }, [world, worldVersion, assetVersion, itemMap, assetGateTimedOut]);
 
   // Create kinetic speed label (goggles-style "128 RPM") for the hovered kinetic block
   useEffect(() => {
@@ -3336,6 +4283,17 @@ export function WorldCanvas() {
       }
     }
   }, [onlinePlayers, itemMap, assetVersion]);
+
+  // First-person gameplay hides the local player's own avatar so the camera never looks from inside it.
+  useEffect(() => {
+    const ctx = sceneRef.current;
+    if (!ctx) return;
+    const ownUuid = player?.loggedIn ? player.uuid : null;
+    for (const [uuid, inst] of ctx.playerAvatars.entries()) {
+      const isOwn = Boolean(ownUuid && uuid === ownUuid);
+      inst.group.visible = !(isOwn && playerControlMode === 'firstPerson');
+    }
+  }, [playerControlMode, player?.loggedIn, player?.uuid, onlinePlayers]);
 
   // Sync interactive 3D world mobs & show/hide visibility toggle
   useEffect(() => {
@@ -3545,26 +4503,36 @@ export function WorldCanvas() {
           </div>
         </div>
       )}
-      {createScrollHud && (() => {
-        const cur = createScrollHud.items[createScrollHud.activeIdx];
-        if (!cur) return null;
-        return uiRenderMode === 'vanilla' ? (
-          <CreateValueBoard
-            x={createScrollHud.x}
-            y={createScrollHud.y}
-            item={cur}
-            curVal={createScrollHud.curVal}
-          />
-        ) : (
-          <CreateScrollHud
-            x={createScrollHud.x}
-            y={createScrollHud.y}
-            item={cur}
-            curVal={createScrollHud.curVal}
-            vanilla={false}
-          />
-        );
-      })()}
+      <CreateScrollOverlayHost />
+      {worldAssetsPending && (
+        <div
+          style={{
+            position: 'absolute',
+            inset: 0,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            pointerEvents: 'none',
+            zIndex: 12,
+          }}
+        >
+          <div
+            style={{
+              padding: '10px 18px',
+              borderRadius: 10,
+              background: 'rgba(12, 18, 34, 0.88)',
+              border: '1px solid rgba(148, 163, 184, 0.28)',
+              boxShadow: '0 10px 28px rgba(0, 0, 0, 0.45)',
+              color: '#e2e8f0',
+              fontSize: 13,
+              fontWeight: 500,
+              letterSpacing: '0.02em',
+            }}
+          >
+            正在加载方块贴图与模型…
+          </div>
+        </div>
+      )}
       {facingHud && (
         <div className={`facing-hud${facingHudTouch ? ' touch' : ''}`}>
           {facingHudTouch ? (

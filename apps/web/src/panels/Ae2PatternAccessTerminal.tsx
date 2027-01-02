@@ -23,6 +23,7 @@ export function Ae2PatternAccessTerminal() {
 
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<'all' | 'assembler' | 'machine' | 'free'>('all');
+  const [searchMode, setSearchMode] = useState<'all' | 'output' | 'input'>('all');
 
   useEffect(() => {
     if (!win.open) return;
@@ -106,11 +107,14 @@ export function Ae2PatternAccessTerminal() {
       if (filter === 'machine' && p.isAssembler) continue;
       if (filter === 'free' && p.emptySlots <= 0) continue;
       if (q) {
-        const gMatch = p.groupName.toLowerCase().includes(q) || p.iconId.toLowerCase().includes(q);
+        const gMatch = searchMode === 'all' && (p.groupName.toLowerCase().includes(q) || p.iconId.toLowerCase().includes(q));
         const slotMatch = p.slots.some((s) => {
-          const outId = s.item?.pattern?.primaryOutput;
-          if (!outId) return false;
-          return outId.toLowerCase().includes(q) || getLocalizedNameFromMap(outId, itemMap).toLowerCase().includes(q);
+          const pattern = s.item?.pattern;
+          if (!pattern) return false;
+          const matchesId = (id: string) => id.toLowerCase().includes(q) || getLocalizedNameFromMap(id, itemMap).toLowerCase().includes(q);
+          const outputMatch = searchMode !== 'input' && (pattern.outputs ?? []).some((o) => matchesId(o.id));
+          const inputMatch = searchMode !== 'output' && (pattern.inputs ?? []).some((i) => matchesId(i.id));
+          return outputMatch || inputMatch;
         });
         if (!gMatch && !slotMatch) continue;
       }
@@ -119,7 +123,7 @@ export function Ae2PatternAccessTerminal() {
       groups.set(p.groupName, list);
     }
     return Array.from(groups.entries());
-  }, [providers, filter, query, itemMap]);
+  }, [providers, filter, query, searchMode, itemMap]);
 
   if (!win.open || !player) return null;
 
@@ -146,10 +150,21 @@ export function Ae2PatternAccessTerminal() {
       <div className="ae-toolbar" style={{ marginBottom: 8 }}>
         <input
           className="text-input sm"
-          placeholder="搜索机器名称或样板产物..."
+          placeholder={searchMode === 'input' ? '按样板输入物品搜索...' : searchMode === 'output' ? '按样板产物搜索...' : '搜索机器名称、样板产物或输入...'}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
+        <div className="tab-row compact" title="搜索匹配范围">
+          {([['all', '全部'], ['output', '产物'], ['input', '输入']] as const).map(([mode, label]) => (
+            <button
+              key={mode}
+              className={`tab-btn ${searchMode === mode ? 'active' : ''}`}
+              onClick={() => setSearchMode(mode)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
         <div className="tab-row compact">
           {(
             [

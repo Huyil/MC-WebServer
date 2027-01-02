@@ -122,7 +122,8 @@ public class ChatBridgeService {
             boolean teleported = beforePos.distanceToSqr(afterPos) > 0.25 || !beforeDim.equals(afterDim);
 
             if (teleported) {
-                playerService.updateStandingPos(afterPos, afterDim);
+                // Explicit command teleport moves the real body anchor and brings the Web camera along.
+                playerService.onCommandTeleported(afterPos, afterDim);
                 playerService.restoreIdleSpectator(player);
                 JsonObject tpObj = new JsonObject();
                 tpObj.addProperty("x", afterPos.x);

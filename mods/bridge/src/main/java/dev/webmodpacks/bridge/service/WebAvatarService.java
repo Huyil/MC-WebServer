@@ -26,10 +26,16 @@ import net.minecraft.world.item.component.ResolvableProfile;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiConsumer;
@@ -56,6 +62,13 @@ public class WebAvatarService {
     private final Map<String, ArmorStand> avatars = new ConcurrentHashMap<>();
     private final Map<String, String> avatarDims = new ConcurrentHashMap<>();
     private final Map<String, String> avatarUuids = new ConcurrentHashMap<>();
+    /** Skin URL -> PNG data URL. Fetched server-side so WebGL textures work on static deployments without CORS. */
+    private final Map<String, String> skinDataCache = new ConcurrentHashMap<>();
+    private final Set<String> skinFetchInFlight = ConcurrentHashMap.newKeySet();
+    private final HttpClient skinHttpClient = HttpClient.newBuilder()
+        .connectTimeout(Duration.ofSeconds(5))
+        .followRedirects(HttpClient.Redirect.NORMAL)
+        .build();
     private BiConsumer<String, JsonElement> broadcaster;
     private String lastPlayersSig = "";
 
@@ -208,36 +221,21 @@ public class WebAvatarService {
         double x = params.has("x") ? params.get("x").getAsDouble() : 0.0;
         double y = params.has("y") ? params.get("y").getAsDouble() : 65.0;
         double z = params.has("z") ? params.get("z").getAsDouble() : 0.0;
-        float yaw = params.has("yaw") ? params.get("yaw").getAsFloat() : 0.0f;
-        float pitch = params.has("pitch") ? params.get("pitch").getAsFloat() : 0.0f;
         String dim = params.has("dimension") && !params.get("dimension").isJsonNull()
             ? params.get("dimension").getAsString() : null;
 
         ServerLevel level = resolveLevel(dim);
-        ServerPlayer webPlayer = playerService.resolvePlayer(level);
-        // The camera target IS the web player's position: keep the logical standing position in
-        // sync with the avatar so attacks, drops and entity queries use the real attacker spot.
+        // Logged-in Web players are real headless ServerPlayers (or the real client itself in proxy
+        // mode), so they are already visible to MC clients. Never spawn an extra ArmorStand duplicate.
+        cleanupSession(sessionId);
         playerService.updateStandingPos(new Vec3(x, y - 1.15, z), level.dimension().location().toString());
-        ArmorStand stand = ensureAvatar(sessionId, level, x, y, z, yaw);
-        if (stand != null) {
-            stand.moveTo(x, y - 1.15, z, yaw, pitch);
-            stand.setYHeadRot(yaw);
-            stand.setYBodyRot(yaw);
-            stand.setHeadPose(new Rotations(pitch, 0.0f, 0.0f));
-            stand.setRightArmPose(new Rotations(-35.0f + pitch * 0.45f, 0.0f, 0.0f));
-            applyHeldItem(stand, webPlayer);
-        }
         out.addProperty("ok", true);
+        out.addProperty("executionMode", playerService.getExecutionMode());
         return out;
     }
 
     public void refreshHeldItem() {
-        String sessionId = playerService.getSessionManager().currentSessionId();
-        ArmorStand stand = avatars.get(sessionId);
-        if (stand == null || stand.isRemoved()) return;
-        ServerLevel level = resolveLevel(avatarDims.get(sessionId));
-        ServerPlayer webPlayer = playerService.resolvePlayer(level);
-        applyHeldItem(stand, webPlayer);
+        // No holographic ArmorStand for logged-in players; the real player entity carries the held item.
     }
 
     public Vec3 getAvatarPosition(String sessionId) {
@@ -297,6 +295,43 @@ public class WebAvatarService {
         return null;
     }
 
+    /**
+     * Returns a cached data: URL for the skin PNG, or null while the asynchronous fetch is still
+     * running. The next pollOnlinePlayers() then includes skinData and triggers a broadcast.
+     */
+    private String resolveSkinData(String skinUrl) {
+        if (skinUrl == null || skinUrl.isBlank()) return null;
+        String cached = skinDataCache.get(skinUrl);
+        if (cached != null) return cached;
+        if (!skinUrl.startsWith("http://") && !skinUrl.startsWith("https://")) return null;
+        if (!skinFetchInFlight.add(skinUrl)) return null;
+        try {
+            HttpRequest req = HttpRequest.newBuilder(URI.create(skinUrl))
+                .timeout(Duration.ofSeconds(8))
+                .header("User-Agent", "MC-WebBridge/2.0 (skin texture fetch)")
+                .GET()
+                .build();
+            skinHttpClient.sendAsync(req, HttpResponse.BodyHandlers.ofByteArray()).whenComplete((resp, err) -> {
+                try {
+                    if (err != null || resp == null || resp.statusCode() / 100 != 2) return;
+                    byte[] body = resp.body();
+                    if (body == null || body.length == 0 || body.length > 1024 * 1024) return;
+                    String ct = resp.headers().firstValue("content-type").orElse("image/png");
+                    if (!ct.toLowerCase().startsWith("image/")) ct = "image/png";
+                    int semi = ct.indexOf(';');
+                    if (semi > 0) ct = ct.substring(0, semi).trim();
+                    skinDataCache.put(skinUrl, "data:" + ct + ";base64," + Base64.getEncoder().encodeToString(body));
+                } catch (Throwable ignored) {
+                } finally {
+                    skinFetchInFlight.remove(skinUrl);
+                }
+            });
+        } catch (Throwable t) {
+            skinFetchInFlight.remove(skinUrl);
+        }
+        return null;
+    }
+
     private static String itemIdOrNull(ItemStack stack) {
         if (stack == null || stack.isEmpty()) return null;
         return BuiltInRegistries.ITEM.getKey(stack.getItem()).toString();
@@ -323,6 +358,8 @@ public class WebAvatarService {
             if (skin != null) {
                 obj.addProperty("skinUrl", skin.url());
                 obj.addProperty("slim", skin.slim());
+                String skinData = resolveSkinData(skin.url());
+                if (skinData != null) obj.addProperty("skinData", skinData);
             }
 
             String held = itemIdOrNull(p.getMainHandItem());

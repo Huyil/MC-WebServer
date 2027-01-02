@@ -2,13 +2,18 @@ import * as THREE from 'three';
 import { appPath } from '../lib/base-url';
 import type { ItemDef, OnlinePlayerAvatar } from '@wmp/protocol';
 import { getBlockMaterial, getItemDropMaterial, isBlockDropItem } from './ProceduralTextures';
+import { applyBakedBoxShading } from './entityShading';
 
 const PX = 1 / 16; // 1 MC pixel = 1/16 block
 
 const skinTexCache = new Map<string, { tex: THREE.Texture | null; loading: boolean; listeners: Array<(t: THREE.Texture) => void> }>();
 
-function loadSkinTexture(skinUrl: string, onLoad: (tex: THREE.Texture) => void): void {
-  const existing = skinTexCache.get(skinUrl);
+/**
+ * Loads a 64x64 player skin. `src` is the preferred URL (bridge-provided data URL or gateway
+ * proxy); `fallbackSrc` is only tried when the proxy fails and must be CORS-readable for WebGL.
+ */
+function loadSkinTexture(cacheKey: string, src: string, fallbackSrc: string | null, onLoad: (tex: THREE.Texture) => void): void {
+  const existing = skinTexCache.get(cacheKey);
   if (existing) {
     if (existing.tex) onLoad(existing.tex);
     else if (existing.loading) existing.listeners.push(onLoad);
@@ -19,16 +24,18 @@ function loadSkinTexture(skinUrl: string, onLoad: (tex: THREE.Texture) => void):
     loading: true,
     listeners: [onLoad],
   };
-  skinTexCache.set(skinUrl, entry);
+  skinTexCache.set(cacheKey, entry);
 
   const img = new Image();
-  img.crossOrigin = 'anonymous';
+  const isDataUrl = src.startsWith('data:');
+  if (!isDataUrl) img.crossOrigin = 'anonymous';
   img.onload = () => {
     // Support legacy 64x32 skins by copying them onto a 64x64 canvas with flipped limbs omitted gracefully
     const canvas = document.createElement('canvas');
     canvas.width = 64;
     canvas.height = 64;
     const ctx = canvas.getContext('2d')!;
+    ctx.imageSmoothingEnabled = false;
     ctx.drawImage(img, 0, 0);
     if (img.height === 32) {
       // Mirror right leg -> left leg and right arm -> left arm for legacy 64x32 skins
@@ -56,15 +63,16 @@ function loadSkinTexture(skinUrl: string, onLoad: (tex: THREE.Texture) => void):
   };
   let triedDirect = false;
   img.onerror = () => {
-    if (!triedDirect && /^https?:\/\//i.test(skinUrl)) {
+    if (!triedDirect && fallbackSrc && fallbackSrc !== src) {
       triedDirect = true;
-      img.src = skinUrl;
+      img.crossOrigin = 'anonymous';
+      img.src = fallbackSrc;
       return;
     }
     entry.loading = false;
     entry.listeners.length = 0;
   };
-  img.src = appPath(`api/skin?url=${encodeURIComponent(skinUrl)}`);
+  img.src = src;
 }
 
 /**
@@ -94,10 +102,11 @@ function createSkinBox(
 ): THREE.BoxGeometry {
   const geo = new THREE.BoxGeometry(w * PX + inflate * 2, h * PX + inflate * 2, d * PX + inflate * 2);
   const uv = geo.getAttribute('uv') as THREE.BufferAttribute;
-  // +X (viewer's right, player's left side)
-  setFaceUV(uv, 0, u, v + d, d, h);
-  // -X (viewer's left, player's right side)
-  setFaceUV(uv, 1, u + d + w, v + d, d, h);
+  // Vanilla Cube layout: the entity's right-hand side is our -X and samples the west column.
+  // +X (viewer's right, entity's left side)
+  setFaceUV(uv, 0, u + d + w, v + d, d, h);
+  // -X (viewer's left, entity's right side)
+  setFaceUV(uv, 1, u, v + d, d, h);
   // +Y (top)
   setFaceUV(uv, 2, u + d, v, w, d);
   // -Y (bottom)
@@ -107,7 +116,7 @@ function createSkinBox(
   // -Z (back)
   setFaceUV(uv, 5, u + d + w + d, v + d, w, h);
   uv.needsUpdate = true;
-  return geo;
+  return applyBakedBoxShading(geo);
 }
 
 function armorColor(itemId: string | null | undefined): number | null {
@@ -186,8 +195,8 @@ export class PlayerAvatarInstance {
   private readonly offhandAnchor = new THREE.Group();
   private readonly gazeLine: THREE.Line;
 
-  private readonly skinMat: THREE.MeshLambertMaterial;
-  private readonly overlayMat: THREE.MeshLambertMaterial;
+  private readonly skinMat: THREE.MeshBasicMaterial;
+  private readonly overlayMat: THREE.MeshBasicMaterial;
   private readonly armorHeadMesh: THREE.Mesh;
   private readonly armorChestMesh: THREE.Mesh;
   private readonly armorLegsMesh: THREE.Mesh;
@@ -195,7 +204,7 @@ export class PlayerAvatarInstance {
   private readonly armorFeetR: THREE.Mesh;
   private readonly nameTag: THREE.Sprite;
 
-  private loadedSkinUrl = '';
+  private loadedSkinKey = '';
   private currentHeld = '';
   private currentOffhand = '';
   private currentArmorKey = '';
@@ -218,9 +227,12 @@ export class PlayerAvatarInstance {
     const slim = Boolean(data.slim);
     const armW = slim ? 3 : 4;
 
-    this.skinMat = new THREE.MeshLambertMaterial({ color: 0xe6d3c2 });
-    this.overlayMat = new THREE.MeshLambertMaterial({
+    // Baked per-face vertex shading (entityShading.ts) instead of scene lights: matches the
+    // unlit vertex-colored world mesh and avoids three.js r155+ Lambert darkening/cool tint.
+    this.skinMat = new THREE.MeshBasicMaterial({ color: 0xe6d3c2, vertexColors: true, alphaTest: 0.1 });
+    this.overlayMat = new THREE.MeshBasicMaterial({
       color: 0xffffff,
+      vertexColors: true,
       transparent: true,
       alphaTest: 0.4,
       side: THREE.DoubleSide,
@@ -276,53 +288,58 @@ export class PlayerAvatarInstance {
     this.headPivot.add(this.gazeLine);
     this.bodyPivot.add(this.headPivot);
 
-    // Arms (pivoted at shoulder y = 22px)
+    // Arms. Vanilla PlayerModel: both body types pivot at x = ±5px; the cube is offset inward
+    // so classic 4px arms span ±4..±8px while slim (Alex) 3px arms span ±4..±7px.
+    // Slim arms also attach 0.5px lower (PartPose y=2.5 vs 2.0 in y-down model space).
+    const armPivotY = (slim ? 21.5 : 22) * PX;
+    const armInset = (armW / 2 - 1) * PX;
     const rArm = new THREE.Mesh(createSkinBox(armW, 12, 4, 40, 16), this.skinMat);
-    rArm.position.y = -4 * PX;
+    rArm.position.set(-armInset, -4 * PX, 0);
     const rSleeve = new THREE.Mesh(createSkinBox(armW, 12, 4, 40, 32, 0.015), this.overlayMat);
-    rSleeve.position.y = -4 * PX;
-    this.rightArmPivot.position.set(-(4 + armW / 2) * PX, 22 * PX, 0);
+    rSleeve.position.copy(rArm.position);
+    this.rightArmPivot.position.set(-5 * PX, armPivotY, 0);
     this.rightArmPivot.add(rArm, rSleeve, this.mainhandAnchor);
 
     const lArm = new THREE.Mesh(createSkinBox(armW, 12, 4, 32, 48), this.skinMat);
-    lArm.position.y = -4 * PX;
+    lArm.position.set(armInset, -4 * PX, 0);
     const lSleeve = new THREE.Mesh(createSkinBox(armW, 12, 4, 48, 48, 0.015), this.overlayMat);
-    lSleeve.position.y = -4 * PX;
-    this.leftArmPivot.position.set((4 + armW / 2) * PX, 22 * PX, 0);
+    lSleeve.position.copy(lArm.position);
+    this.leftArmPivot.position.set(5 * PX, armPivotY, 0);
     this.leftArmPivot.add(lArm, lSleeve, this.offhandAnchor);
 
     this.bodyPivot.add(this.rightArmPivot, this.leftArmPivot);
 
-    // Armor overlay meshes
-    const makeArmorMat = () => new THREE.MeshLambertMaterial({ color: 0xffffff, transparent: true, opacity: 0.88 });
-    this.armorHeadMesh = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.56, 0.56), makeArmorMat());
+    // Armor overlay meshes (baked face shading, same as skin)
+    const makeArmorMat = () => new THREE.MeshBasicMaterial({ color: 0xffffff, vertexColors: true, transparent: true, opacity: 0.88 });
+    const armorBox = (w: number, h: number, d: number) => applyBakedBoxShading(new THREE.BoxGeometry(w, h, d));
+    this.armorHeadMesh = new THREE.Mesh(armorBox(0.56, 0.56, 0.56), makeArmorMat());
     this.armorHeadMesh.position.y = 4 * PX;
     this.armorHeadMesh.visible = false;
     this.headPivot.add(this.armorHeadMesh);
 
-    this.armorChestMesh = new THREE.Mesh(new THREE.BoxGeometry(0.57, 0.78, 0.33), makeArmorMat());
+    this.armorChestMesh = new THREE.Mesh(armorBox(0.57, 0.78, 0.33), makeArmorMat());
     this.armorChestMesh.position.y = 18 * PX;
     this.armorChestMesh.visible = false;
     this.bodyPivot.add(this.armorChestMesh);
 
-    this.armorLegsMesh = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.45, 0.3), makeArmorMat());
+    this.armorLegsMesh = new THREE.Mesh(armorBox(0.55, 0.45, 0.3), makeArmorMat());
     this.armorLegsMesh.position.y = 10.5 * PX;
     this.armorLegsMesh.visible = false;
     this.bodyPivot.add(this.armorLegsMesh);
 
-    this.armorFeetR = new THREE.Mesh(new THREE.BoxGeometry(0.29, 0.24, 0.29), makeArmorMat());
+    this.armorFeetR = new THREE.Mesh(armorBox(0.29, 0.24, 0.29), makeArmorMat());
     this.armorFeetR.position.y = -10.5 * PX;
     this.armorFeetR.visible = false;
     this.rightLegPivot.add(this.armorFeetR);
 
-    this.armorFeetL = new THREE.Mesh(new THREE.BoxGeometry(0.29, 0.24, 0.29), makeArmorMat());
+    this.armorFeetL = new THREE.Mesh(armorBox(0.29, 0.24, 0.29), makeArmorMat());
     this.armorFeetL.position.y = -10.5 * PX;
     this.armorFeetL.visible = false;
     this.leftLegPivot.add(this.armorFeetL);
 
     // Elytra wings decoration
-    const wingMat = new THREE.MeshLambertMaterial({ color: 0x9aa4b8, side: THREE.DoubleSide });
-    const wingGeo = new THREE.BoxGeometry(0.42, 0.88, 0.04);
+    const wingMat = new THREE.MeshBasicMaterial({ color: 0x9aa4b8, vertexColors: true, side: THREE.DoubleSide });
+    const wingGeo = applyBakedBoxShading(new THREE.BoxGeometry(0.42, 0.88, 0.04));
     const wingL = new THREE.Mesh(wingGeo, wingMat);
     wingL.position.set(0.22, -0.35, 0);
     wingL.rotation.z = 0.22;
@@ -361,16 +378,25 @@ export class PlayerAvatarInstance {
       this.initialized = true;
     }
 
-    if (data.skinUrl && data.skinUrl !== this.loadedSkinUrl) {
-      this.loadedSkinUrl = data.skinUrl;
-      loadSkinTexture(data.skinUrl, (tex) => {
+    // Prefer the bridge-provided embedded PNG (data URL): static deployments have no /api/skin
+    // proxy and the skin CDN does not send CORS headers, so a cross-origin WebGL texture fails.
+    const embedded = data.skinData && data.skinData.startsWith('data:image/') ? data.skinData : null;
+    const texKey = embedded ? `${data.skinUrl || data.uuid || data.name}#embedded` : (data.skinUrl || '');
+    if (texKey && texKey !== this.loadedSkinKey) {
+      this.loadedSkinKey = texKey;
+      const applySkin = (tex: THREE.Texture) => {
         this.skinMat.map = tex;
         this.skinMat.color.setHex(0xffffff);
         this.skinMat.needsUpdate = true;
         this.overlayMat.map = tex;
         this.overlayMat.visible = true;
         this.overlayMat.needsUpdate = true;
-      });
+      };
+      if (embedded) {
+        loadSkinTexture(texKey, embedded, null, applySkin);
+      } else if (data.skinUrl) {
+        loadSkinTexture(texKey, appPath(`api/skin?url=${encodeURIComponent(data.skinUrl)}`), data.skinUrl, applySkin);
+      }
     }
 
     // Mainhand held item
@@ -400,24 +426,24 @@ export class PlayerAvatarInstance {
       this.currentArmorKey = armorKey;
       const hc = armorColor(a?.head);
       this.armorHeadMesh.visible = hc !== null;
-      if (hc !== null) (this.armorHeadMesh.material as THREE.MeshLambertMaterial).color.setHex(hc);
+      if (hc !== null) (this.armorHeadMesh.material as THREE.MeshBasicMaterial).color.setHex(hc);
 
       const hasElytra = Boolean(a?.chest && a.chest.toLowerCase().includes('elytra'));
       this.elytraGroup.visible = hasElytra;
       const cc = hasElytra ? null : armorColor(a?.chest);
       this.armorChestMesh.visible = cc !== null;
-      if (cc !== null) (this.armorChestMesh.material as THREE.MeshLambertMaterial).color.setHex(cc);
+      if (cc !== null) (this.armorChestMesh.material as THREE.MeshBasicMaterial).color.setHex(cc);
 
       const lc = armorColor(a?.legs);
       this.armorLegsMesh.visible = lc !== null;
-      if (lc !== null) (this.armorLegsMesh.material as THREE.MeshLambertMaterial).color.setHex(lc);
+      if (lc !== null) (this.armorLegsMesh.material as THREE.MeshBasicMaterial).color.setHex(lc);
 
       const fc = armorColor(a?.feet);
       this.armorFeetL.visible = fc !== null;
       this.armorFeetR.visible = fc !== null;
       if (fc !== null) {
-        (this.armorFeetL.material as THREE.MeshLambertMaterial).color.setHex(fc);
-        (this.armorFeetR.material as THREE.MeshLambertMaterial).color.setHex(fc);
+        (this.armorFeetL.material as THREE.MeshBasicMaterial).color.setHex(fc);
+        (this.armorFeetR.material as THREE.MeshBasicMaterial).color.setHex(fc);
       }
     }
   }

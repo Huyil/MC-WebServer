@@ -9,6 +9,7 @@ import type {
   AePrioritySetResult,
   AuthInfoResult,
   AuthLoginResult,
+  AuthProvider,
   BlockEntitySummary,
   BlockFace,
   ChatMessage,
@@ -21,7 +22,12 @@ import type {
   ItemDef,
   JadeInspectResult,
   MachineMenuState,
+  MsDevicePollResult,
+  MsDeviceStartResult,
   OnlinePlayerAvatar,
+  PlayerControlMode,
+  PlayerControlResult,
+  PlayerControlState,
   PlayerState,
   PlayerTeleportEvent,
   PresetServerConfig,
@@ -40,7 +46,17 @@ import type {
   WorldSnapshot,
   WorldUseResult,
 } from '@wmp/protocol';
-import { DEFAULT_DIRECT_SERVER, gatewayClient } from '../lib/ws-client';
+import { DEFAULT_DIRECT_SERVER, gatewayClient, type ConnectionStatusInfo } from '../lib/ws-client';
+import {
+  DEFAULT_CAMERA_FOV,
+  MAX_CAMERA_FOV,
+  MIN_CAMERA_FOV,
+  loadLocalCameraView,
+  normalizeCameraView,
+  saveLocalCameraView,
+  type CameraViewState,
+  type LiveCameraState,
+} from '../lib/cameraView';
 import { getOrCreateGuestIdentity } from '../lib/guest';
 import { appPath } from '../lib/base-url';
 import {
@@ -52,6 +68,8 @@ import {
   upsertDirectAccount,
 } from '../lib/direct-auth';
 import { clientAssets } from '../lib/assets';
+import { cameraScope } from '../lib/cameraView';
+import { loadUiSession, saveUiSession, type PersistedUiSession } from '../lib/windowSession';
 import { getLocalizedNameFromMap } from '../lib/i18n';
 import {
   createFilterRpc,
@@ -97,6 +115,13 @@ export interface ToastItem {
   message: string;
 }
 
+export interface ChatNoticeItem {
+  id: number;
+  ts: number;
+  level: 'info' | 'success' | 'error';
+  message: string;
+}
+
 export interface ClientLogEntry {
   id: number;
   ts: number;
@@ -113,7 +138,8 @@ export type KeyAction =
   | 'pickupDrop' | 'jeiRecipe' | 'jeiUses' | 'jeiBookmark'
   | 'toggleGhost' | 'toggleCreative' | 'toggleUltimine' | 'pickBlock'
   | 'openChat' | 'openCommand'
-  | 'panForward' | 'panBackward' | 'panLeft' | 'panRight';
+  | 'panForward' | 'panBackward' | 'panLeft' | 'panRight'
+  | 'toggleFirstPerson';
 
 export type MouseAction =
   | 'mousePan'
@@ -122,7 +148,8 @@ export type MouseAction =
   | 'mousePick'
   | 'mouseBreak'
   | 'mouseUseOrPlace'
-  | 'mouseFacingDrag';
+  | 'mouseFacingDrag'
+  | 'mouseMovePlayer';
 
 export interface MouseBinding {
   button: 0 | 1 | 2;
@@ -132,6 +159,18 @@ export interface MouseBinding {
 }
 
 export const DEFAULT_MOUSE_BINDINGS: Record<MouseAction, MouseBinding> = {
+  mousePan: { button: 1, ctrl: true },
+  mouseVerticalPan: { button: 1, shift: true },
+  mouseRotate: { button: 1 },
+  mousePick: { button: 1 },
+  mouseBreak: { button: 0 },
+  mouseUseOrPlace: { button: 2 },
+  mouseFacingDrag: { button: 2, shift: true },
+  mouseMovePlayer: { button: 2, alt: true },
+};
+
+/** Previous built-in mouse defaults, used only to migrate untouched saved settings. */
+const LEGACY_DEFAULT_MOUSE_BINDINGS: Record<Exclude<MouseAction, 'mouseMovePlayer'>, MouseBinding> = {
   mousePan: { button: 1 },
   mouseVerticalPan: { button: 1, ctrl: true },
   mouseRotate: { button: 1, alt: true },
@@ -141,14 +180,25 @@ export const DEFAULT_MOUSE_BINDINGS: Record<MouseAction, MouseBinding> = {
   mouseFacingDrag: { button: 2, shift: true },
 };
 
+function sameMouseBinding(a: MouseBinding | undefined, b: MouseBinding | undefined): boolean {
+  if (!a || !b) return a === b;
+  return (
+    a.button === b.button &&
+    Boolean(a.shift) === Boolean(b.shift) &&
+    Boolean(a.alt) === Boolean(b.alt) &&
+    Boolean(a.ctrl) === Boolean(b.ctrl)
+  );
+}
+
 export const MOUSE_BIND_META: Record<MouseAction, { label: string; hint?: string }> = {
   mousePan: { label: '平移视角（按住拖拽）' },
   mouseVerticalPan: { label: '上下移动 Y 轴（按住拖拽）' },
   mouseRotate: { label: '旋转视角（按住拖拽）' },
-  mousePick: { label: '吸取方块（单击）', hint: '不拖拽时触发' },
+  mousePick: { label: '吸取方块（单击）', hint: '短按中键吸取光标处方块/AE2 线缆部件（拖拽旋转或滚动滚轮时不会误触）' },
   mouseBreak: { label: '挖掘 / 破坏方块' },
   mouseUseOrPlace: { label: '使用 / 放置方块' },
   mouseFacingDrag: { label: '拖拽选朝向放置', hint: '跳过方块右键使用' },
+  mouseMovePlayer: { label: '指挥角色寻路移动（RTS）', hint: '自由视角下点击地面/方块；不占用普通右键' },
 };
 
 export function matchesMouseBinding(
@@ -193,6 +243,7 @@ export const DEFAULT_KEYBINDINGS: Record<KeyAction, string> = {
   panBackward: 's',
   panLeft: 'a',
   panRight: 'd',
+  toggleFirstPerson: 'v',
 };
 
 export const KEYBIND_META: Record<KeyAction, { label: string; hint?: string }> = {
@@ -217,6 +268,7 @@ export const KEYBIND_META: Record<KeyAction, { label: string; hint?: string }> =
   panBackward: { label: '视角后移（相机平移）', hint: '默认 S' },
   panLeft: { label: '视角左移（相机平移）', hint: '默认 A' },
   panRight: { label: '视角右移（相机平移）', hint: '默认 D' },
+  toggleFirstPerson: { label: '切换第一视角', hint: '登录且无真实客户端在线时可用；按一次进入，再按一次退出' },
 };
 
 /** FTB Ultimine shape id -> 中文名 */
@@ -283,8 +335,16 @@ export interface CreateScrollItem {
 
 let lastUnloadedChunkHintTs = 0;
 
+/** First-person gameplay holds pointer lock; any opened UI panel needs the real cursor back. */
+function releasePointerLockForUi(): void {
+  try {
+    if (typeof document !== 'undefined' && document.pointerLockElement) document.exitPointerLock?.();
+  } catch {}
+}
+
 interface GameStore {
   connected: boolean;
+  connectionState: ConnectionStatusInfo;
   enteredWorld: boolean;
   loading: boolean;
   error: string | null;
@@ -309,6 +369,14 @@ interface GameStore {
   teamsState: FtbTeamsStateResult | null;
   teamsModalOpen: boolean;
   onlinePlayers: OnlinePlayerAvatar[];
+  /** Web-driven player entity control: off = free camera, follow = click-to-move, firstPerson = WASD/mouse gameplay. */
+  playerControlMode: PlayerControlMode;
+  playerControlMoving: boolean;
+  playerControlDestination: { x: number; y: number; z: number } | null;
+  /** Latest authoritative position of the controlled entity (for the RTS locate button). */
+  playerControlPos: { x: number; y: number; z: number } | null;
+  /** True while first-person gameplay holds pointer lock on the world canvas. */
+  pointerLocked: boolean;
   soundEnabled: boolean;
   soundVolume: number;
   kineticFps: number;
@@ -336,20 +404,35 @@ interface GameStore {
   /** Filter panels embedded beside a machine/container window, keyed by machine window id. */
   createFilterEmbedded: Record<string, CreateFilterModalState>;
   ae2Window: FloatingWinState;
+  recentAeCrafts: Array<{ itemId: string; amount: number; startedAt: number }>;
   hoveredWindowId: string | null;
   hoveredInvItem: string | null;
   topZIndex: number;
   ui: UiPanels;
   jeiSelectedItem: string | null;
   jeiTab: 'recipes' | 'uses';
+  /** OP-only JEI switch: false = click views recipes, true = click gives a full stack. */
+  jeiGiveMode: boolean;
+  /** Mobile touch "回家" shortcut command; configurable in settings, default /sky home. */
+  homeCommand: string;
   bookmarks: string[];
   craftingGrid: Array<CraftingSlotItem | null>;
   craftPreview: CraftPreviewResult | null;
   uiScale: number;
   iconScale: number;
   uiRenderMode: UiRenderMode;
-  /** 原版渲染 GUI 的像素倍率（1–6，默认 3，Ctrl+滚轮调整） */
+  /** 原版渲染 GUI 的默认像素倍率（1–6）；每个窗口可单独覆盖 */
   vanillaGuiScale: number;
+  /** 每个框架窗口独立的缩放倍率，按 windowId 保存 */
+  windowScales: Record<string, number>;
+  /** 每个原版窗口独立的整数像素倍率，按 windowId 保存 */
+  vanillaWindowScales: Record<string, number>;
+  cameraFov: number;
+  cameraView: CameraViewState | null;
+  cameraViewRequest: { view: CameraViewState; immediate: boolean; seq: number } | null;
+  /** Live camera pose for the minimap marker / camera-center lock (updated from WorldCanvas). */
+  liveCamera: LiveCameraState | null;
+  serverSavedLocation: { x: number; y: number; z: number; dimension?: string; yaw?: number; pitch?: number; radius?: number; fov?: number } | null;
   showGhostPreview: boolean;
   wasdPan: boolean;
   ultimineEnabled: boolean;
@@ -365,14 +448,18 @@ interface GameStore {
   cameraTargetRequest: { x: number; y: number; z: number; seq: number } | null;
   worldCenter: { x: number; z: number; dimension?: string } | null;
   toasts: ToastItem[];
+  chatNotices: ChatNoticeItem[];
 
   init: () => Promise<void>;
-  refreshAll: () => Promise<void>;
+  refreshAll: (force?: boolean) => Promise<void>;
+  reconnectNow: () => void;
   fetchServerPresets: () => Promise<void>;
   fetchSavedAccounts: () => Promise<void>;
   switchSavedAccount: (uuid: string, serverOverride?: string) => Promise<void>;
   refreshSavedAccount: (uuid: string, serverOverride?: string) => Promise<void>;
   removeSavedAccount: (uuid: string, serverOverride?: string) => Promise<void>;
+  startMicrosoftLogin: (serverOverride?: string) => Promise<MsDeviceStartResult>;
+  pollMicrosoftLogin: (flowId: string, serverOverride?: string) => Promise<MsDevicePollResult>;
   enterWorld: (serverAddress?: string) => Promise<void>;
   returnToPortal: () => void;
   switchServer: (address: string) => Promise<void>;
@@ -382,6 +469,14 @@ interface GameStore {
   setUiRenderMode: (mode: UiRenderMode) => void;
   toggleUiRenderMode: () => void;
   setVanillaGuiScale: (scale: number) => void;
+  setWindowScale: (id: string, scale: number) => void;
+  setVanillaWindowScale: (id: string, scale: number) => void;
+  setCameraFov: (fov: number) => void;
+  requestCameraView: (view: CameraViewState, immediate?: boolean) => void;
+  setLiveCameraView: (view: CameraViewState) => void;
+  setLiveCamera: (view: LiveCameraState | null) => void;
+  teleportToIsland: () => Promise<void>;
+  restorePersistedUi: () => Promise<void>;
   setShowGhostPreview: (show: boolean) => void;
   setWasdPan: (enabled: boolean) => void;
   setUltimineEnabled: (enabled: boolean) => void;
@@ -426,6 +521,16 @@ interface GameStore {
   sendChat: (message: string) => Promise<void>;
   focusCameraOn: (x: number, y: number, z: number) => void;
   teleportCameraToPlayer: () => Promise<void>;
+  /** Enter first-person gameplay on the logged-in shadow player (WASD + mouse look). */
+  enterPlayerControl: (mode?: 'firstPerson', look?: { yaw: number; pitch: number }) => Promise<boolean>;
+  exitPlayerControl: () => Promise<void>;
+  /** One-shot RTS command from the free camera: walk the real entity to the clicked position using server A*. */
+  moveControlledPlayerTo: (target: { x: number; y: number; z: number }) => Promise<void>;
+  /** Cancel an in-progress RTS path move. */
+  stopPlayerMove: () => Promise<void>;
+  /** Point the free camera at the controlled entity's latest position. */
+  focusControlledPlayer: () => void;
+  setPointerLocked: (locked: boolean) => void;
   closeModals: () => void;
   closeWindowAtCursor: () => void;
   focusWindow: (id: string) => void;
@@ -437,6 +542,8 @@ interface GameStore {
   pushClientLog: (level: ClientLogEntry['level'], source: string, message: string, detail?: string) => void;
   clearClientLogs: () => void;
   openJeiRecipe: (itemId: string, tab?: 'recipes' | 'uses') => void;
+  setJeiGiveMode: (enabled: boolean) => void;
+  setHomeCommand: (command: string) => void;
   toggleBookmark: (itemId: string) => void;
   fillCraftingFromRecipe: (recipe: RecipeEntry) => void;
   setCraftingSlot: (idx: number, slot: CraftingSlotItem | null) => void;
@@ -448,7 +555,12 @@ interface GameStore {
   creativeGive: (itemId: string, opts?: number | { count?: number; bindHotbar?: boolean; dropOnGround?: boolean }, legacyBindHotbar?: boolean) => Promise<void>;
   setWorldRadius: (radius: number) => Promise<void>;
   setHoverPos: (pos: { x: number; y: number; z: number } | null) => void;
-  pickBlockAt: (x: number, y: number, z: number) => Promise<void>;
+  pickBlockAt: (
+    x: number,
+    y: number,
+    z: number,
+    hitInfo?: { face?: BlockFace; hit?: { x: number; y: number; z: number } },
+  ) => Promise<void>;
   selectHotbar: (slot: number) => Promise<void>;
   setHotbarSlot: (slot: number, itemId: string | null) => Promise<void>;
   equipInventoryItem: (itemId: string) => Promise<void>;
@@ -467,7 +579,7 @@ interface GameStore {
     z: number,
     opts?: { face?: BlockFace; ultimine?: boolean; optimisticPositions?: Vec3[] },
   ) => Promise<Vec3[]>;
-  useBlock: (x: number, y: number, z: number, face?: BlockFace, shift?: boolean) => Promise<boolean>;
+  useBlock: (x: number, y: number, z: number, face?: BlockFace, shift?: boolean, opts?: { hit?: Vec3; look?: Vec3 }) => Promise<boolean>;
   getCreateScroll: (x: number, y: number, z: number) => Promise<CreateScrollItem[]>;
   setCreateScroll: (x: number, y: number, z: number, index: number, value: number) => Promise<CreateScrollItem | null>;
   createFilterOpenBlock: (x: number, y: number, z: number, face?: BlockFace) => Promise<boolean>;
@@ -487,7 +599,18 @@ interface GameStore {
     blacklist?: boolean;
     respectNbt?: boolean;
   }) => Promise<boolean>;
-  smartRightClick: (x: number, y: number, z: number, nx: number, ny: number, nz: number, face: BlockFace, facing?: BlockFace) => Promise<void>;
+  smartRightClick: (
+    x: number,
+    y: number,
+    z: number,
+    nx: number,
+    ny: number,
+    nz: number,
+    face: BlockFace,
+    facing?: BlockFace,
+    opts?: { hit?: Vec3; shift?: boolean; look?: Vec3 },
+  ) => Promise<void>;
+  useHeldItem: (opts?: { shift?: boolean; look?: Vec3 }) => Promise<void>;
   inspectBlock: (x: number, y: number, z: number) => Promise<void>;
   fetchInspect: (x: number, y: number, z: number) => Promise<JadeInspectResult | null>;
   previewUltimine: (x: number, y: number, z: number, face?: BlockFace) => Promise<UltiminePreviewResult | null>;
@@ -496,7 +619,7 @@ interface GameStore {
   pickupInRange: (x: number, y: number, z: number, radius: number) => Promise<void>;
   pickupAllDrops: () => Promise<void>;
 
-  openMachine: (x: number, y: number, z: number) => Promise<void>;
+  openMachine: (x: number, y: number, z: number, restore?: { x: number; y: number; zIndex: number }) => Promise<void>;
   transferMachine: (params: {
     machineId?: string;
     direction: 'to_machine' | 'to_player' | 'fluid_interact' | 'machine_to_machine';
@@ -508,6 +631,7 @@ interface GameStore {
     itemId?: string;
     amount?: number;
   }) => Promise<void>;
+  machineAction: (params: { machineId?: string; action: string; tankIndex?: number; [key: string]: unknown }) => Promise<boolean>;
   updateMachineMenu: (id: string, menu: MachineMenuState) => void;
   closeMachine: (id?: string) => void;
   closeFlux: (id?: string) => void;
@@ -515,10 +639,14 @@ interface GameStore {
 
   craftRecipe: (opts: { recipeId?: string; grid?: Array<string | null>; count?: number }) => Promise<boolean>;
   aeStore: (itemId: string, amount: number) => Promise<void>;
+  aeStoreAllBackpack: (includeHotbar?: boolean) => Promise<void>;
   aeExtract: (itemId: string, amount: number) => Promise<void>;
   aeCraftPlan: (itemId: string, amount: number) => Promise<AeCraftPlan>;
   aeCraftSubmit: (planId: string, itemId: string, amount: number) => Promise<void>;
   aeCraftCancel: (cpuId: string, toggleSuspend?: boolean) => Promise<void>;
+  dismissRecentAeCraft: (itemId: string) => void;
+  clearRecentAeCrafts: () => void;
+  refreshAe2Status: () => Promise<void>;
   getAe2Priority: (pos: AePriorityPos) => Promise<AePriorityGetResult>;
   setAe2Priority: (pos: AePriorityPos, priority: number) => Promise<AePrioritySetResult>;
   openAe2CraftReq: (itemId: string, defaultQty?: number) => void;
@@ -547,6 +675,7 @@ interface GameStore {
 
 let toastSeq = 0;
 let clientLogSeq = 0;
+let jadeInspectSeq = 0;
 let storeInitialized = false;
 let authRestoreAttempted = false;
 let authExplicitlyLoggedOut = false;
@@ -590,6 +719,30 @@ function isRemoteHttpsHost(): boolean {
   if (typeof window === 'undefined') return false;
   const host = window.location.hostname.toLowerCase();
   return window.location.protocol === 'https:' && host !== 'localhost' && host !== '127.0.0.1' && host !== '[::1]';
+}
+
+export const DEFAULT_HOME_COMMAND = '/sky home';
+const HOME_COMMAND_KEY = 'wmp_home_command_v1';
+export function normalizeHomeCommand(raw: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return DEFAULT_HOME_COMMAND;
+  return trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+}
+function loadHomeCommand(): string {
+  try {
+    const stored = localStorage.getItem(HOME_COMMAND_KEY);
+    if (stored !== null) return stored;
+  } catch {}
+  return DEFAULT_HOME_COMMAND;
+}
+
+const JEI_GIVE_MODE_KEY = 'wmp_jei_give_mode_v1';
+function loadJeiGiveMode(): boolean {
+  try {
+    return localStorage.getItem(JEI_GIVE_MODE_KEY) === '1';
+  } catch {
+    return false;
+  }
 }
 
 function loadBookmarks(): string[] {
@@ -636,6 +789,40 @@ function loadBackgroundFps(): number {
     if (v !== null) return v;
   } catch {}
   return 0;
+}
+
+const WINDOW_SCALES_KEY = 'wmp_window_scales_v1';
+
+function loadWindowScaleMaps(): { framework: Record<string, number>; vanilla: Record<string, number> } {
+  const framework: Record<string, number> = {};
+  const vanilla: Record<string, number> = {};
+  try {
+    const raw = JSON.parse(localStorage.getItem(WINDOW_SCALES_KEY) || '{}');
+    for (const [id, value] of Object.entries(raw?.framework ?? {})) {
+      if (typeof value === 'number' && Number.isFinite(value)) framework[id] = Math.max(0.2, Math.min(1.75, value));
+    }
+    for (const [id, value] of Object.entries(raw?.vanilla ?? {})) {
+      if (typeof value === 'number' && Number.isFinite(value)) vanilla[id] = Math.max(VANILLA_GUI_SCALE_MIN, Math.min(VANILLA_GUI_SCALE_MAX, Math.round(value)));
+    }
+  } catch {}
+  return { framework, vanilla };
+}
+
+function persistWindowScaleMaps(framework: Record<string, number>, vanilla: Record<string, number>): void {
+  try {
+    localStorage.setItem(WINDOW_SCALES_KEY, JSON.stringify({ framework, vanilla }));
+  } catch {}
+}
+
+function loadCameraFov(): number {
+  try {
+    const stored = localStorage.getItem('wmp_camera_fov_v1');
+    if (stored !== null) {
+      const raw = Number(stored);
+      if (Number.isFinite(raw)) return Math.max(MIN_CAMERA_FOV, Math.min(MAX_CAMERA_FOV, Math.round(raw)));
+    }
+  } catch {}
+  return DEFAULT_CAMERA_FOV;
 }
 
 function loadUiScale(): number {
@@ -757,13 +944,82 @@ function loadMouseBindings(): Record<MouseAction, MouseBinding> {
     const raw = localStorage.getItem('wmp_mouse_v2');
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<Record<MouseAction, MouseBinding>>;
-      return { ...DEFAULT_MOUSE_BINDINGS, ...parsed };
+      const merged = { ...DEFAULT_MOUSE_BINDINGS, ...parsed };
+      // Saved settings that still exactly match the old built-in defaults were never customized:
+      // adopt the new defaults (pan Ctrl+中键, vertical pan Shift+中键, rotate 中键). Any custom
+      // binding is preserved as-is.
+      const untouchedLegacy = (Object.keys(LEGACY_DEFAULT_MOUSE_BINDINGS) as Array<keyof typeof LEGACY_DEFAULT_MOUSE_BINDINGS>).every(
+        (action) => parsed[action] !== undefined && sameMouseBinding(merged[action], LEGACY_DEFAULT_MOUSE_BINDINGS[action]),
+      ) && (parsed.mouseMovePlayer === undefined || sameMouseBinding(parsed.mouseMovePlayer, DEFAULT_MOUSE_BINDINGS.mouseMovePlayer));
+      if (untouchedLegacy) {
+        const next = { ...DEFAULT_MOUSE_BINDINGS };
+        try { localStorage.setItem('wmp_mouse_v2', JSON.stringify(next)); } catch {}
+        return next;
+      }
+      return merged;
     }
   } catch {}
   return { ...DEFAULT_MOUSE_BINDINGS };
 }
 
 let camReqSeq = 0;
+let uiSessionReady = false;
+let uiSessionSaveTimer: number | null = null;
+let uiSessionRestoreScope: string | null = null;
+let hadLocalViewAtConnect = false;
+
+function currentUiScope(state?: { activeServer?: string }): string {
+  return cameraScope(state?.activeServer || gatewayClient.getServer() || 'default');
+}
+
+function snapshotUiSession(s: GameStore): PersistedUiSession {
+  return {
+    version: 1,
+    machines: s.openMachines.map((w) => ({
+      id: w.id,
+      pos: { x: w.menu.pos.x, y: w.menu.pos.y, z: w.menu.pos.z },
+      ...(w.menu.face ? { face: w.menu.face } : {}),
+      x: w.x,
+      y: w.y,
+      zIndex: w.zIndex,
+    })),
+    flux: s.openFluxWindows,
+    ae2Window: s.ae2Window,
+    ae2PatternAccessWindow: s.ae2PatternAccessWindow,
+    ae2CpuWindow: s.ae2CpuWindow,
+    ae2CraftReqWindow: s.ae2CraftReqWindow,
+    ae2CraftReqTarget: s.ae2CraftReqTarget,
+    teamsModalOpen: s.teamsModalOpen,
+    panels: { workbenchDock: s.ui.workbenchDock, jei: s.ui.jei },
+  };
+}
+
+function cameraViewFromServerSpawn(sp: Record<string, unknown>): CameraViewState | null {
+  const x = Number(sp.x), y = Number(sp.y), z = Number(sp.z);
+  if (![x, y, z].every(Number.isFinite)) return null;
+  const yaw = Number(sp.yaw);
+  const pitch = Number(sp.pitch);
+  const radius = Number(sp.radius);
+  const fov = Number(sp.fov);
+  return normalizeCameraView({
+    x,
+    y,
+    z,
+    radius: Number.isFinite(radius) ? radius : 28,
+    theta: Number.isFinite(yaw) ? (-yaw * Math.PI) / 180 : Math.PI * 0.25,
+    phi: Number.isFinite(pitch) ? Math.PI * 0.5 + (pitch * Math.PI) / 180 : Math.PI * 0.34,
+    fov: Number.isFinite(fov) ? fov : DEFAULT_CAMERA_FOV,
+    ...(typeof sp.dimension === 'string' ? { dimension: sp.dimension } : {}),
+    updatedAt: Date.now(),
+  });
+}
+
+function persistUiSessionNow(): void {
+  if (!uiSessionReady) return;
+  const s = useGameStore.getState();
+  if (!s.enteredWorld) return;
+  saveUiSession(currentUiScope(s), snapshotUiSession(s));
+}
 let entitiesDebounceTimer: number | null = null;
 let pendingEntitiesPayload: DroppedItem[] | null = null;
 let mobsThrottleTimer: number | null = null;
@@ -829,7 +1085,8 @@ function applyWorldDelta(world: WorldSnapshot, delta: WorldDelta): WorldSnapshot
         p.id === ch.state.id &&
         (p.shape ?? 'cube') === (ch.state.shape ?? 'cube') &&
         !!p.waterlogged === !!ch.state.waterlogged &&
-        JSON.stringify(p.props ?? {}) === JSON.stringify(ch.state.props ?? {}),
+        JSON.stringify(p.props ?? {}) === JSON.stringify(ch.state.props ?? {}) &&
+        JSON.stringify(p.boxes ?? null) === JSON.stringify(ch.state.boxes ?? null),
     );
     if (pIdx < 0) {
       pIdx = palette.length;
@@ -922,8 +1179,11 @@ const initialMapLayout = loadMapLayout();
 const initialPrevLayout: Exclude<MapLayoutMode, 'fullscreen'> =
   initialMapLayout === 'fullscreen' ? 'top-right' : initialMapLayout;
 
+const initialWindowScales = loadWindowScaleMaps();
+
 export const useGameStore = create<GameStore>((set, get) => ({
   connected: false,
+  connectionState: gatewayClient.getConnectionState(),
   enteredWorld: false,
   loading: true,
   error: null,
@@ -948,6 +1208,11 @@ export const useGameStore = create<GameStore>((set, get) => ({
   teamsState: null,
   teamsModalOpen: false,
   onlinePlayers: [],
+  playerControlMode: 'off',
+  playerControlMoving: false,
+  playerControlDestination: null,
+  playerControlPos: null,
+  pointerLocked: false,
   soundEnabled: soundManager.enabled,
   soundVolume: soundManager.volume,
   kineticFps: loadKineticFps(),
@@ -974,6 +1239,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
   createFilterModal: null,
   createFilterEmbedded: {},
   ae2Window: { open: false, x: 96, y: 74, zIndex: 31 },
+  recentAeCrafts: [],
   hoveredWindowId: null,
   hoveredInvItem: null,
   topZIndex: 40,
@@ -989,6 +1255,8 @@ export const useGameStore = create<GameStore>((set, get) => ({
   },
   jeiSelectedItem: null,
   jeiTab: 'recipes',
+  jeiGiveMode: loadJeiGiveMode(),
+  homeCommand: loadHomeCommand(),
   bookmarks: loadBookmarks(),
   craftingGrid: Array(9).fill(null),
   craftPreview: null,
@@ -996,6 +1264,13 @@ export const useGameStore = create<GameStore>((set, get) => ({
   iconScale: loadIconScale(),
   uiRenderMode: loadUiRenderMode(),
   vanillaGuiScale: loadVanillaGuiScale(),
+  windowScales: initialWindowScales.framework,
+  vanillaWindowScales: initialWindowScales.vanilla,
+  cameraFov: loadCameraFov(),
+  cameraView: null,
+  cameraViewRequest: null,
+  liveCamera: null,
+  serverSavedLocation: null,
   showGhostPreview: loadGhostPreview(),
   wasdPan: loadWasdPan(),
   ultimineEnabled: false,
@@ -1011,6 +1286,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
   cameraTargetRequest: null,
   worldCenter: null,
   toasts: [],
+  chatNotices: [],
 
   setUiScale: (scale) => {
     const clamped = UI_SCALE_STEPS.reduce((best, cur) =>
@@ -1045,6 +1321,41 @@ export const useGameStore = create<GameStore>((set, get) => ({
     try { localStorage.setItem('wmp_vanilla_gui_scale_v2', String(clamped)); } catch {}
     set({ vanillaGuiScale: clamped });
   },
+
+  setWindowScale: (id, scale) => {
+    const clamped = Math.max(0.2, Math.min(1.75, Math.round(scale * 100) / 100));
+    set((s) => {
+      const next = { ...s.windowScales, [id]: clamped };
+      persistWindowScaleMaps(next, s.vanillaWindowScales);
+      return { windowScales: next };
+    });
+  },
+
+  setVanillaWindowScale: (id, scale) => {
+    const clamped = Math.max(VANILLA_GUI_SCALE_MIN, Math.min(VANILLA_GUI_SCALE_MAX, Math.round(scale)));
+    set((s) => {
+      const next = { ...s.vanillaWindowScales, [id]: clamped };
+      persistWindowScaleMaps(s.windowScales, next);
+      return { vanillaWindowScales: next };
+    });
+  },
+
+  setCameraFov: (fov) => {
+    const clamped = Math.max(MIN_CAMERA_FOV, Math.min(MAX_CAMERA_FOV, Math.round(fov)));
+    try { localStorage.setItem('wmp_camera_fov_v1', String(clamped)); } catch {}
+    set({ cameraFov: clamped });
+  },
+
+  requestCameraView: (view, immediate = true) => {
+    const normalized = normalizeCameraView(view);
+    if (!normalized) return;
+    camReqSeq++;
+    set({ cameraViewRequest: { view: normalized, immediate, seq: camReqSeq }, cameraFov: normalized.fov });
+  },
+
+  setLiveCameraView: (view) => set({ cameraView: view }),
+
+  setLiveCamera: (view) => set({ liveCamera: view }),
 
   setShowGhostPreview: (show) => {
     try { localStorage.setItem('wmp_ghost_v2', show ? '1' : '0'); } catch {}
@@ -1128,18 +1439,23 @@ export const useGameStore = create<GameStore>((set, get) => ({
         const activeAcc = getActiveDirectAccount();
         if (activeAcc) {
           restored = await gatewayClient
-            .call<AuthLoginResult & { restored?: boolean; refreshed?: boolean }>('auth.restore', {
+            .call<AuthLoginResult>('auth.restore', {
+              provider: activeAcc.provider ?? 'yggdrasil',
               accessToken: activeAcc.accessToken,
               ...(activeAcc.clientToken ? { clientToken: activeAcc.clientToken } : {}),
+              ...(activeAcc.refreshToken ? { refreshToken: activeAcc.refreshToken } : {}),
               uuid: activeAcc.uuid,
               name: activeAcc.name,
               ...(activeAcc.yggdrasilUrl ? { yggdrasilUrl: activeAcc.yggdrasilUrl } : {}),
             })
             .catch(() => null);
-          if (restored?.ok && restored.session && restored.refreshed && restored.accessToken) {
+          if (restored?.ok && restored.session) {
+            const provider: AuthProvider = restored.session.provider ?? restored.provider ?? activeAcc.provider ?? 'yggdrasil';
             const list = upsertDirectAccount({
-              accessToken: restored.accessToken,
+              provider,
+              accessToken: restored.accessToken ?? activeAcc.accessToken,
               clientToken: restored.clientToken ?? activeAcc.clientToken,
+              refreshToken: restored.refreshToken ?? activeAcc.refreshToken,
               uuid: restored.session.uuid,
               name: restored.session.name,
               skinUrl: restored.session.skinUrl ?? activeAcc.skinUrl,
@@ -1176,6 +1492,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
             skinUrl: restored!.session!.skinUrl,
           },
           ...(restored.player ? { player: restored.player } : {}),
+          ...(restored.spawn ? { serverSavedLocation: { ...restored.spawn } } : {}),
         }));
         void gatewayClient.call<QuestBookData>('quests.book').then((q) => set({ quests: q })).catch(() => {});
         get().pushToast('success', `已刷新登录：${restored.session.name}`);
@@ -1454,6 +1771,247 @@ export const useGameStore = create<GameStore>((set, get) => ({
     get().pushToast('info', `已传送至玩家坐标 (${Math.round(x)}, ${Math.round(y)}, ${Math.round(z)})`);
   },
 
+  enterPlayerControl: async (mode = 'firstPerson', look) => {
+    const st = get();
+    const p = st.player;
+    if (!p?.loggedIn) {
+      st.pushToast('error', '请先登录账号再进入第一视角');
+      return false;
+    }
+    if (p.executionMode !== 'shadow') {
+      st.pushToast('error', p.executionMode === 'proxy' ? '真实 MC 客户端正在线，无法由网页接管该角色' : '当前角色不可由网页控制');
+      return false;
+    }
+    if (!st.connected) {
+      st.pushToast('error', '尚未连接服务器');
+      return false;
+    }
+    if (st.playerControlMode === 'firstPerson') return true;
+    // Pointer lock must be requested synchronously inside the user gesture (button click / V key)
+    // before awaiting the RPC. Released again below if entering fails.
+    let lockRequested = false;
+    try {
+      const canvas = document.querySelector<HTMLCanvasElement>('.world-canvas canvas');
+      if (canvas && document.pointerLockElement !== canvas) {
+        const result = canvas.requestPointerLock?.() as unknown as Promise<void> | undefined;
+        if (result && typeof result.catch === 'function') result.catch(() => {});
+        lockRequested = true;
+      }
+    } catch {}
+    try {
+      const res = await gatewayClient.call<PlayerControlResult>('player.control', {
+        action: 'enter',
+        mode: 'firstPerson',
+        ...(look ? { yaw: look.yaw, pitch: look.pitch } : {}),
+      });
+      if (!res?.ok) {
+        if (lockRequested) {
+          try { document.exitPointerLock?.(); } catch {}
+        }
+        st.pushToast('error', res?.message || '无法进入第一视角');
+        return false;
+      }
+      // Make sure the world snapshot covers the player's body before switching the camera to it.
+      const cur = get();
+      const own = cur.onlinePlayers.find((pl) => pl.uuid === p.uuid);
+      const pos =
+        cur.playerControlPos ??
+        (own ? { x: own.x, y: own.y, z: own.z } : null) ??
+        { x: p.position.x, y: p.position.y, z: p.position.z };
+      const dim = own?.dimension ?? p.dimension ?? cur.world?.dimension;
+      const w = cur.world;
+      const insideSnapshot = Boolean(
+        w &&
+          (!dim || w.dimension === dim) &&
+          pos.x >= w.origin.x + 2 &&
+          pos.x <= w.origin.x + w.size[0] - 2 &&
+          pos.z >= w.origin.z + 2 &&
+          pos.z <= w.origin.z + w.size[2] - 2,
+      );
+      if (!insideSnapshot) {
+        try {
+          const cx = Math.floor(pos.x);
+          const cz = Math.floor(pos.z);
+          const world = await gatewayClient.call<WorldSnapshot>('world.snapshot', {
+            radius: cur.worldRadius,
+            centerX: cx,
+            centerZ: cz,
+            ...(dim ? { dimension: dim } : {}),
+          });
+          set((s) => ({
+            world,
+            worldVersion: s.worldVersion + 1,
+            droppedItems: world.droppedItems ?? s.droppedItems,
+            worldCenter: { x: cx, z: cz, ...(dim ? { dimension: dim } : {}) },
+          }));
+          void clientAssets.ensureBlockModels(world.palette.map((item) => item.id));
+        } catch {}
+      }
+      set({ playerControlMode: 'firstPerson', playerControlMoving: false, playerControlDestination: null });
+      get().pushToast('info', '已进入第一视角：WASD 移动 · 空格跳跃 · Shift 潜行 · Ctrl 疾跑 · 鼠标转视角 · V / Esc 退出');
+      return true;
+    } catch (err) {
+      if (lockRequested) {
+        try { document.exitPointerLock?.(); } catch {}
+      }
+      st.pushToast('error', err instanceof Error ? err.message : String(err));
+      return false;
+    }
+  },
+
+  exitPlayerControl: async () => {
+    const was = get().playerControlMode;
+    if (was === 'off') return;
+    set({ playerControlMode: 'off', playerControlMoving: false, playerControlDestination: null, pointerLocked: false });
+    try { document.exitPointerLock?.(); } catch {}
+    try {
+      await gatewayClient.call('player.control', { action: 'exit' });
+    } catch {}
+  },
+
+  moveControlledPlayerTo: async (target) => {
+    const st = get();
+    if (st.playerControlMode === 'firstPerson') return;
+    if (!st.player?.loggedIn) {
+      st.pushToast('error', '请先登录账号再指挥角色移动');
+      return;
+    }
+    if (st.player.executionMode !== 'shadow') {
+      st.pushToast('error', '真实 MC 客户端正在线，无法由网页接管该角色');
+      return;
+    }
+    try {
+      const res = await gatewayClient.call<PlayerControlResult>('player.moveTo', { x: target.x, y: target.y, z: target.z });
+      if (res?.ok) {
+        if (res.arrived || !res.pathLength) {
+          set({ playerControlMoving: false, playerControlDestination: null });
+          if (res.message) st.pushToast('info', res.message);
+        } else {
+          set({ playerControlMoving: true, playerControlDestination: target });
+        }
+      } else {
+        set({ playerControlMoving: false, playerControlDestination: null });
+        if (res?.message) st.pushToast('info', res.message);
+      }
+    } catch (err) {
+      st.pushToast('error', err instanceof Error ? err.message : String(err));
+    }
+  },
+
+  stopPlayerMove: async () => {
+    const wasMoving = get().playerControlMoving;
+    set({ playerControlMoving: false, playerControlDestination: null });
+    try {
+      await gatewayClient.call('player.stopMove');
+      if (wasMoving) get().pushToast('info', '已停止角色移动');
+    } catch (err) {
+      get().pushToast('error', err instanceof Error ? err.message : String(err));
+    }
+  },
+
+  focusControlledPlayer: () => {
+    const st = get();
+    const own = st.player?.uuid ? st.onlinePlayers.find((pl) => pl.uuid === st.player!.uuid) : null;
+    const pos = st.playerControlPos ?? (own ? { x: own.x, y: own.y, z: own.z } : null) ?? st.player?.position;
+    if (!pos) return;
+    st.focusCameraOn(pos.x, pos.y, pos.z);
+  },
+
+  setPointerLocked: (locked) => {
+    if (get().pointerLocked !== locked) set({ pointerLocked: locked });
+  },
+
+  teleportToIsland: async () => {
+    const s = get();
+    const saved = s.serverSavedLocation;
+    const p = s.player;
+    const loc = saved ?? (p ? { x: p.position.x, y: p.position.y, z: p.position.z, dimension: p.dimension } : null);
+    if (!loc) {
+      s.pushToast('error', '尚未获取到岛屿坐标，请先连接服务器');
+      return;
+    }
+    const cx = Math.floor(loc.x);
+    const cz = Math.floor(loc.z);
+    const current = s.cameraView;
+    const fov = current?.fov ?? s.cameraFov;
+    const view: CameraViewState = {
+      x: loc.x,
+      y: loc.y,
+      z: loc.z,
+      radius: current?.radius ?? 28,
+      theta: current?.theta ?? Math.PI * 0.25,
+      phi: current?.phi ?? Math.PI * 0.34,
+      fov,
+      ...(loc.dimension ? { dimension: loc.dimension } : {}),
+      updatedAt: Date.now(),
+    };
+    set({ worldCenter: { x: cx, z: cz, ...(loc.dimension ? { dimension: loc.dimension } : {}) } });
+    get().requestCameraView(view, true);
+    saveLocalCameraView(s.activeServer || gatewayClient.getServer(), view);
+    try {
+      const world = await gatewayClient.call<WorldSnapshot>('world.snapshot', {
+        radius: get().worldRadius,
+        centerX: cx,
+        centerZ: cz,
+        ...(loc.dimension ? { dimension: loc.dimension } : {}),
+      });
+      set((st) => ({ world, worldVersion: st.worldVersion + 1, droppedItems: world.droppedItems ?? st.droppedItems }));
+      void clientAssets.ensureBlockModels(world.palette.map((it) => it.id));
+    } catch {}
+    soundManager.playEvent('minecraft:entity.enderman.teleport', { volume: 0.55 });
+    get().pushToast('success', `已传送到岛屿 (${Math.round(loc.x)}, ${Math.round(loc.y)}, ${Math.round(loc.z)})`);
+  },
+
+  restorePersistedUi: async () => {
+    const scope = currentUiScope(get());
+    if (uiSessionRestoreScope === scope) return;
+    uiSessionRestoreScope = scope;
+    const saved = loadUiSession(scope);
+    if (!saved) {
+      uiSessionReady = true;
+      return;
+    }
+    const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+    const cleanFloating = (v: unknown, fallback: FloatingWinState): FloatingWinState => {
+      const f = v as Partial<FloatingWinState> | null;
+      return f && typeof f.open === 'boolean' && num(f.x) && num(f.y) && num(f.zIndex) ? { open: f.open, x: f.x, y: f.y, zIndex: f.zIndex } : fallback;
+    };
+    const machines = Array.isArray(saved.machines) ? saved.machines : [];
+    for (const m of machines) {
+      if (!m || !m.pos || ![m.pos.x, m.pos.y, m.pos.z, m.x, m.y, m.zIndex].every(num)) continue;
+      try {
+        await get().openMachine(m.pos.x, m.pos.y, m.pos.z, { x: m.x, y: m.y, zIndex: m.zIndex });
+      } catch {}
+    }
+    const flux = Array.isArray(saved.flux)
+      ? saved.flux.filter((f) => f && typeof f.id === 'string' && f.id.startsWith('flux:') && num(f.x) && num(f.y) && num(f.zIndex) && f.state && typeof f.state === 'object')
+      : [];
+    set((s) => {
+      const maxRestoredZ = Math.max(0, ...machines.map((m) => m.zIndex ?? 0), ...flux.map((f) => f.zIndex));
+      const ae2Window = cleanFloating(saved.ae2Window, s.ae2Window);
+      return {
+        openFluxWindows: flux.length > 0 ? flux : s.openFluxWindows,
+        ae2Window,
+        ae2PatternAccessWindow: cleanFloating(saved.ae2PatternAccessWindow, s.ae2PatternAccessWindow),
+        ae2CpuWindow: cleanFloating(saved.ae2CpuWindow, s.ae2CpuWindow),
+        ae2CraftReqWindow: cleanFloating(saved.ae2CraftReqWindow, s.ae2CraftReqWindow),
+        ae2CraftReqTarget: saved.ae2CraftReqTarget && typeof saved.ae2CraftReqTarget.itemId === 'string' ? saved.ae2CraftReqTarget : null,
+        teamsModalOpen: Boolean(saved.teamsModalOpen),
+        topZIndex: Math.max(s.topZIndex, maxRestoredZ),
+        ui: {
+          ...s.ui,
+          ae2: ae2Window.open,
+          workbenchDock: typeof saved.panels?.workbenchDock === 'boolean' ? saved.panels.workbenchDock : s.ui.workbenchDock,
+          jei: typeof saved.panels?.jei === 'boolean' ? saved.panels.jei : s.ui.jei,
+        },
+      };
+    });
+    for (const f of flux) {
+      void get().fluxAction(f.id, 'flux.state', { x: f.state.pos.x, y: f.state.pos.y, z: f.state.pos.z });
+    }
+    uiSessionReady = true;
+  },
+
   login: async (username, password, yggdrasilUrl, serverOverride) => {
     try {
       const srv = ((serverOverride || '').trim() || gatewayClient.getServer() || get().activeServer || DEFAULT_DIRECT_SERVER).trim();
@@ -1471,6 +2029,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
         });
         if (res.ok && res.session && res.accessToken) {
           res.accounts = upsertDirectAccount({
+            provider: 'yggdrasil',
             accessToken: res.accessToken,
             ...(res.clientToken ? { clientToken: res.clientToken } : {}),
             uuid: res.session.uuid,
@@ -1507,9 +2066,11 @@ export const useGameStore = create<GameStore>((set, get) => ({
         authRestoreAttempted = true;
         const hasSaved = Boolean(res.hasSavedLocation);
         const info: AuthInfoResult = {
+          ...(get().authInfo ?? { yggdrasilUrl: null, serverBound: false, loggedIn: false }),
           yggdrasilUrl: get().authInfo?.yggdrasilUrl ?? null,
           serverBound: Boolean(get().authInfo?.serverBound),
           loggedIn: true,
+          provider: res.session.provider ?? res.provider ?? 'yggdrasil',
           spectator: false,
           isOp: Boolean(res.session.isOp ?? res.player?.isOp),
           opLevel: res.session.opLevel ?? res.player?.opLevel ?? 0,
@@ -1521,18 +2082,12 @@ export const useGameStore = create<GameStore>((set, get) => ({
         set({
           authInfo: info,
           ...(res.player ? { player: res.player } : {}),
-          ...(hasSaved && res.spawn
-            ? { worldCenter: { x: Math.floor(res.spawn.x), z: Math.floor(res.spawn.z), dimension: res.spawn.dimension } }
-            : {}),
+          ...(hasSaved && res.spawn ? { serverSavedLocation: { ...res.spawn } } : {}),
         });
         if (get().enteredWorld) {
+          // Stay on the current camera view when signing in; the island button performs explicit travel.
           await get().refreshAll();
-          if (hasSaved && res.spawn) {
-            get().focusCameraOn(res.spawn.x, res.spawn.y, res.spawn.z);
-            get().pushToast('success', `已登录并定位：${res.session.name}`);
-          } else {
-            get().pushToast('success', `已登录：${res.session.name}（无服务器存档坐标，未自动传送）`);
-          }
+          get().pushToast('success', `已登录：${res.session.name}`);
         } else {
           get().pushToast('success', `已添加账号：${res.session.name}`);
         }
@@ -1540,6 +2095,79 @@ export const useGameStore = create<GameStore>((set, get) => ({
       return res;
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  },
+
+  startMicrosoftLogin: async (serverOverride) => {
+    try {
+      const srv = ((serverOverride || '').trim() || gatewayClient.getServer() || get().activeServer || DEFAULT_DIRECT_SERVER).trim();
+      if (srv && srv.toLowerCase() === 'mock') {
+        return { ok: false, error: '离线预览模式不支持微软正版登录，请先选择真实 MC 服务器' };
+      }
+      if (srv && srv !== gatewayClient.getServer()) {
+        gatewayClient.setServer(srv);
+        set({ activeServer: srv });
+        gatewayClient.reconnect();
+      }
+      return await gatewayClient.call<MsDeviceStartResult>('auth.ms.start', {});
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  },
+
+  pollMicrosoftLogin: async (flowId, serverOverride) => {
+    try {
+      const srv = ((serverOverride || '').trim() || gatewayClient.getServer() || get().activeServer || DEFAULT_DIRECT_SERVER).trim();
+      if (srv && srv !== gatewayClient.getServer()) {
+        gatewayClient.setServer(srv);
+        set({ activeServer: srv });
+        gatewayClient.reconnect();
+      }
+      const res = await gatewayClient.call<MsDevicePollResult>('auth.ms.poll', { flowId });
+      if (res.ok && res.status === 'complete' && res.session) {
+        if (res.accessToken) {
+          const accounts = upsertDirectAccount({
+            provider: 'microsoft',
+            accessToken: res.accessToken,
+            ...(res.refreshToken ? { refreshToken: res.refreshToken } : {}),
+            uuid: res.session.uuid,
+            name: res.session.name,
+            skinUrl: res.session.skinUrl ?? null,
+            updatedAt: Date.now(),
+          });
+          set({ savedAccounts: accounts });
+        }
+        authExplicitlyLoggedOut = false;
+        authRestoreAttempted = true;
+        const hasSaved = Boolean(res.hasSavedLocation);
+        const info: AuthInfoResult = {
+          ...(get().authInfo ?? { yggdrasilUrl: null, serverBound: false, loggedIn: false }),
+          microsoftAuthEnabled: true,
+          loggedIn: true,
+          provider: 'microsoft',
+          spectator: false,
+          isOp: Boolean(res.session.isOp ?? res.player?.isOp),
+          opLevel: res.session.opLevel ?? res.player?.opLevel ?? 0,
+          hasSavedLocation: hasSaved,
+          uuid: res.session.uuid,
+          name: res.session.name,
+          skinUrl: res.session.skinUrl,
+        };
+        set({
+          authInfo: info,
+          ...(res.player ? { player: res.player } : {}),
+          ...(hasSaved && res.spawn ? { serverSavedLocation: { ...res.spawn } } : {}),
+        });
+        if (get().enteredWorld) {
+          await get().refreshAll();
+          get().pushToast('success', `已登录微软正版账号：${res.session.name}`);
+        } else {
+          get().pushToast('success', `已添加微软正版账号：${res.session.name}`);
+        }
+      }
+      return res;
+    } catch (err) {
+      return { ok: false, status: 'error', error: err instanceof Error ? err.message : String(err) };
     }
   },
 
@@ -1564,10 +2192,15 @@ export const useGameStore = create<GameStore>((set, get) => ({
           '当前为纯静态站点，无后端登出接口',
         );
       }
+      try { document.exitPointerLock?.(); } catch {}
       set((s) => ({
         authInfo: res.info ?? (s.authInfo ? { ...s.authInfo, loggedIn: false, uuid: undefined, name: undefined, skinUrl: null } : null),
         player: res.player ?? s.player,
         worldCenter: null,
+        playerControlMode: 'off',
+        playerControlMoving: false,
+        playerControlDestination: null,
+        pointerLocked: false,
       }));
       await get().refreshAll();
       get().pushToast('info', '已退出皮肤站账号');
@@ -1576,7 +2209,10 @@ export const useGameStore = create<GameStore>((set, get) => ({
     }
   },
 
-  openChat: (initial = '') => set({ chatOpen: true, chatDraft: initial }),
+  openChat: (initial = '') => {
+    releasePointerLockForUi();
+    set({ chatOpen: true, chatDraft: initial });
+  },
 
   closeChat: () => set({ chatOpen: false, chatDraft: '' }),
 
@@ -1591,11 +2227,25 @@ export const useGameStore = create<GameStore>((set, get) => ({
   },
 
   pushToast: (level, message) => {
-    const id = ++toastSeq;
-    set((s) => ({ toasts: [...s.toasts.slice(-3), { id, level, message }] }));
-    window.setTimeout(() => {
-      set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
-    }, 3600);
+    const now = Date.now();
+    set((s) => {
+      const last = s.chatNotices[s.chatNotices.length - 1];
+      if (last && last.level === level && last.message === message && now - last.ts < 1500) {
+        return {
+          chatNotices: [...s.chatNotices.slice(0, -1), { ...last, ts: now }],
+        };
+      }
+      const id = ++toastSeq;
+      return {
+        toasts: [],
+        chatNotices: [...s.chatNotices.slice(-59), { id, ts: now, level, message }],
+      };
+    });
+  },
+
+  reconnectNow: () => {
+    gatewayClient.retryNow();
+    get().pushToast('info', '正在尝试立即重连服务器…');
   },
 
   pushClientLog: (level, source, message, detail) => {
@@ -1621,12 +2271,39 @@ export const useGameStore = create<GameStore>((set, get) => ({
     });
     void clientAssets.load();
 
-    gatewayClient.onStatus((connected) => {
-      const wasConnected = get().connected;
-      set({ connected });
-      if (connected && !wasConnected) {
-        void clientAssets.ensureLoaded();
-        if (!get().world) void get().refreshAll();
+    let hadEverConnected = false;
+    let lastOfflineNoticeAt = 0;
+    gatewayClient.onConnectionState((info) => {
+      set({ connectionState: info, connected: info.connected });
+      if (!info.connected && get().playerControlMode !== 'off') {
+        set({ playerControlMode: 'off', playerControlMoving: false, playerControlDestination: null, pointerLocked: false });
+        try { document.exitPointerLock?.(); } catch {}
+      }
+      if (info.connected) {
+        const isReconnect = hadEverConnected;
+        hadEverConnected = true;
+        set({ error: null });
+        if (isReconnect) {
+          get().pushToast('success', '已重新连接服务器，正在同步世界与状态…');
+          authRestoreAttempted = false;
+        }
+        if (isReconnect || !get().world) {
+          void clientAssets.ensureLoaded();
+          void get()
+            .refreshAll(isReconnect)
+            .then(() => {
+              if (get().enteredWorld) void get().refreshChunksMap();
+            });
+        }
+      } else if (info.state === 'reconnecting') {
+        const now = Date.now();
+        if (hadEverConnected && info.attempt === 1) {
+          lastOfflineNoticeAt = now;
+          get().pushToast('error', '与服务器连接已断开，正在自动重连…');
+        } else if (info.attempt === 1 || (info.attempt % 5 === 0 && now - lastOfflineNoticeAt > 12_000)) {
+          lastOfflineNoticeAt = now;
+          get().pushToast('info', `服务器离线或连接中，正在后台自动重连（第 ${info.attempt} 次）…`);
+        }
       }
     });
     gatewayClient.onEvent((event, payload) => {
@@ -1663,8 +2340,57 @@ export const useGameStore = create<GameStore>((set, get) => ({
           }, 60);
         }
       } else if (event === 'world.players') {
-        set({ onlinePlayers: Array.isArray(payload) ? (payload as OnlinePlayerAvatar[]) : [] });
+        const list = Array.isArray(payload) ? (payload as OnlinePlayerAvatar[]) : [];
+        const cur = get();
+        const own = cur.player?.uuid ? list.find((p) => p.uuid === cur.player!.uuid) : null;
+        set({
+          onlinePlayers: list,
+          ...(own ? { playerControlPos: { x: own.x, y: own.y, z: own.z } } : {}),
+        });
+        if (
+          cur.playerControlMode === 'firstPerson' &&
+          cur.player?.loggedIn &&
+          cur.player.uuid &&
+          !own
+        ) {
+          set({ playerControlMode: 'off', playerControlMoving: false, playerControlDestination: null, pointerLocked: false });
+          try { document.exitPointerLock?.(); } catch {}
+        }
+      } else if (event === 'player.moved' && payload) {
+        const cs = payload as PlayerControlState;
+        const cur = get();
+        const wasMoving = cur.playerControlMoving;
+        const posPatch: Partial<GameStore> =
+          typeof cs.x === 'number' && typeof cs.y === 'number' && typeof cs.z === 'number'
+            ? { playerControlPos: { x: cs.x, y: cs.y, z: cs.z } }
+            : {};
+        if (!cs.controlling) {
+          const patch: Partial<GameStore> = { ...posPatch };
+          if (cur.playerControlMode === 'firstPerson') {
+            patch.playerControlMode = 'off';
+            patch.pointerLocked = false;
+            try { document.exitPointerLock?.(); } catch {}
+          }
+          if (cur.playerControlMoving) {
+            patch.playerControlMoving = false;
+            patch.playerControlDestination = null;
+          }
+          if (Object.keys(patch).length) set(patch);
+        } else {
+          // First-person mode is only adopted after the enter RPC succeeds; follow is the server's
+          // internal RTS movement mode and never becomes a persistent client selection state.
+          const patch: Partial<GameStore> = { ...posPatch };
+          if (cur.playerControlMoving !== Boolean(cs.moving)) patch.playerControlMoving = Boolean(cs.moving);
+          if (!cs.moving && cur.playerControlDestination) patch.playerControlDestination = null;
+          if (Object.keys(patch).length) set(patch);
+          if (cs.arrived && wasMoving) get().pushToast('success', '已到达目标位置');
+          if (cs.stuck) {
+            set({ playerControlMoving: false, playerControlDestination: null });
+            get().pushToast('error', '移动受阻，已停止。请尝试靠近一点或换条路线');
+          }
+        }
       } else if (event === 'menu.updated') {
+        releasePointerLockForUi();
         set({ activeMachine: payload as MachineMenuState });
       } else if (event === 'player.updated') {
         set({ player: payload as PlayerState });
@@ -1707,13 +2433,101 @@ export const useGameStore = create<GameStore>((set, get) => ({
     await get().refreshAll();
   },
 
-  refreshAll: async () => {
-    if (refreshInflight) return refreshInflight;
+  refreshAll: async (force = false) => {
+    if (force) {
+      refreshEpoch++;
+      refreshInflight = null;
+    } else if (refreshInflight) {
+      return refreshInflight;
+    }
     const epoch = refreshEpoch;
     const stale = () => epoch !== refreshEpoch;
     refreshInflight = (async () => {
       try {
         set({ loading: !get().world, error: null });
+        // Wait briefly for the live WebSocket so Wave 1 does not fall back to CORS-blocked HTTP /rpc.
+        if (gatewayClient.isDirectMode() && !gatewayClient.isLocalMockMode()) {
+          await gatewayClient.waitUntilOpen(2500);
+          if (stale()) return;
+        }
+        // In direct mode, restore saved skin-station auth BEFORE world.snapshot so the snapshot
+        // loads the player's actual island/dimension instead of an unbound guest origin.
+        if (
+          gatewayClient.isDirectMode() &&
+          !gatewayClient.isLocalMockMode() &&
+          !authRestoreAttempted &&
+          !authExplicitlyLoggedOut
+        ) {
+          const activeAcc = getActiveDirectAccount();
+          if (activeAcc) {
+            authRestoreAttempted = true;
+            const restored = await gatewayClient
+              .call<AuthLoginResult>('auth.restore', {
+                provider: activeAcc.provider ?? 'yggdrasil',
+                accessToken: activeAcc.accessToken,
+                ...(activeAcc.clientToken ? { clientToken: activeAcc.clientToken } : {}),
+                ...(activeAcc.refreshToken ? { refreshToken: activeAcc.refreshToken } : {}),
+                uuid: activeAcc.uuid,
+                name: activeAcc.name,
+                ...(activeAcc.yggdrasilUrl ? { yggdrasilUrl: activeAcc.yggdrasilUrl } : {}),
+              })
+              .catch(() => null);
+            if (stale()) return;
+            if (restored?.ok && restored.restored && restored.session) {
+              const provider: AuthProvider = restored.session.provider ?? restored.provider ?? activeAcc.provider ?? 'yggdrasil';
+              if (restored.refreshed && restored.accessToken) {
+                const list = upsertDirectAccount({
+                  provider,
+                  accessToken: restored.accessToken,
+                  clientToken: restored.clientToken ?? activeAcc.clientToken,
+                  refreshToken: restored.refreshToken ?? activeAcc.refreshToken,
+                  uuid: restored.session.uuid,
+                  name: restored.session.name,
+                  skinUrl: restored.session.skinUrl ?? activeAcc.skinUrl,
+                  yggdrasilUrl: restored.yggdrasilUrl ?? activeAcc.yggdrasilUrl,
+                  updatedAt: Date.now(),
+                });
+                set({ savedAccounts: list });
+              }
+              const hasSaved = Boolean(restored.hasSavedLocation);
+              const serverView =
+                hasSaved && restored.spawn
+                  ? cameraViewFromServerSpawn(restored.spawn as unknown as Record<string, unknown>)
+                  : null;
+              const useServerView = Boolean(serverView && !hadLocalViewAtConnect);
+              if (useServerView) hadLocalViewAtConnect = true;
+              set((s) => ({
+                authInfo: {
+                  ...(s.authInfo ?? { yggdrasilUrl: null, serverBound: false, loggedIn: false }),
+                  loggedIn: true,
+                  provider,
+                  isOp: Boolean(restored.session!.isOp ?? restored.player?.isOp),
+                  opLevel: restored.session!.opLevel ?? restored.player?.opLevel ?? 0,
+                  hasSavedLocation: hasSaved,
+                  uuid: restored.session!.uuid,
+                  name: restored.session!.name,
+                  skinUrl: restored.session!.skinUrl,
+                },
+                ...(restored.player ? { player: restored.player } : {}),
+                ...(hasSaved && restored.spawn ? { serverSavedLocation: { ...restored.spawn } } : {}),
+                ...(useServerView && serverView
+                  ? {
+                      worldCenter: {
+                        x: Math.floor(serverView.x),
+                        z: Math.floor(serverView.z),
+                        ...(serverView.dimension ? { dimension: serverView.dimension } : {}),
+                      },
+                    }
+                  : {}),
+              }));
+              if (useServerView && serverView) {
+                saveLocalCameraView(get().activeServer || gatewayClient.getServer(), serverView);
+                get().requestCameraView(serverView, true);
+              }
+              get().pushToast('success', `已自动恢复${provider === 'microsoft' ? '微软正版' : '皮肤站'}登录：${restored.session.name}`);
+            }
+          }
+        }
         // Fetch fast core state first so 3D island renders immediately
         const radius = get().worldRadius;
         const center = get().worldCenter;
@@ -1743,6 +2557,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
         }));
         void clientAssets.ensureBlockModels(world.palette.map((p) => p.id));
         void soundManager.load(get().handshake?.mcVersion || '1.21.1');
+        if (get().enteredWorld) void get().refreshChunksMap();
 
         // Wave 2 (secondary panels batch — avoids cross-province burst congestion)
         const [ae2, quests, chatHistory, initialMobs] = await Promise.all([
@@ -1766,9 +2581,11 @@ export const useGameStore = create<GameStore>((set, get) => ({
                 const activeAcc = getActiveDirectAccount();
                 if (!activeAcc) return Promise.resolve(null);
                 return gatewayClient
-                  .call<AuthLoginResult & { restored?: boolean; refreshed?: boolean }>('auth.restore', {
+                  .call<AuthLoginResult>('auth.restore', {
+                    provider: activeAcc.provider ?? 'yggdrasil',
                     accessToken: activeAcc.accessToken,
                     ...(activeAcc.clientToken ? { clientToken: activeAcc.clientToken } : {}),
+                    ...(activeAcc.refreshToken ? { refreshToken: activeAcc.refreshToken } : {}),
                     uuid: activeAcc.uuid,
                     name: activeAcc.name,
                     ...(activeAcc.yggdrasilUrl ? { yggdrasilUrl: activeAcc.yggdrasilUrl } : {}),
@@ -1776,8 +2593,10 @@ export const useGameStore = create<GameStore>((set, get) => ({
                   .then((r) => {
                     if (r?.ok && r.session && r.refreshed && r.accessToken) {
                       const list = upsertDirectAccount({
+                        provider: r.session.provider ?? r.provider ?? activeAcc.provider ?? 'yggdrasil',
                         accessToken: r.accessToken,
                         clientToken: r.clientToken ?? activeAcc.clientToken,
+                        refreshToken: r.refreshToken ?? activeAcc.refreshToken,
                         uuid: r.session.uuid,
                         name: r.session.name,
                         skinUrl: r.session.skinUrl ?? activeAcc.skinUrl,
@@ -1804,6 +2623,9 @@ export const useGameStore = create<GameStore>((set, get) => ({
             .then((restored) => {
               if (!restored?.ok || !restored.restored || !restored.session) return;
               const hasSaved = Boolean(restored.hasSavedLocation);
+              const serverView = hasSaved && restored.spawn ? cameraViewFromServerSpawn(restored.spawn as unknown as Record<string, unknown>) : null;
+              const useServerView = Boolean(serverView && !hadLocalViewAtConnect);
+              if (useServerView) hadLocalViewAtConnect = true;
               set((s) => ({
                 authInfo: {
                   yggdrasilUrl: s.authInfo?.yggdrasilUrl ?? null,
@@ -1815,29 +2637,32 @@ export const useGameStore = create<GameStore>((set, get) => ({
                   skinUrl: restored.session!.skinUrl,
                 },
                 ...(restored.player ? { player: restored.player } : {}),
-                ...(hasSaved && restored.spawn
-                  ? { worldCenter: { x: Math.floor(restored.spawn.x), z: Math.floor(restored.spawn.z), dimension: restored.spawn.dimension } }
+                ...(hasSaved && restored.spawn ? { serverSavedLocation: { ...restored.spawn } } : {}),
+                ...(useServerView && serverView
+                  ? { worldCenter: { x: Math.floor(serverView.x), z: Math.floor(serverView.z), ...(serverView.dimension ? { dimension: serverView.dimension } : {}) } }
                   : {}),
               }));
               void gatewayClient
                 .call<QuestBookData>('quests.book')
                 .then((q) => set({ quests: q }))
                 .catch(() => {});
-              if (hasSaved && restored.spawn) {
-                const sp = restored.spawn;
+              if (useServerView && serverView) {
+                // No local snapshot yet: adopt the coordinates/orientation saved on the server directly.
+                // This is a view restore, not a world.teleport action.
+                saveLocalCameraView(get().activeServer || gatewayClient.getServer(), serverView);
+                get().requestCameraView(serverView, true);
                 void gatewayClient
                   .call<WorldSnapshot>('world.snapshot', {
                     radius: get().worldRadius,
-                    centerX: Math.floor(sp.x),
-                    centerZ: Math.floor(sp.z),
-                    dimension: sp.dimension,
+                    centerX: Math.floor(serverView.x),
+                    centerZ: Math.floor(serverView.z),
+                    ...(serverView.dimension ? { dimension: serverView.dimension } : {}),
                   })
                   .then((w) => {
                     set((s) => ({ world: w, worldVersion: s.worldVersion + 1, droppedItems: w.droppedItems ?? s.droppedItems }));
                     void clientAssets.ensureBlockModels(w.palette.map((p) => p.id));
                   })
                   .catch(() => {});
-                get().focusCameraOn(sp.x, sp.y, sp.z);
               }
               get().pushToast('success', `已自动恢复皮肤站登录：${restored.session.name}`);
             })
@@ -1874,6 +2699,10 @@ export const useGameStore = create<GameStore>((set, get) => ({
         // Pending RPCs from the previous server are rejected with "Switching server" by reconnect();
         // never surface that as an error state or let it clobber the new server's loading state.
         if (stale()) return;
+        if (!gatewayClient.getConnectionState().connected) {
+          set({ loading: false });
+          return;
+        }
         set({ loading: false, error: err instanceof Error ? err.message : String(err) });
       } finally {
         if (!stale()) refreshInflight = null;
@@ -1883,6 +2712,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
   },
 
   togglePanel: (panel, force) => {
+    releasePointerLockForUi();
     set((s) => {
       const nextVal = force !== undefined ? force : !s.ui[panel];
       const nextUi = { ...s.ui, [panel]: nextVal };
@@ -2042,31 +2872,34 @@ export const useGameStore = create<GameStore>((set, get) => ({
           gatewayClient.reconnect();
         }
         try {
-          const json = await gatewayClient.call<AuthLoginResult & { refreshed?: boolean }>('auth.restore', {
+          const json = await gatewayClient.call<AuthLoginResult>('auth.restore', {
+            provider: rec.provider ?? 'yggdrasil',
             accessToken: rec.accessToken,
             ...(rec.clientToken ? { clientToken: rec.clientToken } : {}),
+            ...(rec.refreshToken ? { refreshToken: rec.refreshToken } : {}),
             uuid: rec.uuid,
             name: rec.name,
             ...(rec.yggdrasilUrl ? { yggdrasilUrl: rec.yggdrasilUrl } : {}),
           });
           if (json.ok && json.session) {
-            const list = json.refreshed && json.accessToken
-              ? upsertDirectAccount({
-                  accessToken: json.accessToken,
-                  clientToken: json.clientToken ?? rec.clientToken,
-                  uuid: json.session.uuid,
-                  name: json.session.name,
-                  skinUrl: json.session.skinUrl ?? rec.skinUrl,
-                  yggdrasilUrl: json.yggdrasilUrl ?? rec.yggdrasilUrl,
-                  updatedAt: Date.now(),
-                })
-              : setActiveDirectAccount(uuid);
+            const provider: AuthProvider = json.session.provider ?? json.provider ?? rec.provider ?? 'yggdrasil';
+            const list = upsertDirectAccount({
+              provider,
+              accessToken: json.accessToken ?? rec.accessToken,
+              clientToken: json.clientToken ?? rec.clientToken,
+              refreshToken: json.refreshToken ?? rec.refreshToken,
+              uuid: json.session.uuid,
+              name: json.session.name,
+              skinUrl: json.session.skinUrl ?? rec.skinUrl,
+              yggdrasilUrl: json.yggdrasilUrl ?? rec.yggdrasilUrl,
+              updatedAt: Date.now(),
+            });
             set((s) => ({
               savedAccounts: list,
               authInfo: {
-                yggdrasilUrl: s.authInfo?.yggdrasilUrl ?? null,
-                serverBound: Boolean(s.authInfo?.serverBound),
+                ...(s.authInfo ?? { yggdrasilUrl: null, serverBound: false, loggedIn: false }),
                 loggedIn: true,
+                provider,
                 spectator: false,
                 isOp: Boolean(json.session!.isOp ?? json.player?.isOp),
                 opLevel: json.session!.opLevel ?? json.player?.opLevel ?? 0,
@@ -2076,6 +2909,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
                 skinUrl: json.session!.skinUrl,
               },
               ...(json.player ? { player: json.player } : {}),
+              ...(json.spawn ? { serverSavedLocation: { ...json.spawn } } : {}),
             }));
             get().pushToast('success', `已切换账号：${json.session.name}`);
             if (get().enteredWorld) await get().refreshAll();
@@ -2116,6 +2950,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
             skinUrl: json.session!.skinUrl,
           },
           ...(json.player ? { player: json.player } : {}),
+              ...(json.spawn ? { serverSavedLocation: { ...json.spawn } } : {}),
         }));
         get().pushToast('success', `已切换账号：${json.session.name}`);
         if (get().enteredWorld) await get().refreshAll();
@@ -2133,17 +2968,22 @@ export const useGameStore = create<GameStore>((set, get) => ({
       const rec = getDirectAccountByUuid(uuid);
       if (rec) {
         try {
-          const json = await gatewayClient.call<AuthLoginResult & { refreshed?: boolean }>('auth.restore', {
+          const json = await gatewayClient.call<AuthLoginResult>('auth.restore', {
+            provider: rec.provider ?? 'yggdrasil',
             accessToken: rec.accessToken,
             ...(rec.clientToken ? { clientToken: rec.clientToken } : {}),
+            ...(rec.refreshToken ? { refreshToken: rec.refreshToken } : {}),
             uuid: rec.uuid,
             name: rec.name,
             ...(rec.yggdrasilUrl ? { yggdrasilUrl: rec.yggdrasilUrl } : {}),
           });
           if (json.ok && json.session) {
+            const provider: AuthProvider = json.session.provider ?? json.provider ?? rec.provider ?? 'yggdrasil';
             const list = upsertDirectAccount({
+              provider,
               accessToken: json.accessToken ?? rec.accessToken,
               clientToken: json.clientToken ?? rec.clientToken,
+              refreshToken: json.refreshToken ?? rec.refreshToken,
               uuid: json.session.uuid,
               name: json.session.name,
               skinUrl: json.session.skinUrl ?? rec.skinUrl,
@@ -2153,9 +2993,9 @@ export const useGameStore = create<GameStore>((set, get) => ({
             set((s) => ({
               savedAccounts: list,
               authInfo: {
-                yggdrasilUrl: s.authInfo?.yggdrasilUrl ?? null,
-                serverBound: Boolean(s.authInfo?.serverBound),
+                ...(s.authInfo ?? { yggdrasilUrl: null, serverBound: false, loggedIn: false }),
                 loggedIn: true,
+                provider,
                 spectator: false,
                 isOp: Boolean(json.session!.isOp ?? json.player?.isOp),
                 opLevel: json.session!.opLevel ?? json.player?.opLevel ?? 0,
@@ -2165,6 +3005,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
                 skinUrl: json.session!.skinUrl,
               },
               ...(json.player ? { player: json.player } : {}),
+              ...(json.spawn ? { serverSavedLocation: { ...json.spawn } } : {}),
             }));
             get().pushToast('success', `已更新登录信息：${json.session.name}`);
           } else {
@@ -2204,6 +3045,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
             skinUrl: json.session!.skinUrl,
           },
           ...(json.player ? { player: json.player } : {}),
+              ...(json.spawn ? { serverSavedLocation: { ...json.spawn } } : {}),
         }));
         get().pushToast('success', `已更新登录信息：${json.session.name}`);
       } else {
@@ -2253,12 +3095,52 @@ export const useGameStore = create<GameStore>((set, get) => ({
     const target = (serverAddress ?? gatewayClient.getServer()).trim();
     // Retry session restore every time we enter from the portal (first attempt may race the socket).
     authRestoreAttempted = false;
-    set({ enteredWorld: true });
+    uiSessionReady = false;
+    const savedView = loadLocalCameraView(target || gatewayClient.getServer() || get().activeServer);
+    hadLocalViewAtConnect = Boolean(savedView);
+    set({
+      enteredWorld: true,
+      ...(savedView
+        ? {
+            cameraView: savedView,
+            worldCenter: { x: Math.floor(savedView.x), z: Math.floor(savedView.z), ...(savedView.dimension ? { dimension: savedView.dimension } : {}) },
+          }
+        : {}),
+    });
+    if (savedView) get().requestCameraView(savedView, true);
     if (target && target !== gatewayClient.getServer()) {
       await get().switchServer(target);
     } else {
-      await get().refreshAll();
+      await get().refreshAll(true);
     }
+    // Safety net: ensure loaded terrain actually covers the active worldCenter & dimension.
+    const st = get();
+    const wc = st.worldCenter;
+    const rw = st.world;
+    const needsSnap =
+      !rw ||
+      (wc !== null &&
+        ((wc.dimension && wc.dimension !== rw.dimension) ||
+          wc.x < rw.origin.x ||
+          wc.x >= rw.origin.x + rw.size[0] ||
+          wc.z < rw.origin.z ||
+          wc.z >= rw.origin.z + rw.size[2]));
+    if (needsSnap && gatewayClient.getConnectionState().connected) {
+      try {
+        const snap = await gatewayClient.call<WorldSnapshot>('world.snapshot', {
+          radius: st.worldRadius,
+          ...(wc ? { centerX: wc.x, centerZ: wc.z, ...(wc.dimension ? { dimension: wc.dimension } : {}) } : {}),
+        });
+        set((s) => ({
+          world: snap,
+          worldVersion: s.worldVersion + 1,
+          droppedItems: snap.droppedItems ?? s.droppedItems,
+        }));
+        void clientAssets.ensureBlockModels(snap.palette.map((p) => p.id));
+      } catch {}
+    }
+    void get().refreshChunksMap();
+    await get().restorePersistedUi();
   },
 
   returnToPortal: () => {
@@ -2274,6 +3156,10 @@ export const useGameStore = create<GameStore>((set, get) => ({
     refreshInflight = null;
     gatewayClient.setServer(next || null);
     authRestoreAttempted = false;
+    uiSessionReady = false;
+    uiSessionRestoreScope = null;
+    const savedView = loadLocalCameraView(next || gatewayClient.getServer());
+    hadLocalViewAtConnect = Boolean(savedView);
     set({
       activeServer: next,
       loading: true,
@@ -2282,6 +3168,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
       world: null,
       player: null,
       authInfo: null,
+      serverSavedLocation: null,
       ae2: null,
       quests: null,
       openMachines: [],
@@ -2289,8 +3176,11 @@ export const useGameStore = create<GameStore>((set, get) => ({
       createFilterModal: null,
       createFilterEmbedded: {},
       catalog: null,
-      worldCenter: null,
+      worldCenter: savedView ? { x: Math.floor(savedView.x), z: Math.floor(savedView.z), ...(savedView.dimension ? { dimension: savedView.dimension } : {}) } : null,
+      cameraView: savedView,
+      cameraViewRequest: null,
     });
+    if (savedView) get().requestCameraView(savedView, true);
     gatewayClient.reconnect();
     await get().refreshAll();
     void get().fetchServerPresets();
@@ -2382,6 +3272,19 @@ export const useGameStore = create<GameStore>((set, get) => ({
 
   openJeiRecipe: (itemId, tab = 'recipes') => {
     set((s) => ({ jeiSelectedItem: itemId || null, jeiTab: tab, ui: { ...s.ui, jei: true } }));
+  },
+
+  setJeiGiveMode: (enabled) => {
+    try { localStorage.setItem(JEI_GIVE_MODE_KEY, enabled ? '1' : '0'); } catch {}
+    set({ jeiGiveMode: enabled });
+    get().pushToast('info', enabled
+      ? 'JEI 已切换为取物模式：点击物品获取一组（右键仍可查配方）'
+      : 'JEI 已切换为查看配方模式');
+  },
+
+  setHomeCommand: (command) => {
+    try { localStorage.setItem(HOME_COMMAND_KEY, command); } catch {}
+    set({ homeCommand: command });
   },
 
   toggleBookmark: (itemId) => {
@@ -2488,7 +3391,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
     try {
       const player = await gatewayClient.call<PlayerState>('player.setCreative', { creative });
       set({ player });
-      get().pushToast('success', creative ? '已切换至创造模式（无限放置 / 中键吸取 / JEI 取物）' : '已切换回生存模式');
+      get().pushToast('success', creative ? '已切换至创造模式（无限放置 / 中键吸取 / 飞行）' : '已切换回生存模式');
     } catch (err) {
       get().pushToast('error', err instanceof Error ? err.message : String(err));
     }
@@ -2535,7 +3438,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
 
   setHoverPos: (pos) => set({ hoverPos: pos }),
 
-  pickBlockAt: async (x, y, z) => {
+  pickBlockAt: async (x, y, z, hitInfo) => {
     const { world, player, itemMap } = get();
     if (!world || !player) return;
     const [sx, sy, sz] = world.size;
@@ -2545,14 +3448,59 @@ export const useGameStore = create<GameStore>((set, get) => ({
     if (lx < 0 || lx >= sx || ly < 0 || ly >= sy || lz < 0 || lz >= sz) return;
     const st = world.palette[world.blocks[lx + sx * (lz + sz * ly)]];
     if (!st || st.id === 'minecraft:air') return;
-    const itemId = st.id;
-    const label = getLocalizedNameFromMap(itemId, itemMap);
+    let itemId = st.id;
+    // Resolve AE2 cable_bus multipart to the exact clicked part or center cable item (never raw ae2:cable_bus).
+    if (st.id === 'ae2:cable_bus') {
+      const cb = world.blockEntities?.[`${x},${y},${z}`]?.extra?.cableBus as
+        | { cableItem?: string; parts?: Record<string, { itemId?: string }> }
+        | undefined;
+      if (cb) {
+        const parts = cb.parts ?? {};
+        let pickedPart: string | undefined;
+        const h = hitInfo?.hit;
+        if (h) {
+          const edgeDist: Array<[BlockFace, number]> = [
+            ['west', h.x],
+            ['east', 1 - h.x],
+            ['down', h.y],
+            ['up', 1 - h.y],
+            ['north', h.z],
+            ['south', 1 - h.z],
+          ];
+          edgeDist.sort((a, b) => a[1] - b[1]);
+          for (const [f, d] of edgeDist) {
+            if (d <= 0.30 && parts[f]?.itemId) {
+              pickedPart = parts[f].itemId;
+              break;
+            }
+          }
+        }
+        if (!pickedPart && !cb.cableItem && hitInfo?.face && parts[hitInfo.face]?.itemId) {
+          pickedPart = parts[hitInfo.face].itemId;
+        }
+        if (pickedPart) itemId = pickedPart;
+        else if (cb.cableItem) itemId = cb.cableItem;
+        else {
+          const firstPart = Object.values(parts).find((p) => p?.itemId)?.itemId;
+          if (firstPart) itemId = firstPart;
+        }
+      }
+    }
     try {
-      const nextPlayer = await gatewayClient.call<PlayerState>('player.pickBlock', { itemId });
+      const nextPlayer = await gatewayClient.call<PlayerState & { pickedItemId?: string }>('player.pickBlock', {
+        itemId,
+        x,
+        y,
+        z,
+        ...(hitInfo?.face ? { face: hitInfo.face } : {}),
+        ...(hitInfo?.hit ? { hit: hitInfo.hit } : {}),
+      });
+      const resolvedId = nextPlayer.pickedItemId || itemId;
+      const label = getLocalizedNameFromMap(resolvedId, itemMap);
       set({ player: nextPlayer });
-      if (nextPlayer.hotbar[nextPlayer.selectedHotbar] === itemId) {
+      if (nextPlayer.hotbar[nextPlayer.selectedHotbar] === resolvedId) {
         get().pushToast('info', `已选取：${label} → 热栏 #${nextPlayer.selectedHotbar + 1}`);
-      } else {
+      } else if (resolvedId && resolvedId !== 'ae2:cable_bus') {
         get().pushToast('info', `背包中没有 ${label}（切换创造模式可直接吸取）`);
       }
     } catch (err) {
@@ -2705,7 +3653,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
     }
   },
 
-  useBlock: async (x, y, z, face, shift) => {
+  useBlock: async (x, y, z, face, shift, opts) => {
     const auth = get().authInfo;
     if (!canEditWorldAt(auth, x, z, get().world?.dimension)) {
       get().pushToast('info', worldEditDeniedMessage(auth));
@@ -2727,6 +3675,8 @@ export const useGameStore = create<GameStore>((set, get) => ({
         z,
         face,
         ...(shift ? { shift: true } : {}),
+        ...(opts?.hit ? { hit: opts.hit } : {}),
+        ...(opts?.look ? { look: opts.look } : {}),
       });
       if (res.player) set({ player: res.player });
       if (res.blockEntity) {
@@ -2752,6 +3702,13 @@ export const useGameStore = create<GameStore>((set, get) => ({
       }
       if (res.action === 'open_crafting') {
         set((s) => ({ ui: { ...s.ui, workbenchDock: true } }));
+        return true;
+      } else if (res.action === 'bind_ae2_network') {
+        get().pushToast('success', res.message || '已绑定 AE2 无线网络');
+        try {
+          const ae2 = await gatewayClient.call<AeNetworkStatus>('ae2.status');
+          set({ ae2, ae2DirectTerminal: false });
+        } catch {}
         return true;
       } else if (res.action === 'open_ae2_pattern_access') {
         get().toggleAe2PatternAccess(true);
@@ -3117,7 +4074,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
     }
   },
 
-  smartRightClick: async (x, y, z, nx, ny, nz, face, facing) => {
+  smartRightClick: async (x, y, z, nx, ny, nz, face, facing, opts) => {
     const tx = x + nx;
     const ty = y + ny;
     const tz = z + nz;
@@ -3136,13 +4093,14 @@ export const useGameStore = create<GameStore>((set, get) => ({
           face,
           facing,
           itemId,
+          ...(opts?.hit ? { hitLocalY: opts.hit.y } : {}),
         });
         if (predicted) {
           preApplied = applyOptimisticEditsToStore([{ x: tx, y: ty, z: tz, state: predicted, blockEntity: null }]);
         }
       }
     }
-    const used = await get().useBlock(x, y, z, face);
+    const used = await get().useBlock(x, y, z, face, opts?.shift, { hit: opts?.hit, look: opts?.look });
     if (!used) {
       await get().placeBlock(tx, ty, tz, face, facing, undefined, preApplied ? { preApplied } : undefined);
     } else if (preApplied) {
@@ -3150,10 +4108,31 @@ export const useGameStore = create<GameStore>((set, get) => ({
     }
   },
 
+  useHeldItem: async (opts) => {
+    try {
+      const res = await gatewayClient.call<{
+        action: string;
+        consumed?: boolean;
+        usingItem?: boolean;
+        message?: string;
+        player?: PlayerState;
+      }>('world.useItem', {
+        ...(opts?.shift ? { shift: true } : {}),
+        ...(opts?.look ? { look: opts.look } : {}),
+      });
+      if (res.player) set({ player: res.player });
+    } catch (err) {
+      get().pushToast('error', err instanceof Error ? err.message : String(err));
+    }
+  },
+
   inspectBlock: async (x, y, z) => {
     const toolId = heldItemIdOf(get().player) ?? '';
+    const seq = ++jadeInspectSeq;
     try {
       const jade = await gatewayClient.call<JadeInspectResult>('world.inspect', { x, y, z });
+      // A newer inspect (mouse moved / finger retargeted) or clearJade() superseded this response.
+      if (seq !== jadeInspectSeq) return;
       set({ jade });
       // Hovering already warms the mining cache, so the first click on a block knows its destroyTicks.
       if (jade?.state?.id && typeof jade.destroyTicks === 'number') {
@@ -3199,7 +4178,10 @@ export const useGameStore = create<GameStore>((set, get) => ({
     }
   },
 
-  clearJade: () => set({ jade: null }),
+  clearJade: () => {
+    jadeInspectSeq++;
+    set({ jade: null });
+  },
 
   pickupItem: async (entityId) => {
     try {
@@ -3267,36 +4249,37 @@ export const useGameStore = create<GameStore>((set, get) => ({
     }
   },
 
-  openMachine: async (x, y, z) => {
+  openMachine: async (x, y, z, restore) => {
     const auth = get().authInfo;
-    if (!canEditWorldAt(auth, x, z, get().world?.dimension)) {
+    if (!restore && !canEditWorldAt(auth, x, z, get().world?.dimension)) {
       get().pushToast('info', worldEditDeniedMessage(auth));
       return;
     }
     const menu = await gatewayClient.call<MachineMenuState>('menu.open', { x, y, z });
     const winId = `${menu.pos.x},${menu.pos.y},${menu.pos.z}${menu.face ? `:${menu.face}` : ''}`;
     set((s) => {
-      const nextZ = s.topZIndex + 1;
+      const nextZ = restore ? Math.max(restore.zIndex, s.topZIndex + 1) : s.topZIndex + 1;
       const existing = s.openMachines.find((w) => w.id === winId);
       const nextMachines = existing
-        ? s.openMachines.map((w) => (w.id === winId ? { ...w, menu, zIndex: nextZ } : w))
+        ? s.openMachines.map((w) => (w.id === winId ? { ...w, menu, zIndex: restore ? restore.zIndex : nextZ } : w))
         : [
             ...s.openMachines,
             {
               id: winId,
               menu,
-              x: 190 + (s.openMachines.length % 5) * 32,
-              y: 66 + (s.openMachines.length % 5) * 28,
-              zIndex: nextZ,
+              x: restore ? restore.x : 190 + (s.openMachines.length % 5) * 32,
+              y: restore ? restore.y : 66 + (s.openMachines.length % 5) * 28,
+              zIndex: restore ? restore.zIndex : nextZ,
             },
           ];
       return {
         topZIndex: nextZ,
         openMachines: nextMachines,
         activeMachine: menu,
-        ui: { ...s.ui, workbenchDock: true },
+        ...(restore ? {} : { ui: { ...s.ui, workbenchDock: true } }),
       };
     });
+    releasePointerLockForUi();
   },
 
   updateMachineMenu: (id, menu) => {
@@ -3342,12 +4325,57 @@ export const useGameStore = create<GameStore>((set, get) => ({
           activeMachine: res.menu ?? st.activeMachine,
           player: res.player ?? st.player,
         }));
-        soundManager.playEvent('minecraft:ui.button.click', { volume: 0.32 });
+        soundManager.playEvent(
+          cur.blockId?.startsWith('mekanism:') ? 'mekanism:gui.digital_beep_on' : 'minecraft:ui.button.click',
+          { volume: cur.blockId?.startsWith('mekanism:') ? 0.28 : 0.32 },
+        );
       } else if (res.player) {
         set({ player: res.player });
       }
     } catch (err) {
       get().pushToast('error', err instanceof Error ? err.message : String(err));
+    }
+  },
+
+  machineAction: async (params) => {
+    const s = get();
+    const targetWin = params.machineId
+      ? s.openMachines.find((w) => w.id === params.machineId)
+      : [...s.openMachines].sort((a, b) => b.zIndex - a.zIndex)[0];
+    const cur = targetWin?.menu ?? s.activeMachine;
+    if (!cur) return false;
+    const { machineId: _ignored, ...rest } = params;
+    try {
+      const res = await gatewayClient.call<{
+        menu: MachineMenuState;
+        player?: PlayerState;
+      }>('menu.action', {
+        x: cur.pos.x,
+        y: cur.pos.y,
+        z: cur.pos.z,
+        ...(cur.face ? { face: cur.face } : {}),
+        ...rest,
+      });
+      if (res.menu) {
+        const dstWinId = `${res.menu.pos.x},${res.menu.pos.y},${res.menu.pos.z}${res.menu.face ? `:${res.menu.face}` : ''}`;
+        set((st) => ({
+          openMachines: st.openMachines.map((w) => (w.id === dstWinId ? { ...w, menu: res.menu } : w)),
+          activeMachine: res.menu,
+          player: res.player ?? st.player,
+        }));
+        soundManager.playEvent(
+          cur.blockId?.startsWith('mekanism:') ? 'mekanism:gui.digital_beep_on' : 'minecraft:ui.button.click',
+          { volume: cur.blockId?.startsWith('mekanism:') ? 0.28 : 0.32 },
+        );
+        return true;
+      } else if (res.player) {
+        set({ player: res.player });
+        return true;
+      }
+      return false;
+    } catch (err) {
+      get().pushToast('error', err instanceof Error ? err.message : String(err));
+      return false;
     }
   },
 
@@ -3429,6 +4457,67 @@ export const useGameStore = create<GameStore>((set, get) => ({
     }
   },
 
+  aeStoreAllBackpack: async (includeHotbar = false) => {
+    const player = get().player;
+    const directTerminal = get().ae2DirectTerminal;
+    if (!player) return;
+    const totals = new Map<string, number>();
+    if (Array.isArray(player.slots) && player.slots.length > 0) {
+      const start = includeHotbar ? 0 : 9;
+      const end = Math.min(62, player.slots.length - 1);
+      for (let i = start; i <= end; i++) {
+        const slot = player.slots[i];
+        if (!slot || slot.ae || !slot.id || slot.count <= 0) continue;
+        totals.set(slot.id, (totals.get(slot.id) ?? 0) + slot.count);
+      }
+    } else if (player.inventory) {
+      for (const [itemId, count] of Object.entries(player.inventory)) {
+        if (itemId && count > 0) totals.set(itemId, count);
+      }
+    }
+    if (totals.size === 0) {
+      get().pushToast(
+        'info',
+        includeHotbar
+          ? '背包和快捷栏为空，没有可存入的物品'
+          : '背包（9~62格）没有可存入的物品；按住 Shift 点击可连同快捷栏存入',
+      );
+      return;
+    }
+    let latestAe2: AeNetworkStatus | null = null;
+    let storedTypes = 0;
+    let storedCount = 0;
+    let failedCount = 0;
+    for (const [itemId, amount] of totals.entries()) {
+      try {
+        latestAe2 = await gatewayClient.call<AeNetworkStatus>('ae2.store', {
+          itemId,
+          amount,
+          directTerminal,
+        });
+        storedTypes += 1;
+        storedCount += amount;
+      } catch {
+        failedCount += 1;
+      }
+    }
+    try {
+      const nextPlayer = await gatewayClient.call<PlayerState>('player.state');
+      set({
+        ...(latestAe2 ? { ae2: latestAe2 } : {}),
+        player: nextPlayer,
+      });
+    } catch {
+      if (latestAe2) set({ ae2: latestAe2 });
+    }
+    if (storedCount > 0) {
+      const suffix = failedCount > 0 ? `（${failedCount} 种未能存入）` : '';
+      get().pushToast('success', `已存入 ${storedTypes} 种共 ${storedCount} 件物品到 ME 网络${suffix}`);
+    } else {
+      get().pushToast('error', '未能存入任何物品，请检查 ME 存储空间或权限');
+    }
+  },
+
   aeExtract: async (itemId, amount) => {
     try {
       const ae2 = await gatewayClient.call<AeNetworkStatus>('ae2.extract', {
@@ -3448,10 +4537,33 @@ export const useGameStore = create<GameStore>((set, get) => ({
   aeCraftSubmit: async (planId, itemId, amount) => {
     try {
       const ae2 = await gatewayClient.call<AeNetworkStatus>('ae2.craftSubmit', { planId, itemId, amount });
-      set({ ae2 });
+      set((s) => ({
+        ae2,
+        recentAeCrafts: [
+          { itemId, amount, startedAt: Date.now() },
+          ...s.recentAeCrafts.filter((r) => r.itemId !== itemId),
+        ].slice(0, 8),
+      }));
       get().pushToast('success', `已提交 AE2 自动合成任务 (${amount}x)`);
     } catch (err) {
       get().pushToast('error', err instanceof Error ? err.message : String(err));
+    }
+  },
+
+  dismissRecentAeCraft: (itemId) => {
+    set((s) => ({ recentAeCrafts: s.recentAeCrafts.filter((r) => r.itemId !== itemId) }));
+  },
+
+  clearRecentAeCrafts: () => {
+    set({ recentAeCrafts: [] });
+  },
+
+  refreshAe2Status: async () => {
+    try {
+      const ae2 = await gatewayClient.call<AeNetworkStatus>('ae2.status');
+      set({ ae2 });
+    } catch {
+      // Ignore silent polling errors
     }
   },
 
@@ -3689,6 +4801,32 @@ export const useGameStore = create<GameStore>((set, get) => ({
     }
   },
 }));
+
+useGameStore.subscribe((state, prev) => {
+  if (!uiSessionReady || !state.enteredWorld) return;
+  const changed =
+    state.openMachines !== prev.openMachines ||
+    state.openFluxWindows !== prev.openFluxWindows ||
+    state.ae2Window !== prev.ae2Window ||
+    state.ae2PatternAccessWindow !== prev.ae2PatternAccessWindow ||
+    state.ae2CpuWindow !== prev.ae2CpuWindow ||
+    state.ae2CraftReqWindow !== prev.ae2CraftReqWindow ||
+    state.ae2CraftReqTarget !== prev.ae2CraftReqTarget ||
+    state.teamsModalOpen !== prev.teamsModalOpen ||
+    state.ui.workbenchDock !== prev.ui.workbenchDock ||
+    state.ui.jei !== prev.ui.jei;
+  if (!changed) return;
+  if (uiSessionSaveTimer !== null) window.clearTimeout(uiSessionSaveTimer);
+  uiSessionSaveTimer = window.setTimeout(() => {
+    uiSessionSaveTimer = null;
+    persistUiSessionNow();
+  }, 120);
+});
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', persistUiSessionNow);
+  window.addEventListener('beforeunload', persistUiSessionNow);
+}
 
 gatewayClient.onClientLog((level, source, message, detail) => {
   useGameStore.getState().pushClientLog(level, source, message, detail);

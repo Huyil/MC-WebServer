@@ -5,6 +5,7 @@ export type BridgeMethod =
   | 'world.place'
   | 'world.break'
   | 'world.use'
+  | 'world.useItem'
   | 'world.createScrollGet'
   | 'world.createScrollSet'
   | 'world.inspect'
@@ -25,6 +26,7 @@ export type BridgeMethod =
   | 'menu.open'
   | 'menu.state'
   | 'menu.transfer'
+  | 'menu.action'
   | 'menu.close'
   | 'player.state'
   | 'player.setMode'
@@ -34,6 +36,10 @@ export type BridgeMethod =
   | 'player.setHotbarSlot'
   | 'player.pickBlock'
   | 'player.dropItem'
+  | 'player.control'
+  | 'player.moveTo'
+  | 'player.stopMove'
+  | 'player.input'
   | 'recipes.catalog'
   | 'recipes.preview'
   | 'recipes.craft'
@@ -61,6 +67,8 @@ export type BridgeMethod =
   | 'auth.login'
   | 'auth.restore'
   | 'auth.logout'
+  | 'auth.ms.start'
+  | 'auth.ms.poll'
   | 'chat.send'
   | 'chat.history'
   | 'session.close'
@@ -93,6 +101,7 @@ export type BridgeEventType =
   | 'quests.updated'
   | 'chat.message'
   | 'player.teleported'
+  | 'player.moved'
   | 'toast';
 
 export interface RpcRequest<P = unknown> {

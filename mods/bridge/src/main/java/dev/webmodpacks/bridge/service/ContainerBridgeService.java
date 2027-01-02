@@ -15,10 +15,12 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.Container;
+import net.minecraft.world.MenuProvider;
 import net.minecraft.world.Nameable;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.BrewingStandBlockEntity;
@@ -57,7 +59,8 @@ public class ContainerBridgeService {
     private static final Set<String> KNOWN_GUI_BLOCK_IDS = Set.of(
         "minecraft:jukebox",
         "minecraft:decorated_pot",
-        "minecraft:chiseled_bookshelf"
+        "minecraft:chiseled_bookshelf",
+        "create:basin"
     );
     // Display hosts with a real energy buffer (AA Display Stand) or a combined
     // display + fluid-container item handler (Reliquary pedestals).
@@ -142,6 +145,92 @@ public class ContainerBridgeService {
     private boolean isMekanismTile(BlockEntity be) {
         if (be == null) return false;
         return be.getClass().getName().startsWith("mekanism.");
+    }
+
+    /** Redirects Mekanism TileEntityBoundingBlock positions to their main BlockPos. */
+    public BlockPos resolveMainPos(ServerLevel level, BlockPos pos) {
+        if (level == null || pos == null) return pos;
+        BlockEntity be = level.getBlockEntity(pos);
+        if (be == null) return pos;
+        if ("mekanism.common.tile.TileEntityBoundingBlock".equals(be.getClass().getName())) {
+            try {
+                Object mainPos = be.getClass().getMethod("getMainPos").invoke(be);
+                if (mainPos instanceof BlockPos bp && !bp.equals(pos)) {
+                    return bp;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return pos;
+    }
+
+    /** Returns the formed Mekanism MultiblockData if the block entity belongs to a formed multiblock. */
+    private Object getMekMultiblockData(BlockEntity be) {
+        if (!isMekanismTile(be)) return null;
+        try {
+            Class<?> mbTileCls = Class.forName("mekanism.common.tile.prefab.TileEntityMultiblock");
+            Class<?> structTileCls = null;
+            try {
+                structTileCls = Class.forName("mekanism.common.tile.prefab.TileEntityStructuralMultiblock");
+            } catch (Throwable ignored) {}
+            if (mbTileCls.isInstance(be) || (structTileCls != null && structTileCls.isInstance(be))) {
+                Object mb = be.getClass().getMethod("getMultiblock").invoke(be);
+                if (mb != null) {
+                    boolean formed = Boolean.TRUE.equals(mb.getClass().getMethod("isFormed").invoke(mb));
+                    if (formed) return mb;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    /** Strict Mekanism GUI check: requires AttributeGui, hasGui() (when present), and formed multiblock if applicable. */
+    private boolean mekanismBlockHasGui(BlockState state, BlockEntity be) {
+        if (be == null || state == null) return false;
+        try {
+            if ("mekanism.common.tile.TileEntityBoundingBlock".equals(be.getClass().getName())) {
+                return false;
+            }
+            Class<?> attrCls = Class.forName("mekanism.common.block.attribute.Attribute");
+            Class<?> attrGuiCls = Class.forName("mekanism.common.block.attribute.AttributeGui");
+            Method hasAttr = attrCls.getMethod("has", Block.class, Class.class);
+            boolean hasGuiAttr = Boolean.TRUE.equals(hasAttr.invoke(null, state.getBlock(), attrGuiCls));
+            if (!hasGuiAttr) {
+                // Structural multiblocks (e.g. Thermal Evaporation Valve / Reactor Glass) may allow GUI access when formed
+                try {
+                    Class<?> structCls = Class.forName("mekanism.common.tile.prefab.TileEntityStructuralMultiblock");
+                    if (structCls.isInstance(be)) {
+                        Object mb = getMekMultiblockData(be);
+                        if (mb != null) {
+                            Method allows = mb.getClass().getMethod("allowsStructuralGuiAccess", structCls);
+                            return Boolean.TRUE.equals(allows.invoke(mb, be));
+                        }
+                    }
+                } catch (Throwable ignored) {}
+                return false;
+            }
+            try {
+                Method hasGui = be.getClass().getMethod("hasGui");
+                if (!Boolean.TRUE.equals(hasGui.invoke(be))) return false;
+            } catch (NoSuchMethodException ignored) {}
+            Class<?> mbTileCls = Class.forName("mekanism.common.tile.prefab.TileEntityMultiblock");
+            if (mbTileCls.isInstance(be)) {
+                return getMekMultiblockData(be) != null;
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static final String MEK_DUMP_INTERFACE = "mekanism.common.tile.interfaces.IHasDumpButton";
+
+    private boolean isMekDumpable(BlockEntity be) {
+        if (!isMekanismTile(be)) return false;
+        try {
+            return Class.forName(MEK_DUMP_INTERFACE).isInstance(be);
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private String classifyMekSlotRole(Object slotObj) {
@@ -251,54 +340,426 @@ public class ContainerBridgeService {
 
     @SuppressWarnings("unchecked")
     private List<Object> getMekInventorySlots(BlockEntity be) {
+        if (be == null) return null;
+        Object target = getMekMultiblockData(be);
+        if (target == null) target = be;
         try {
-            Method m = be.getClass().getMethod("getInventorySlots", Direction.class);
-            Object res = m.invoke(be, (Object) null);
+            Method m = target.getClass().getMethod("getInventorySlots", Direction.class);
+            Object res = m.invoke(target, (Object) null);
             if (res instanceof List<?> list) return (List<Object>) list;
         } catch (Throwable ignored) {}
+        if (target != be) {
+            try {
+                Method m = be.getClass().getMethod("getInventorySlots", Direction.class);
+                Object res = m.invoke(be, (Object) null);
+                if (res instanceof List<?> list) return (List<Object>) list;
+            } catch (Throwable ignored) {}
+        }
         return null;
     }
 
     private Object findEnumConstant(String className, String name) {
+        if (name == null) return null;
         try {
             Class<?> cls = Class.forName(className);
             Object[] consts = cls.getEnumConstants();
             if (consts != null) {
                 for (Object c : consts) {
                     if (c.toString().equalsIgnoreCase(name)) return c;
+                    try {
+                        Object ser = c.getClass().getMethod("getSerializedName").invoke(c);
+                        if (ser instanceof String s && s.equalsIgnoreCase(name)) return c;
+                    } catch (Throwable ignored) {}
                 }
             }
         } catch (Throwable ignored) {}
         return null;
     }
 
-    public boolean canBuildMenu(ServerLevel level, BlockPos pos, Direction face) {
+    private static String formatCompactNumber(double v) {
+        if (!Double.isFinite(v)) return "0";
+        double abs = Math.abs(v);
+        if (abs >= 1e12) return String.format("%.2fT", v / 1e12);
+        if (abs >= 1e9) return String.format("%.2fG", v / 1e9);
+        if (abs >= 1e6) return String.format("%.2fM", v / 1e6);
+        if (abs >= 1e3) return String.format("%.1fk", v / 1e3);
+        if (Math.abs(v - Math.rint(v)) < 1e-6) return String.valueOf((long) Math.rint(v));
+        return String.format("%.2f", v);
+    }
+
+    private static void addMbStat(JsonArray stats, String label, String value, String tone) {
+        JsonObject s = new JsonObject();
+        s.addProperty("label", label);
+        s.addProperty("value", value);
+        if (tone != null && !tone.equals("normal")) s.addProperty("tone", tone);
+        stats.add(s);
+    }
+
+    private static void addMbControl(JsonArray controls, String id, String label, boolean active, String tone, String value) {
+        JsonObject c = new JsonObject();
+        c.addProperty("id", id);
+        c.addProperty("label", label);
+        c.addProperty("active", active);
+        if (tone != null && !tone.equals("normal")) c.addProperty("tone", tone);
+        if (value != null) c.addProperty("value", value);
+        controls.add(c);
+    }
+
+    private static double readDoubleMethodOrField(Object obj, String name, double fallback) {
+        if (obj == null) return fallback;
+        try {
+            Method m = obj.getClass().getMethod(name);
+            Object v = m.invoke(obj);
+            if (v instanceof Number n) return n.doubleValue();
+        } catch (Throwable ignored) {}
+        try {
+            Field f = obj.getClass().getField(name);
+            Object v = f.get(obj);
+            if (v instanceof Number n) return n.doubleValue();
+        } catch (Throwable ignored) {}
+        try {
+            Method m = obj.getClass().getDeclaredMethod(name);
+            m.setAccessible(true);
+            Object v = m.invoke(obj);
+            if (v instanceof Number n) return n.doubleValue();
+        } catch (Throwable ignored) {}
+        return fallback;
+    }
+
+    private static Object readObjMethodOrField(Object obj, String name) {
+        if (obj == null) return null;
+        try { return obj.getClass().getMethod(name).invoke(obj); } catch (Throwable ignored) {}
+        try { return obj.getClass().getField(name).get(obj); } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private JsonObject readMekMultiblock(BlockEntity be, Object mb) {
+        if (mb == null) return null;
+        JsonObject out = new JsonObject();
+        String cls = mb.getClass().getSimpleName();
+        String type = cls.replace("MultiblockData", "").toLowerCase();
+        out.addProperty("type", type);
+        out.addProperty("formed", true);
+        int w = (int) readDoubleMethodOrField(mb, "width", 0);
+        int h = (int) readDoubleMethodOrField(mb, "height", 0);
+        int l = (int) readDoubleMethodOrField(mb, "length", 0);
+        int vol = (int) readDoubleMethodOrField(mb, "getVolume", 0);
+        if (w > 0) out.addProperty("width", w);
+        if (h > 0) out.addProperty("height", h);
+        if (l > 0) out.addProperty("length", l);
+        if (vol > 0) out.addProperty("volume", vol);
+
+        JsonArray stats = new JsonArray();
+        JsonArray controls = new JsonArray();
+        try {
+            if (cls.contains("Matrix")) {
+                out.addProperty("type", "matrix");
+                addMbStat(stats, "单元数", String.valueOf((int) readDoubleMethodOrField(mb, "getCellCount", 0)), "normal");
+                addMbStat(stats, "供应器", String.valueOf((int) readDoubleMethodOrField(mb, "getProviderCount", 0)), "normal");
+                addMbStat(stats, "输入", formatCompactNumber(readDoubleMethodOrField(mb, "getLastInput", 0) / 2.5) + " FE/t", "good");
+                addMbStat(stats, "输出", formatCompactNumber(readDoubleMethodOrField(mb, "getLastOutput", 0) / 2.5) + " FE/t", "normal");
+                addMbStat(stats, "传输上限", formatCompactNumber(readDoubleMethodOrField(mb, "getTransferCap", 0) / 2.5) + " FE/t", "normal");
+            } else if (cls.contains("Tank")) {
+                out.addProperty("type", "tank");
+                addMbStat(stats, "流体容量", formatCompactNumber(readDoubleMethodOrField(mb, "getTankCapacity", 0)) + " mB", "normal");
+                addMbStat(stats, "化学品容量", formatCompactNumber(readDoubleMethodOrField(mb, "getChemicalTankCapacity", 0)) + " mB", "normal");
+                Object modeObj = readObjMethodOrField(mb, "editMode");
+                String modeStr = modeObj != null ? modeObj.toString() : "BOTH";
+                String modeLabel = switch (modeStr.toUpperCase()) {
+                    case "FILL" -> "仅填充";
+                    case "EMPTY" -> "仅排空";
+                    default -> "填充/排空";
+                };
+                addMbStat(stats, "容器模式", modeLabel, "normal");
+                addMbControl(controls, "mek_tank_edit_mode", "模式: " + modeLabel, false, "normal", modeStr.toLowerCase());
+            } else if (cls.contains("Turbine")) {
+                out.addProperty("type", "turbine");
+                addMbStat(stats, "当前发电", formatCompactNumber(readDoubleMethodOrField(mb, "getProductionRate", 0) / 2.5) + " FE/t", "good");
+                addMbStat(stats, "最大发电", formatCompactNumber(readDoubleMethodOrField(mb, "getMaxProduction", 0) / 2.5) + " FE/t", "normal");
+                addMbStat(stats, "蒸汽流量", formatCompactNumber(readDoubleMethodOrField(mb, "lastSteamInput", 0)) + " / " + formatCompactNumber(readDoubleMethodOrField(mb, "getMaxFlowRate", 0)) + " mB/t", "normal");
+                addMbStat(stats, "扇叶/排气", (int) readDoubleMethodOrField(mb, "blades", 0) + " / " + (int) readDoubleMethodOrField(mb, "vents", 0), "normal");
+                addMbStat(stats, "线圈/冷凝", (int) readDoubleMethodOrField(mb, "coils", 0) + " / " + (int) readDoubleMethodOrField(mb, "condensers", 0), "normal");
+                Object dumpObj = readObjMethodOrField(mb, "dumpMode");
+                String dumpStr = dumpObj != null ? dumpObj.toString() : "IDLE";
+                String dumpLabel = switch (dumpStr.toUpperCase()) {
+                    case "DUMPING_EXCESS" -> "排空过剩";
+                    case "DUMPING" -> "全部排空";
+                    default -> "保留";
+                };
+                addMbControl(controls, "mek_turbine_dump_mode", "排气: " + dumpLabel, !"IDLE".equalsIgnoreCase(dumpStr), "warn", dumpStr.toLowerCase());
+            } else if (cls.contains("Boiler")) {
+                out.addProperty("type", "boiler");
+                double boil = readDoubleMethodOrField(mb, "lastBoilRate", 0);
+                double maxBoil = readDoubleMethodOrField(mb, "getBoilCapacity", 0);
+                Object hc = readObjMethodOrField(mb, "heatCapacitor");
+                double temp = readDoubleMethodOrField(hc, "getTemperature", 0);
+                addMbStat(stats, "沸腾速率", formatCompactNumber(boil) + " / " + formatCompactNumber(maxBoil) + " mB/t", "good");
+                addMbStat(stats, "温度", String.format("%.1f K", temp), temp > 1000 ? "warn" : "normal");
+                addMbStat(stats, "加热元件", String.valueOf((int) readDoubleMethodOrField(mb, "superheatingElements", 0)), "normal");
+                addMbStat(stats, "水/蒸汽容积", (int) readDoubleMethodOrField(mb, "getWaterVolume", 0) + " / " + (int) readDoubleMethodOrField(mb, "getSteamVolume", 0), "normal");
+            } else if (cls.contains("Evaporation")) {
+                out.addProperty("type", "evaporation");
+                double temp = readDoubleMethodOrField(mb, "getTemperature", 0);
+                addMbStat(stats, "温度", String.format("%.1f K", temp), temp > 350 ? "good" : "normal");
+                addMbStat(stats, "高度", String.valueOf(h), "normal");
+                addMbStat(stats, "太阳能板", String.valueOf((int) readDoubleMethodOrField(mb, "getActiveSolars", 0)), "normal");
+                addMbStat(stats, "流体上限", formatCompactNumber(readDoubleMethodOrField(mb, "getMaxFluid", 0)) + " mB", "normal");
+            } else if (cls.contains("SPS")) {
+                out.addProperty("type", "sps");
+                addMbStat(stats, "处理速率", String.format("%.2f mB/t", readDoubleMethodOrField(mb, "getProcessRate", 0)), "good");
+                addMbStat(stats, "进度", String.format("%.1f%%", readDoubleMethodOrField(mb, "getScaledProgress", 0) * 100.0), "normal");
+                addMbStat(stats, "输入能耗", formatCompactNumber(readDoubleMethodOrField(mb, "lastReceivedEnergy", 0) / 2.5) + " FE/t", "normal");
+                int coils = (int) readDoubleMethodOrField(mb, "getCoils", -1);
+                if (coils >= 0) addMbStat(stats, "增压线圈", String.valueOf(coils), "normal");
+            } else if (cls.contains("Fission")) {
+                out.addProperty("type", "fission");
+                boolean active = Boolean.TRUE.equals(readObjMethodOrField(mb, "isActive"));
+                double burn = readDoubleMethodOrField(mb, "lastBurnRate", 0);
+                double limit = readDoubleMethodOrField(mb, "rateLimit", 0);
+                double maxBurn = readDoubleMethodOrField(mb, "getMaxBurnRate", 0);
+                long dmg = (long) readDoubleMethodOrField(mb, "getDamagePercent", 0);
+                Object hc = readObjMethodOrField(mb, "heatCapacitor");
+                double temp = readDoubleMethodOrField(hc, "getTemperature", 0);
+                Object assembliesObj = readObjMethodOrField(mb, "assemblies");
+                int assemblies = assembliesObj instanceof java.util.Collection<?> col ? col.size() : 0;
+                addMbStat(stats, "状态", active ? "运行中" : "已停堆", active ? "good" : "warn");
+                addMbStat(stats, "燃耗率", String.format("%.1f / %.1f (上限 %.0f)", burn, limit, maxBurn), "normal");
+                addMbStat(stats, "堆温", String.format("%.1f K", temp), temp >= 1200 ? "danger" : temp >= 900 ? "warn" : "normal");
+                addMbStat(stats, "损伤", dmg + "%", dmg >= 50 ? "danger" : dmg > 0 ? "warn" : "good");
+                addMbStat(stats, "沸腾效率", String.format("%.1f%%", readDoubleMethodOrField(mb, "getBoilEfficiency", 0) * 100.0), "normal");
+                if (assemblies > 0) addMbStat(stats, "燃料组件", String.valueOf(assemblies), "normal");
+                if (active) {
+                    addMbControl(controls, "mek_fission_scram", "紧急停堆 (SCRAM)", true, "danger", null);
+                } else {
+                    addMbControl(controls, "mek_fission_activate", "启动反应堆", false, "good", null);
+                }
+                addMbControl(controls, "mek_fission_burn_delta", "燃耗 -1", false, "normal", "-1");
+                addMbControl(controls, "mek_fission_burn_delta", "燃耗 +1", false, "normal", "1");
+            } else if (cls.contains("Fusion")) {
+                out.addProperty("type", "fusion");
+                boolean burning = Boolean.TRUE.equals(readObjMethodOrField(mb, "isBurning"));
+                addMbStat(stats, "状态", burning ? "点火运行" : "未点火", burning ? "good" : "warn");
+                addMbStat(stats, "等离子温度", formatCompactNumber(readDoubleMethodOrField(mb, "getPlasmaTemp", 0)) + " K", "warn");
+                addMbStat(stats, "外壳温度", formatCompactNumber(readDoubleMethodOrField(mb, "getCaseTemp", 0)) + " K", "normal");
+                addMbStat(stats, "注入速率", String.valueOf((int) readDoubleMethodOrField(mb, "getInjectionRate", 0)), "normal");
+                try {
+                    Method m = mb.getClass().getMethod("getPassiveGeneration", boolean.class, boolean.class);
+                    Object gen = m.invoke(mb, false, true);
+                    if (gen instanceof Number n) {
+                        addMbStat(stats, "被动发电", formatCompactNumber(n.doubleValue() / 2.5) + " FE/t", "good");
+                    }
+                } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
+
+        out.add("stats", stats);
+        if (!controls.isEmpty()) out.add("controls", controls);
+        return out;
+    }
+
+    private JsonObject readMekConfig(BlockEntity be) {
+        if (!isMekanismTile(be)) return null;
+        try {
+            Class<?> sideCfgCls = Class.forName("mekanism.common.tile.interfaces.ISideConfiguration");
+            if (!sideCfgCls.isInstance(be)) return null;
+            Object config = sideCfgCls.getMethod("getConfig").invoke(be);
+            if (config == null) return null;
+
+            JsonObject out = new JsonObject();
+            try {
+                Object dir = sideCfgCls.getMethod("getDirection").invoke(be);
+                if (dir instanceof Direction d) out.addProperty("facing", d.getName());
+            } catch (Throwable ignored) {}
+
+            Object txListObj = config.getClass().getMethod("getTransmissions").invoke(config);
+            if (!(txListObj instanceof List<?> txList) || txList.isEmpty()) return null;
+
+            Class<?> relSideCls = Class.forName("mekanism.api.RelativeSide");
+            Object[] relSides = relSideCls.getEnumConstants();
+            Class<?> transCls = Class.forName("mekanism.common.lib.transmitter.TransmissionType");
+            Method getConfig = config.getClass().getMethod("getConfig", transCls);
+
+            JsonArray txArr = new JsonArray();
+            for (Object tx : txList) {
+                Object info = getConfig.invoke(config, tx);
+                if (info == null) continue;
+                JsonObject txObj = new JsonObject();
+                String txName = tx.toString().toLowerCase();
+                try {
+                    Object s = tx.getClass().getMethod("getSerializedName").invoke(tx);
+                    if (s instanceof String str) txName = str.toLowerCase();
+                } catch (Throwable ignored) {}
+                txObj.addProperty("type", txName);
+
+                JsonObject sidesObj = new JsonObject();
+                JsonArray enabledArr = new JsonArray();
+                Method getDataType = info.getClass().getMethod("getDataType", relSideCls);
+                Method isSideEnabled = info.getClass().getMethod("isSideEnabled", relSideCls);
+                for (Object rs : relSides) {
+                    String rsName = rs.toString().toLowerCase();
+                    Object dt = getDataType.invoke(info, rs);
+                    sidesObj.addProperty(rsName, dt != null ? dt.toString().toLowerCase() : "none");
+                    if (Boolean.TRUE.equals(isSideEnabled.invoke(info, rs))) {
+                        enabledArr.add(rsName);
+                    }
+                }
+                txObj.add("sides", sidesObj);
+                txObj.add("enabledSides", enabledArr);
+
+                JsonArray modesArr = new JsonArray();
+                Object sup = info.getClass().getMethod("getSupportedDataTypes").invoke(info);
+                if (sup instanceof java.util.Collection<?> modes) {
+                    for (Object m : modes) modesArr.add(m.toString().toLowerCase());
+                }
+                txObj.add("supportedModes", modesArr);
+
+                boolean canEject = Boolean.TRUE.equals(info.getClass().getMethod("canEject").invoke(info));
+                boolean ejecting = Boolean.TRUE.equals(info.getClass().getMethod("isEjecting").invoke(info));
+                txObj.addProperty("canEject", canEject);
+                txObj.addProperty("ejecting", ejecting);
+                txArr.add(txObj);
+            }
+            if (txArr.isEmpty()) return null;
+            out.add("transmissions", txArr);
+
+            try {
+                Object ejector = sideCfgCls.getMethod("getEjector").invoke(be);
+                if (ejector != null) {
+                    boolean strict = Boolean.TRUE.equals(ejector.getClass().getMethod("hasStrictInput").invoke(ejector));
+                    out.addProperty("strictInput", strict);
+                    Object col = ejector.getClass().getMethod("getOutputColor").invoke(ejector);
+                    if (col != null) {
+                        out.addProperty("outputColor", col.toString().toLowerCase());
+                    }
+                }
+            } catch (Throwable ignored) {}
+            return out;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private JsonObject readMekFactory(BlockEntity be) {
+        if (!isMekanismTile(be)) return null;
+        try {
+            Class<?> facCls = Class.forName("mekanism.common.tile.factory.TileEntityFactory");
+            if (!facCls.isInstance(be)) return null;
+            JsonObject out = new JsonObject();
+            boolean sorting = Boolean.TRUE.equals(facCls.getMethod("isSorting").invoke(be));
+            Object fType = facCls.getMethod("getFactoryType").invoke(be);
+            Object tier = facCls.getField("tier").get(be);
+            out.addProperty("sorting", sorting);
+            out.addProperty("factoryType", fType != null ? fType.toString().toLowerCase() : "unknown");
+            out.addProperty("tier", tier != null ? tier.toString().toLowerCase() : "basic");
+            try {
+                Object progField = facCls.getField("progress").get(be);
+                if (progField instanceof int[] progArr) {
+                    Method getScaled = facCls.getMethod("getScaledProgress", int.class, int.class);
+                    JsonArray pArr = new JsonArray();
+                    for (int i = 0; i < progArr.length; i++) {
+                        double scaled = ((Number) getScaled.invoke(be, i, 100)).doubleValue();
+                        double ratio = Math.max(0.0, Math.min(1.0, scaled / 100.0));
+                        pArr.add(ratio);
+                    }
+                    out.add("processProgress", pArr);
+                }
+            } catch (Throwable ignored) {}
+            return out;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private JsonObject readMekRedstone(BlockEntity be) {
+        if (!isMekanismTile(be)) return null;
+        try {
+            Class<?> rsCls = Class.forName("mekanism.common.tile.interfaces.IRedstoneControl");
+            if (!rsCls.isInstance(be)) return null;
+            Object cur = rsCls.getMethod("getControlType").invoke(be);
+            if (cur == null) return null;
+            JsonObject out = new JsonObject();
+            out.addProperty("mode", cur.toString().toLowerCase());
+            try {
+                out.addProperty("powered", Boolean.TRUE.equals(rsCls.getMethod("isPowered").invoke(be)));
+            } catch (Throwable ignored) {}
+            JsonArray modesArr = new JsonArray();
+            Class<?> rcEnum = Class.forName("mekanism.common.tile.interfaces.IRedstoneControl$RedstoneControl");
+            Method supports = rsCls.getMethod("supportsMode", rcEnum);
+            Object[] values = rcEnum.getEnumConstants();
+            if (values != null) {
+                for (Object v : values) {
+                    if (Boolean.TRUE.equals(supports.invoke(be, v))) {
+                        modesArr.add(v.toString().toLowerCase());
+                    }
+                }
+            }
+            out.add("supportedModes", modesArr);
+            return out;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** Returns true for explicit Web-side container UIs (e.g. Create Basin, AE2 internal tiles, Flux, known block IDs). */
+    public boolean isExplicitWebGui(ServerLevel level, BlockPos pos, Direction face) {
+        pos = resolveMainPos(level, pos);
+        BlockState state = level.getBlockState(pos);
+        if (state.isAir()) return false;
+        String blockId = BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
+        if (KNOWN_GUI_BLOCK_IDS.contains(blockId)) return true;
         BlockEntity be = level.getBlockEntity(pos);
         if (be == null) return false;
-        if (isItemDisplayHost(level, be)) return false;
-        if (isMekanismTile(be) || isAe2InternalGuiTile(be)) return true;
-        if (be instanceof Container || be instanceof net.minecraft.world.MenuProvider) return true;
+        if (isAe2InternalGuiTile(be)) return true;
+        String cn = be.getClass().getName();
+        if (cn.startsWith("sonar.fluxnetworks.")) return true;
+        return KNOWN_GUI_CLASSES.contains(cn);
+    }
+
+    /** Strict check: does this block actually have a player-openable GUI (never based solely on capabilities)? */
+    public boolean hasRealGui(ServerLevel level, BlockPos pos, Direction face) {
+        pos = resolveMainPos(level, pos);
+        BlockState state = level.getBlockState(pos);
+        if (state.isAir()) return false;
+        BlockEntity be = level.getBlockEntity(pos);
+        if (be != null && isItemDisplayHost(level, be)) return false;
+        if (isMekanismTile(be)) {
+            return mekanismBlockHasGui(state, be);
+        }
+        if (isExplicitWebGui(level, pos, face)) return true;
+        if (be instanceof MenuProvider) return true;
+        try {
+            if (state.getMenuProvider(level, pos) != null) return true;
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    /** True if buildMenuState can produce a meaningful menu payload (typically called after a real menu opened). */
+    public boolean canBuildMenu(ServerLevel level, BlockPos pos, Direction face) {
+        pos = resolveMainPos(level, pos);
+        BlockState state = level.getBlockState(pos);
+        if (state.isAir()) return false;
+        BlockEntity be = level.getBlockEntity(pos);
+        if (be != null && isItemDisplayHost(level, be)) return false;
+        if (isMekanismTile(be)) return mekanismBlockHasGui(state, be);
+        if (isExplicitWebGui(level, pos, face)) return true;
+        if (be == null) return state.getMenuProvider(level, pos) != null;
+        if (be instanceof Container || be instanceof MenuProvider) return true;
         if (resolveItemHandler(level, pos, face) != null) return true;
         if (resolveEnergy(level, pos) != null) return true;
         return resolveFluids(level, pos) != null;
     }
 
     public boolean isDefinitelyGui(ServerLevel level, BlockPos pos, Direction face) {
-        BlockEntity be = level.getBlockEntity(pos);
-        if (be == null) return false;
-        if (isKnownGuiBlock(level, pos, be)) return true;
-        if (isItemDisplayHost(level, be)) return false;
-        if (containerSlotCount(level, be) > 1) return true;
-        if (hasRealMenu(be)) return true;
-        if (resolveEnergy(level, pos) != null) return true;
-        return resolveFluids(level, pos) != null;
+        return hasRealGui(level, pos, face);
     }
 
     private boolean isKnownGuiBlock(ServerLevel level, BlockPos pos, BlockEntity be) {
-        if (isMekanismTile(be) || isAe2InternalGuiTile(be)) return true;
+        if (be == null) return false;
+        if (isMekanismTile(be)) return mekanismBlockHasGui(be.getBlockState(), be);
+        if (isAe2InternalGuiTile(be)) return true;
         String cn = be.getClass().getName();
         if (cn.startsWith("sonar.fluxnetworks.")) return true;
-        if (cn.startsWith("me.desht.pneumaticcraft.") && be instanceof net.minecraft.world.MenuProvider) return true;
+        if (cn.startsWith("me.desht.pneumaticcraft.") && be instanceof MenuProvider) return true;
         if (KNOWN_GUI_CLASSES.contains(cn)) return true;
         String blockId = BuiltInRegistries.BLOCK.getKey(be.getBlockState().getBlock()).toString();
         return KNOWN_GUI_BLOCK_IDS.contains(blockId);
@@ -784,6 +1245,7 @@ public class ContainerBridgeService {
     }
 
     public JsonObject buildMenuState(ServerLevel level, BlockPos pos, Direction face) {
+        pos = resolveMainPos(level, pos);
         BlockState state = level.getBlockState(pos);
         BlockEntity be = level.getBlockEntity(pos);
         String blockId = BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
@@ -811,6 +1273,8 @@ public class ContainerBridgeService {
         out.addProperty("title", title);
         if (face != null) out.addProperty("face", face.getName());
         boolean isMek = isMekanismTile(be);
+        Object mekMb = isMek ? getMekMultiblockData(be) : null;
+        Object mekDataSource = mekMb != null ? mekMb : be;
         out.addProperty("uiStyle", isMek ? "mekanism" : "generic");
 
         IEnergyStorage energy = resolveEnergy(level, pos);
@@ -822,8 +1286,8 @@ public class ContainerBridgeService {
             out.add("energy", eObj);
         } else if (isMek) {
             try {
-                Method m = be.getClass().getMethod("getEnergyContainers", Direction.class);
-                Object res = m.invoke(be, (Object) null);
+                Method m = mekDataSource.getClass().getMethod("getEnergyContainers", Direction.class);
+                Object res = m.invoke(mekDataSource, (Object) null);
                 if (res instanceof List<?> containers && !containers.isEmpty()) {
                     Object ec = containers.get(0);
                     double storedJ = ((Number) ec.getClass().getMethod("getEnergy").invoke(ec)).doubleValue();
@@ -841,10 +1305,11 @@ public class ContainerBridgeService {
 
         if (isMek) {
             try {
-                Method m = be.getClass().getMethod("getChemicalTanks", Direction.class);
-                Object res = m.invoke(be, (Object) null);
+                Method m = mekDataSource.getClass().getMethod("getChemicalTanks", Direction.class);
+                Object res = m.invoke(mekDataSource, (Object) null);
                 if (res instanceof List<?> tanks && !tanks.isEmpty()) {
                     JsonArray cArr = new JsonArray();
+                    int cIdx = 0;
                     for (Object tank : tanks) {
                         long cap = ((Number) tank.getClass().getMethod("getCapacity").invoke(tank)).longValue();
                         if (cap <= 0) continue;
@@ -874,6 +1339,7 @@ public class ContainerBridgeService {
                         cObj.addProperty("amount", stored);
                         cObj.addProperty("capacity", cap);
                         cObj.addProperty("color", hexColor);
+                        cObj.addProperty("index", cIdx++);
                         cArr.add(cObj);
                     }
                     if (!cArr.isEmpty()) out.add("chemicals", cArr);
@@ -895,6 +1361,27 @@ public class ContainerBridgeService {
                 fArr.add(fObj);
             }
             if (!fArr.isEmpty()) out.add("fluids", fArr);
+        } else if (mekMb != null) {
+            try {
+                Method m = mekMb.getClass().getMethod("getFluidTanks", Direction.class);
+                Object res = m.invoke(mekMb, (Object) null);
+                if (res instanceof List<?> tanks && !tanks.isEmpty()) {
+                    JsonArray fArr = new JsonArray();
+                    for (Object tank : tanks) {
+                        int cap = ((Number) tank.getClass().getMethod("getCapacity").invoke(tank)).intValue();
+                        if (cap <= 0) continue;
+                        Object fsObj = tank.getClass().getMethod("getFluid").invoke(tank);
+                        if (fsObj instanceof FluidStack fs) {
+                            JsonObject fObj = new JsonObject();
+                            fObj.addProperty("id", fs.isEmpty() ? "minecraft:empty" : BuiltInRegistries.FLUID.getKey(fs.getFluid()).toString());
+                            fObj.addProperty("amount", fs.getAmount());
+                            fObj.addProperty("capacity", cap);
+                            fArr.add(fObj);
+                        }
+                    }
+                    if (!fArr.isEmpty()) out.add("fluids", fArr);
+                }
+            } catch (Throwable ignored) {}
         }
 
         if (be != null) {
@@ -1036,7 +1523,28 @@ public class ContainerBridgeService {
             }
         }
         out.add("slots", slotsArr);
-        if (isMek) appendMekUpgrades(out, be);
+        if (isMek) {
+            appendMekUpgrades(out, be);
+            JsonObject mekConfig = readMekConfig(be);
+            if (mekConfig != null) out.add("mekConfig", mekConfig);
+            JsonObject mekFactory = readMekFactory(be);
+            if (mekFactory != null) out.add("mekFactory", mekFactory);
+            JsonObject mekRedstone = readMekRedstone(be);
+            if (mekRedstone != null) out.add("mekRedstone", mekRedstone);
+            if (mekMb != null) {
+                JsonObject mekMultiblock = readMekMultiblock(be, mekMb);
+                if (mekMultiblock != null) out.add("mekMultiblock", mekMultiblock);
+            }
+            if (isMekDumpable(be)) {
+                JsonArray actions = new JsonArray();
+                JsonObject dump = new JsonObject();
+                dump.addProperty("id", "dump_chemical");
+                dump.addProperty("label", "清空化学品槽");
+                dump.addProperty("tankIndex", 0);
+                actions.add(dump);
+                out.add("actions", actions);
+            }
+        }
         return out;
     }
 
@@ -1236,7 +1744,7 @@ public class ContainerBridgeService {
 
     public JsonObject openOrState(JsonObject params) {
         ServerLevel level = activeLevel();
-        BlockPos pos = new BlockPos(params.get("x").getAsInt(), params.get("y").getAsInt(), params.get("z").getAsInt());
+        BlockPos pos = resolveMainPos(level, new BlockPos(params.get("x").getAsInt(), params.get("y").getAsInt(), params.get("z").getAsInt()));
         Direction face = params.has("face") && !params.get("face").isJsonNull()
             ? Direction.byName(params.get("face").getAsString()) : null;
         if (chunksAdapter != null) {
@@ -1246,10 +1754,261 @@ public class ContainerBridgeService {
         return buildMenuState(level, pos, face);
     }
 
+    /** Explicit, whitelisted machine actions (Mekanism dump, side config, auto-eject, strict input, factory sort, redstone, upgrades, multiblock controls). */
+    public JsonObject action(JsonObject params) {
+        ServerLevel level = activeLevel();
+        ServerPlayer player = playerService.resolvePlayer(level);
+        BlockPos pos = resolveMainPos(level, new BlockPos(params.get("x").getAsInt(), params.get("y").getAsInt(), params.get("z").getAsInt()));
+        Direction face = params.has("face") && !params.get("face").isJsonNull()
+            ? Direction.byName(params.get("face").getAsString()) : null;
+        if (chunksAdapter != null) {
+            String deny = chunksAdapter.checkBlockModifyPermission(level, pos, true);
+            if (deny != null) throw new SecurityException(deny);
+        }
+        String action = params.has("action") && !params.get("action").isJsonNull() ? params.get("action").getAsString() : "";
+        BlockEntity be = level.getBlockEntity(pos);
+        if (be == null) throw new IllegalStateException("目标方块实体不存在");
+
+        try {
+            switch (action) {
+                case "dump_chemical" -> {
+                    if (!isMekDumpable(be)) throw new IllegalStateException("该机器没有可清空的化学品槽");
+                    Class.forName(MEK_DUMP_INTERFACE).getMethod("dump").invoke(be);
+                }
+                case "mek_side_config" -> {
+                    String txStr = params.has("transmission") ? params.get("transmission").getAsString() : "item";
+                    String sideStr = params.has("side") ? params.get("side").getAsString() : "front";
+                    String dirStr = params.has("direction") ? params.get("direction").getAsString() : "next";
+                    Class<?> sideCfgCls = Class.forName("mekanism.common.tile.interfaces.ISideConfiguration");
+                    if (!sideCfgCls.isInstance(be)) throw new IllegalStateException("该机器不支持接口配置");
+                    Object config = sideCfgCls.getMethod("getConfig").invoke(be);
+                    Object tx = findEnumConstant("mekanism.common.lib.transmitter.TransmissionType", txStr);
+                    Object rs = findEnumConstant("mekanism.api.RelativeSide", sideStr);
+                    if (tx == null || rs == null) throw new IllegalArgumentException("无效的传输类型或面");
+                    Class<?> transCls = Class.forName("mekanism.common.lib.transmitter.TransmissionType");
+                    Class<?> relSideCls = Class.forName("mekanism.api.RelativeSide");
+                    Object info = config.getClass().getMethod("getConfig", transCls).invoke(config, tx);
+                    if (info == null) throw new IllegalStateException("该机器不支持该传输类型");
+                    if ("clear".equals(dirStr)) {
+                        Object none = findEnumConstant("mekanism.common.tile.component.config.DataType", "NONE");
+                        Class<?> dtCls = Class.forName("mekanism.common.tile.component.config.DataType");
+                        info.getClass().getMethod("setDataType", dtCls, relSideCls).invoke(info, none, rs);
+                    } else if ("prev".equals(dirStr)) {
+                        info.getClass().getMethod("decrementDataType", relSideCls).invoke(info, rs);
+                    } else if ("set".equals(dirStr) && params.has("value")) {
+                        Object dt = findEnumConstant("mekanism.common.tile.component.config.DataType", params.get("value").getAsString());
+                        Class<?> dtCls = Class.forName("mekanism.common.tile.component.config.DataType");
+                        if (dt != null) info.getClass().getMethod("setDataType", dtCls, relSideCls).invoke(info, dt, rs);
+                    } else {
+                        info.getClass().getMethod("incrementDataType", relSideCls).invoke(info, rs);
+                    }
+                    config.getClass().getMethod("sideChanged", transCls, relSideCls).invoke(config, tx, rs);
+                }
+                case "mek_side_clear_all" -> {
+                    String txStr = params.has("transmission") ? params.get("transmission").getAsString() : "item";
+                    Class<?> sideCfgCls = Class.forName("mekanism.common.tile.interfaces.ISideConfiguration");
+                    if (!sideCfgCls.isInstance(be)) throw new IllegalStateException("该机器不支持接口配置");
+                    Object config = sideCfgCls.getMethod("getConfig").invoke(be);
+                    Object tx = findEnumConstant("mekanism.common.lib.transmitter.TransmissionType", txStr);
+                    if (tx == null) throw new IllegalArgumentException("无效的传输类型");
+                    Class<?> transCls = Class.forName("mekanism.common.lib.transmitter.TransmissionType");
+                    Class<?> relSideCls = Class.forName("mekanism.api.RelativeSide");
+                    Class<?> dtCls = Class.forName("mekanism.common.tile.component.config.DataType");
+                    Object none = findEnumConstant("mekanism.common.tile.component.config.DataType", "NONE");
+                    Object info = config.getClass().getMethod("getConfig", transCls).invoke(config, tx);
+                    if (info == null) throw new IllegalStateException("该机器不支持该传输类型");
+                    Method isSideEnabled = info.getClass().getMethod("isSideEnabled", relSideCls);
+                    Method setDataType = info.getClass().getMethod("setDataType", dtCls, relSideCls);
+                    Method sideChanged = config.getClass().getMethod("sideChanged", transCls, relSideCls);
+                    for (Object rs : relSideCls.getEnumConstants()) {
+                        if (Boolean.TRUE.equals(isSideEnabled.invoke(info, rs))) {
+                            setDataType.invoke(info, none, rs);
+                            sideChanged.invoke(config, tx, rs);
+                        }
+                    }
+                }
+                case "mek_auto_eject" -> {
+                    String txStr = params.has("transmission") ? params.get("transmission").getAsString() : "item";
+                    Class<?> sideCfgCls = Class.forName("mekanism.common.tile.interfaces.ISideConfiguration");
+                    if (!sideCfgCls.isInstance(be)) throw new IllegalStateException("该机器不支持自动输出");
+                    Object config = sideCfgCls.getMethod("getConfig").invoke(be);
+                    Object tx = findEnumConstant("mekanism.common.lib.transmitter.TransmissionType", txStr);
+                    if (tx == null) throw new IllegalArgumentException("无效的传输类型");
+                    Class<?> transCls = Class.forName("mekanism.common.lib.transmitter.TransmissionType");
+                    Object info = config.getClass().getMethod("getConfig", transCls).invoke(config, tx);
+                    if (info == null) throw new IllegalStateException("该机器不支持该传输类型");
+                    boolean canEject = Boolean.TRUE.equals(info.getClass().getMethod("canEject").invoke(info));
+                    if (!canEject) throw new IllegalStateException("该传输类型不支持自动输出");
+                    boolean cur = Boolean.TRUE.equals(info.getClass().getMethod("isEjecting").invoke(info));
+                    info.getClass().getMethod("setEjecting", boolean.class).invoke(info, !cur);
+                }
+                case "mek_strict_input" -> {
+                    Class<?> sideCfgCls = Class.forName("mekanism.common.tile.interfaces.ISideConfiguration");
+                    if (!sideCfgCls.isInstance(be)) throw new IllegalStateException("该机器不支持严格输入");
+                    Object ejector = sideCfgCls.getMethod("getEjector").invoke(be);
+                    if (ejector == null) throw new IllegalStateException("该机器不支持严格输入");
+                    boolean cur = Boolean.TRUE.equals(ejector.getClass().getMethod("hasStrictInput").invoke(ejector));
+                    ejector.getClass().getMethod("setStrictInput", boolean.class).invoke(ejector, !cur);
+                }
+                case "mek_auto_sort" -> {
+                    Class<?> facCls = Class.forName("mekanism.common.tile.factory.TileEntityFactory");
+                    if (!facCls.isInstance(be)) throw new IllegalStateException("仅工厂机器支持自动均分");
+                    facCls.getMethod("toggleSorting").invoke(be);
+                }
+                case "mek_redstone_mode" -> {
+                    Class<?> rsCls = Class.forName("mekanism.common.tile.interfaces.IRedstoneControl");
+                    if (!rsCls.isInstance(be)) throw new IllegalStateException("该机器不支持红石控制");
+                    Class<?> rcEnum = Class.forName("mekanism.common.tile.interfaces.IRedstoneControl$RedstoneControl");
+                    Object[] vals = rcEnum.getEnumConstants();
+                    Object cur = rsCls.getMethod("getControlType").invoke(be);
+                    Method supports = rsCls.getMethod("supportsMode", rcEnum);
+                    int curIdx = 0;
+                    for (int i = 0; i < vals.length; i++) {
+                        if (vals[i] == cur) { curIdx = i; break; }
+                    }
+                    Object next = cur;
+                    for (int step = 1; step <= vals.length; step++) {
+                        Object cand = vals[(curIdx + step) % vals.length];
+                        if (Boolean.TRUE.equals(supports.invoke(be, cand))) {
+                            next = cand;
+                            break;
+                        }
+                    }
+                    rsCls.getMethod("setControlType", rcEnum).invoke(be, next);
+                }
+                case "mek_upgrade_install" -> {
+                    String upgradeId = params.has("upgradeId") ? params.get("upgradeId").getAsString() : "";
+                    int reqAmt = params.has("amount") ? params.get("amount").getAsInt() : 1;
+                    Object upgradeType = findMekUpgradeType(upgradeId);
+                    if (upgradeType == null) throw new IllegalArgumentException("无效的升级类型：" + upgradeId);
+                    Object upgradeComp = getMekUpgradeComponent(be);
+                    if (upgradeComp == null) throw new IllegalStateException("该机器没有升级槽位");
+                    Class<?> upgradeCls = Class.forName("mekanism.api.Upgrade");
+                    if (!Boolean.TRUE.equals(upgradeComp.getClass().getMethod("supports", upgradeCls).invoke(upgradeComp, upgradeType))) {
+                        throw new IllegalStateException("该机器不支持此升级类型");
+                    }
+                    int max = ((Number) upgradeCls.getMethod("getMax").invoke(upgradeType)).intValue();
+                    int installed = mekUpgradeCount(upgradeComp, upgradeType);
+                    int space = Math.max(0, max - installed);
+                    if (space <= 0) throw new IllegalStateException("该升级已达到安装上限");
+                    int target = reqAmt <= 0 ? space : Math.min(space, reqAmt);
+                    int totalInInv = 0;
+                    for (int i = 0; i < PlayerContextService.TOTAL_INVENTORY_SLOTS; i++) {
+                        ItemStack st = playerService.getInventoryItem(player, i);
+                        if (!st.isEmpty() && BuiltInRegistries.ITEM.getKey(st.getItem()).toString().equals(upgradeId)) {
+                            totalInInv += st.getCount();
+                        }
+                    }
+                    if (totalInInv <= 0) throw new IllegalStateException("背包中没有 " + upgradeId);
+                    int toInstall = Math.min(target, totalInInv);
+                    int added = ((Number) upgradeComp.getClass().getMethod("addUpgrades", upgradeCls, int.class).invoke(upgradeComp, upgradeType, toInstall)).intValue();
+                    if (added <= 0) throw new IllegalStateException("该升级已达到安装上限");
+                    int remToConsume = added;
+                    for (int i = 0; i < PlayerContextService.TOTAL_INVENTORY_SLOTS && remToConsume > 0; i++) {
+                        ItemStack st = playerService.getInventoryItem(player, i);
+                        if (!st.isEmpty() && BuiltInRegistries.ITEM.getKey(st.getItem()).toString().equals(upgradeId)) {
+                            int take = Math.min(remToConsume, st.getCount());
+                            st.shrink(take);
+                            if (st.isEmpty()) playerService.setInventoryItem(player, i, ItemStack.EMPTY);
+                            remToConsume -= take;
+                        }
+                    }
+                }
+                case "mek_upgrade_uninstall" -> {
+                    String upgradeId = params.has("upgradeId") ? params.get("upgradeId").getAsString() : "";
+                    int reqAmt = params.has("amount") ? params.get("amount").getAsInt() : 1;
+                    Object upgradeType = findMekUpgradeType(upgradeId);
+                    if (upgradeType == null) throw new IllegalArgumentException("无效的升级类型：" + upgradeId);
+                    Object upgradeComp = getMekUpgradeComponent(be);
+                    if (upgradeComp == null) throw new IllegalStateException("该机器没有升级槽位");
+                    int installed = mekUpgradeCount(upgradeComp, upgradeType);
+                    if (installed <= 0) throw new IllegalStateException("没有已安装的该类型升级");
+                    int toRemove = reqAmt <= 0 ? installed : Math.min(installed, reqAmt);
+                    Class<?> upgradeCls = Class.forName("mekanism.api.Upgrade");
+                    Method removeUpgrade = upgradeComp.getClass().getMethod("removeUpgrade", upgradeCls, boolean.class);
+                    for (int k = 0; k < toRemove; k++) {
+                        removeUpgrade.invoke(upgradeComp, upgradeType, false);
+                    }
+                    Object outSlot = upgradeComp.getClass().getMethod("getUpgradeOutputSlot").invoke(upgradeComp);
+                    Object actionExec = findEnumConstant("mekanism.api.Action", "EXECUTE");
+                    Object autoManual = findEnumConstant("mekanism.api.AutomationType", "MANUAL");
+                    Object autoInternal = findEnumConstant("mekanism.api.AutomationType", "INTERNAL");
+                    if (outSlot != null && actionExec != null && autoManual != null) {
+                        ItemStack outStack = invokeMekExtract(outSlot, 64, actionExec, autoManual, autoInternal);
+                        if (!outStack.isEmpty()) {
+                            ItemStack give = outStack.copy();
+                            playerService.insertNoDrop(player.getInventory(), give, true);
+                            if (!give.isEmpty()) {
+                                Class<?> slotIface = Class.forName("mekanism.api.inventory.IInventorySlot");
+                                Method insert = slotIface.getMethod("insertItem", ItemStack.class, actionExec.getClass(), autoManual.getClass());
+                                insert.invoke(outSlot, give, actionExec, autoInternal != null ? autoInternal : autoManual);
+                            }
+                        }
+                    }
+                }
+                case "mek_fission_activate" -> {
+                    Object mb = getMekMultiblockData(be);
+                    if (mb == null) throw new IllegalStateException("多方块未成型");
+                    mb.getClass().getMethod("setActive", boolean.class).invoke(mb, true);
+                }
+                case "mek_fission_scram" -> {
+                    Object mb = getMekMultiblockData(be);
+                    if (mb == null) throw new IllegalStateException("多方块未成型");
+                    mb.getClass().getMethod("setActive", boolean.class).invoke(mb, false);
+                }
+                case "mek_fission_burn_delta" -> {
+                    Object mb = getMekMultiblockData(be);
+                    if (mb == null) throw new IllegalStateException("多方块未成型");
+                    double delta = params.has("delta") ? params.get("delta").getAsDouble() : (params.has("value") ? params.get("value").getAsDouble() : 0);
+                    double cur = readDoubleMethodOrField(mb, "rateLimit", 0.1);
+                    double max = readDoubleMethodOrField(mb, "getMaxBurnRate", 1.0);
+                    double next = Math.max(0.1, Math.min(Math.max(0.1, max), Math.round((cur + delta) * 10.0) / 10.0));
+                    mb.getClass().getMethod("setRateLimit", double.class).invoke(mb, next);
+                }
+                case "mek_turbine_dump_mode" -> {
+                    Object mb = getMekMultiblockData(be);
+                    if (mb == null) throw new IllegalStateException("多方块未成型");
+                    Object cur = readObjMethodOrField(mb, "dumpMode");
+                    Class<?> gasModeCls = Class.forName("mekanism.common.tile.TileEntityChemicalTank$GasMode");
+                    Object[] vals = gasModeCls.getEnumConstants();
+                    int idx = 0;
+                    for (int i = 0; i < vals.length; i++) if (vals[i] == cur) { idx = i; break; }
+                    Object next = vals[(idx + 1) % vals.length];
+                    mb.getClass().getMethod("setDumpMode", gasModeCls).invoke(mb, next);
+                }
+                case "mek_tank_edit_mode" -> {
+                    Object mb = getMekMultiblockData(be);
+                    if (mb == null) throw new IllegalStateException("多方块未成型");
+                    Object cur = readObjMethodOrField(mb, "editMode");
+                    Class<?> modeCls = Class.forName("mekanism.common.tile.interfaces.IFluidContainerManager$ContainerEditMode");
+                    Object[] vals = modeCls.getEnumConstants();
+                    int idx = 0;
+                    for (int i = 0; i < vals.length; i++) if (vals[i] == cur) { idx = i; break; }
+                    Object next = vals[(idx + 1) % vals.length];
+                    mb.getClass().getMethod("setContainerEditMode", modeCls).invoke(mb, next);
+                }
+                default -> throw new IllegalArgumentException("不支持的机器动作：" + action);
+            }
+        } catch (IllegalStateException | IllegalArgumentException e) {
+            throw e;
+        } catch (Throwable t) {
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            throw new IllegalStateException("执行机器动作失败：" + (cause.getMessage() != null ? cause.getMessage() : cause.getClass().getSimpleName()));
+        }
+
+        be.setChanged();
+        BlockState st = level.getBlockState(pos);
+        level.sendBlockUpdated(pos, st, st, 3);
+        JsonObject out = new JsonObject();
+        out.add("menu", buildMenuState(level, pos, face));
+        out.add("player", playerService.getPlayerStateJson());
+        return out;
+    }
+
     public JsonObject transfer(JsonObject params) {
         ServerLevel level = activeLevel();
         ServerPlayer player = playerService.resolvePlayer(level);
-        BlockPos pos = new BlockPos(params.get("x").getAsInt(), params.get("y").getAsInt(), params.get("z").getAsInt());
+        BlockPos pos = resolveMainPos(level, new BlockPos(params.get("x").getAsInt(), params.get("y").getAsInt(), params.get("z").getAsInt()));
         Direction face = params.has("face") && !params.get("face").isJsonNull()
             ? Direction.byName(params.get("face").getAsString()) : null;
         if (chunksAdapter != null) {

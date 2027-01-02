@@ -440,7 +440,7 @@ public class FtbQuestsBridgeAdapter {
         book.addProperty("available", isAvailable());
         book.addProperty("loggedIn", loggedIn);
         book.addProperty("accountUuid", loggedIn && activeUuid != null ? activeUuid.toString() : "");
-        book.addProperty("title", config.packName + " Quests");
+        book.addProperty("title", config.resolvePackName(server) + " Quests");
         book.addProperty("teamName", loggedIn ? playerService.getAccountName() : "未登录");
         JsonArray chaptersArr = new JsonArray();
 

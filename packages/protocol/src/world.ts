@@ -26,6 +26,13 @@ export interface BlockStateInfo {
   waterlogged?: boolean;
   shape?: BlockShape;
   lightLevel?: number;
+  /**
+   * Block-local outline/selection boxes [minX, minY, minZ, maxX, maxY, maxZ] in 0..1 block units,
+   * as reported by the server's real VoxelShape. Omitted for full cubes (treat as [0,0,0,1,1,1]);
+   * an empty array means the block has no targetable shape. Pure fluids are skipped here and are
+   * handled separately by fluid targeting.
+   */
+  boxes?: Array<[number, number, number, number, number, number]>;
 }
 
 export interface BlockEntitySummary {
@@ -99,6 +106,48 @@ export interface MachineUpgradeInfo {
   supported: boolean;
 }
 
+export type MekRelativeSide = 'front' | 'back' | 'left' | 'right' | 'top' | 'bottom';
+
+export interface MekSideConfigTransmission {
+  type: 'item' | 'energy' | 'fluid' | 'chemical' | 'heat' | string;
+  sides: Record<MekRelativeSide, string>;
+  enabledSides: MekRelativeSide[];
+  supportedModes: string[];
+  canEject: boolean;
+  ejecting: boolean;
+}
+
+export interface MekConfigState {
+  facing?: BlockFace;
+  transmissions: MekSideConfigTransmission[];
+  strictInput?: boolean;
+  outputColor?: string | null;
+}
+
+export interface MekFactoryState {
+  tier: string;
+  factoryType: string;
+  sorting: boolean;
+  processProgress?: number[];
+}
+
+export interface MekRedstoneState {
+  mode: string;
+  supportedModes: string[];
+  powered?: boolean;
+}
+
+export interface MekMultiblockState {
+  type: string;
+  formed: boolean;
+  width?: number;
+  height?: number;
+  length?: number;
+  volume?: number;
+  stats: Array<{ label: string; value: string; tone?: 'normal' | 'good' | 'warn' | 'danger' }>;
+  controls?: Array<{ id: string; label: string; active?: boolean; tone?: 'normal' | 'good' | 'warn' | 'danger'; value?: string }>;
+}
+
 export interface MachineMenuState {
   pos: Vec3;
   blockId: string;
@@ -107,12 +156,22 @@ export interface MachineMenuState {
   uiStyle?: 'generic' | 'mekanism';
   energy?: { stored: number; capacity: number; unit?: string };
   fluids?: Array<{ id: string; amount: number; capacity: number }>;
-  chemicals?: Array<{ id: string; name: string; amount: number; capacity: number; color?: string }>;
+  chemicals?: Array<{ id: string; name: string; amount: number; capacity: number; color?: string; index?: number }>;
   progress?: { current: number; max: number };
   burn?: { current: number; max: number };
   slots: MachineSlot[];
   /** Mekanism machine upgrade counts per upgrade type (installed via menu.transfer with upgrade item ids) */
   upgrades?: MachineUpgradeInfo[];
+  /** Server-advertised machine actions (e.g. dump_chemical for Mekanism IHasDumpButton machines). */
+  actions?: Array<{ id: string; label?: string; tankIndex?: number }>;
+  /** Mekanism side configuration and auto-eject state */
+  mekConfig?: MekConfigState;
+  /** Mekanism factory sorting and per-column progress state */
+  mekFactory?: MekFactoryState;
+  /** Mekanism redstone control state */
+  mekRedstone?: MekRedstoneState;
+  /** Mekanism multiblock structure state, stats, and controls */
+  mekMultiblock?: MekMultiblockState;
 }
 
 export interface WorldSnapshot {
@@ -173,7 +232,7 @@ export interface WorldUseParams {
 }
 
 export interface WorldUseResult {
-  action: 'none' | 'open_crafting' | 'open_ae2' | 'open_ae2_pattern_access' | 'open_menu' | 'open_container' | 'open_flux' | 'interacted';
+  action: 'none' | 'open_crafting' | 'bind_ae2_network' | 'open_ae2' | 'open_ae2_pattern_access' | 'open_menu' | 'open_container' | 'open_flux' | 'interacted';
   message?: string;
   hasCraftingGrid?: boolean;
   initialMode?: 'craft' | 'crafting_pattern' | 'processing_pattern';
@@ -300,6 +359,8 @@ export interface WorldMobEntity {
   hostile?: boolean;
   hurtTime?: number;
   color?: number;
+  /** Sheep wool state: true = sheared (skin only), false/undefined = woolly (base + dyed fur layer). */
+  sheared?: boolean;
 }
 
 export interface OnlinePlayerAvatar {
@@ -314,6 +375,8 @@ export interface OnlinePlayerAvatar {
   pitch: number;
   dimension: string;
   skinUrl?: string | null;
+  /** Bridge-fetched PNG as a data URL (avoids cross-origin WebGL texture taint on static sites). */
+  skinData?: string | null;
   slim?: boolean;
   heldItem?: string | null;
   offhandItem?: string | null;

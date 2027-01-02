@@ -95,8 +95,10 @@ public class FtbChunksBridgeAdapter {
             if (playerService.isInGuestBuildZone(level, pos)) return null;
             return "临时访客仅可编辑出生点领地内的方块，其他区域请先登录皮肤站账号";
         }
-        if (!config.enforceFtbChunksClaim || !isAvailable()) return null;
-        if (playerService.isOp()) return null;
+        if (!isAvailable()) return null;
+        int bypassLevel = config.ftbChunksBypassPermissionLevel;
+        if (bypassLevel <= 0) return null;
+        if (playerService.hasPermissionLevel(bypassLevel)) return null;
         UUID accountUuid = playerService.getActiveUuid();
         if (accountUuid == null) return "请先登录皮肤站账号";
 
@@ -724,7 +726,7 @@ public class FtbChunksBridgeAdapter {
             Object cdp = createChunkDimPos(level.dimension(), cx, cz);
             Class<?> cdpCls = cdp.getClass();
             Object existingChunk = chunkManager.getClass().getMethod("getChunk", cdpCls).invoke(chunkManager, cdp);
-            if (!playerService.isOp() && existingChunk != null && ("unclaim".equals(action) || "forceLoad".equals(action) || "unforceLoad".equals(action))) {
+            if (existingChunk != null && ("unclaim".equals(action) || "forceLoad".equals(action) || "unforceLoad".equals(action))) {
                 String deny = checkBlockModifyPermission(level, new BlockPos((cx << 4) + 8, 64, (cz << 4) + 8), true);
                 if (deny != null) {
                     return buildActionResponse(false, deny, params, level, centerX, centerZ);

@@ -3,8 +3,17 @@ import { getOrCreateGuestIdentity } from './guest';
 import { appPath } from './base-url';
 import { localMockClient } from './local-mock';
 
+export interface ConnectionStatusInfo {
+  connected: boolean;
+  state: 'connected' | 'connecting' | 'reconnecting' | 'offline';
+  attempt: number;
+  nextRetryMs: number | null;
+  reason: string | null;
+}
+
 type EventHandler = (event: BridgeEventType, payload: any) => void;
 type StatusHandler = (connected: boolean) => void;
+type ConnectionStateHandler = (info: ConnectionStatusInfo) => void;
 export type ClientLogLevel = 'error' | 'warn' | 'info';
 type ClientLogHandler = (level: ClientLogLevel, source: string, message: string, detail?: string) => void;
 
@@ -171,8 +180,20 @@ export class GatewayWsClient {
   private inflightDirect = 0;
   private eventHandlers = new Set<EventHandler>();
   private statusHandlers = new Set<StatusHandler>();
+  private connStateHandlers = new Set<ConnectionStateHandler>();
   private clientLogHandlers = new Set<ClientLogHandler>();
   private rpcErrorLogAt = new Map<string, number>();
+  private connState: ConnectionStatusInfo = {
+    connected: false,
+    state: 'connecting',
+    attempt: 0,
+    nextRetryMs: null,
+    reason: null,
+  };
+  private reconnectAttempt = 0;
+  private lastRecvAt = Date.now();
+  private heartbeatTimer: number | null = null;
+  private openWaiters: Array<(ok: boolean) => void> = [];
   private trafficStartedAt = Date.now();
   private trafficSentFrames = 0;
   private trafficSentBytes = 0;
@@ -206,6 +227,116 @@ export class GatewayWsClient {
         } catch {}
       }
     });
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', () => {
+        if (!this.connected && !this.isLocalMockMode()) {
+          if (this.reconnectTimer !== null) {
+            window.clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+          }
+          this.connect();
+        }
+      });
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden && !this.connected && !this.isLocalMockMode()) {
+          if (this.reconnectTimer !== null) {
+            window.clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+          }
+          this.connect();
+        }
+      });
+    }
+  }
+
+  private emitConnState(next: ConnectionStatusInfo): void {
+    this.connState = next;
+    for (const h of this.connStateHandlers) {
+      try {
+        h(next);
+      } catch {}
+    }
+  }
+
+  private resolveOpenWaiters(ok: boolean): void {
+    if (this.openWaiters.length === 0) return;
+    const waiters = this.openWaiters.splice(0, this.openWaiters.length);
+    for (const fn of waiters) fn(ok);
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer !== null) {
+      window.clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
+  private startHeartbeat(activeWs: WebSocket): void {
+    this.stopHeartbeat();
+    this.heartbeatTimer = window.setInterval(() => {
+      if (this.ws !== activeWs || activeWs.readyState !== WebSocket.OPEN) {
+        this.stopHeartbeat();
+        return;
+      }
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (Date.now() - this.lastRecvAt <= 35_000) return;
+      const probe = this.callInternal('server.handshake');
+      const timeout = new Promise<never>((_, reject) =>
+        window.setTimeout(() => reject(new Error('heartbeat timeout')), 8000),
+      );
+      void Promise.race([probe, timeout]).catch(() => {
+        if (this.ws === activeWs) {
+          try {
+            activeWs.close();
+          } catch {}
+        }
+      });
+    }, 15_000);
+  }
+
+  getConnectionState(): ConnectionStatusInfo {
+    return this.connState;
+  }
+
+  onConnectionState(handler: ConnectionStateHandler): () => void {
+    this.connStateHandlers.add(handler);
+    return () => this.connStateHandlers.delete(handler);
+  }
+
+  waitUntilOpen(timeoutMs = 3000): Promise<boolean> {
+    if (this.isLocalMockMode()) return Promise.resolve(true);
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) return Promise.resolve(true);
+    this.connect();
+    return new Promise<boolean>((resolve) => {
+      let done = false;
+      const finish = (ok: boolean) => {
+        if (done) return;
+        done = true;
+        window.clearTimeout(timer);
+        resolve(ok);
+      };
+      const timer = window.setTimeout(() => finish(false), timeoutMs);
+      this.openWaiters.push(finish);
+    });
+  }
+
+  retryNow(): void {
+    if (this.isLocalMockMode()) return;
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.reconnectAttempt = 0;
+    this.directFailCount = 0;
+    if (this.ws && this.ws.readyState === WebSocket.CONNECTING) {
+      const old = this.ws;
+      this.ws = null;
+      old.onclose = null;
+      try {
+        old.close();
+      } catch {}
+    }
+    this.connect();
   }
 
   /** True when the selected server is the built-in offline preview (no gateway/WS needed). */
@@ -409,6 +540,7 @@ export class GatewayWsClient {
       window.clearTimeout(this.batchTimer);
       this.batchTimer = null;
     }
+    this.stopHeartbeat();
     this.sendQueue = [];
     this.inflightDirect = 0;
     if (this.ws) {
@@ -423,11 +555,19 @@ export class GatewayWsClient {
     }
     this.pending.clear();
     this.connected = false;
+    this.reconnectAttempt = 0;
     this.directFailCount = 0;
     this.lastDirectHint = null;
     // Drop any previous offline preview world/interval; if the new target is mock it is recreated lazily.
     localMockClient.reset();
     for (const h of this.statusHandlers) h(false);
+    this.emitConnState({
+      connected: false,
+      state: 'connecting',
+      attempt: 0,
+      nextRetryMs: null,
+      reason: null,
+    });
     this.connect();
   }
 
@@ -436,14 +576,31 @@ export class GatewayWsClient {
       // Offline preview is handled in-process: never open a WebSocket to the static host (it would
       // receive index.html / fail and loop "Switching server").
       this.connected = true;
+      this.reconnectAttempt = 0;
       this.directFailCount = 0;
       this.lastDirectHint = null;
       for (const h of this.statusHandlers) h(true);
+      this.emitConnState({
+        connected: true,
+        state: 'connected',
+        attempt: 0,
+        nextRetryMs: null,
+        reason: null,
+      });
+      this.resolveOpenWaiters(true);
       return;
     }
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) return;
     const { guestId } = getOrCreateGuestIdentity();
     const direct = parseDirectServerTarget(this.activeServer);
+
+    this.emitConnState({
+      connected: false,
+      state: this.reconnectAttempt > 0 ? 'reconnecting' : 'connecting',
+      attempt: this.reconnectAttempt,
+      nextRetryMs: null,
+      reason: this.lastDirectHint,
+    });
 
     let url: string;
     if (direct) {
@@ -461,20 +618,41 @@ export class GatewayWsClient {
       ws = new WebSocket(url);
       ws.binaryType = 'arraybuffer';
     } catch (err) {
+      this.reconnectAttempt++;
       this.lastDirectHint = err instanceof Error ? err.message : 'WebSocket 创建失败';
-      this.scheduleReconnect();
+      const delay = this.reconnectAttempt <= 2 ? 2000 : this.reconnectAttempt <= 5 ? 3000 : 5000;
+      this.emitConnState({
+        connected: false,
+        state: 'reconnecting',
+        attempt: this.reconnectAttempt,
+        nextRetryMs: delay,
+        reason: this.lastDirectHint,
+      });
+      this.scheduleReconnect(delay);
       return;
     }
     this.ws = ws;
 
     ws.onopen = () => {
       this.connected = true;
+      this.reconnectAttempt = 0;
       this.directFailCount = 0;
       this.lastDirectHint = null;
+      this.lastRecvAt = Date.now();
+      this.startHeartbeat(ws);
       for (const h of this.statusHandlers) h(true);
+      this.emitConnState({
+        connected: true,
+        state: 'connected',
+        attempt: 0,
+        nextRetryMs: null,
+        reason: null,
+      });
+      this.resolveOpenWaiters(true);
     };
 
     ws.onmessage = (ev) => {
+      this.lastRecvAt = Date.now();
       const processText = (text: string) => {
         try {
           const parsed = JSON.parse(text) as RpcFrame | { kind: 'batch'; frames: RpcFrame[] };
@@ -506,6 +684,7 @@ export class GatewayWsClient {
 
     ws.onclose = () => {
       const wasConnected = this.connected;
+      this.stopHeartbeat();
       this.ws = null;
       this.connected = false;
       if (this.batchTimer !== null) {
@@ -526,7 +705,17 @@ export class GatewayWsClient {
           this.lastDirectHint = `无法建立直连 WSS (${direct.key})：请在 MC 桥接配置中开启 enableTls 并配置 PEM 证书，或在 MC 服前挂载 HTTPS/WSS 反代。`;
         }
       }
-      this.scheduleReconnect();
+      this.reconnectAttempt++;
+      const delay = this.reconnectAttempt <= 2 ? 2000 : this.reconnectAttempt <= 5 ? 3000 : 5000;
+      const reason = this.lastDirectHint ?? (wasConnected ? '与服务器连接已断开' : '服务器离线或无法连接');
+      this.emitConnState({
+        connected: false,
+        state: 'reconnecting',
+        attempt: this.reconnectAttempt,
+        nextRetryMs: delay,
+        reason,
+      });
+      this.scheduleReconnect(delay);
     };
   }
 
@@ -578,9 +767,9 @@ export class GatewayWsClient {
     }
   }
 
-  private scheduleReconnect(): void {
+  private scheduleReconnect(delayOverride?: number): void {
     if (this.reconnectTimer !== null) return;
-    const delay = this.directFailCount >= 3 ? 5000 : 2500;
+    const delay = delayOverride ?? (this.directFailCount >= 3 ? 5000 : 2500);
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
       this.connect();

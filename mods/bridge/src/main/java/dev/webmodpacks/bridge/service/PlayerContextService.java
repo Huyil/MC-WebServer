@@ -1,11 +1,16 @@
 package dev.webmodpacks.bridge.service;
 
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.mojang.authlib.GameProfile;
+import com.mojang.authlib.yggdrasil.ProfileResult;
+import dev.webmodpacks.bridge.WebModpacksBridgeMod;
 import dev.webmodpacks.bridge.config.BridgeConfig;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
@@ -18,11 +23,14 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ClientInformation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.network.CommonListenerCookie;
 import net.minecraft.world.Container;
 import net.minecraft.world.SimpleContainer;
 import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.food.FoodProperties;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -31,11 +39,16 @@ import net.minecraft.world.item.Rarity;
 import net.minecraft.world.item.TooltipFlag;
 import net.minecraft.world.item.component.ItemLore;
 import net.minecraft.world.item.enchantment.ItemEnchantments;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.GameType;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.storage.LevelResource;
+import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.neoforge.common.util.FakePlayerFactory;
 
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -47,13 +60,69 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BiConsumer;
 
 public class PlayerContextService {
     private final MinecraftServer server;
     private final BridgeConfig config;
+    private dev.webmodpacks.bridge.adapter.Ae2BridgeAdapter ae2Adapter;
+    private BiConsumer<String, JsonElement> controlBroadcaster;
+
+    public void setAe2Adapter(dev.webmodpacks.bridge.adapter.Ae2BridgeAdapter ae2Adapter) {
+        this.ae2Adapter = ae2Adapter;
+    }
+
+    /** Targeted event sink (sessionId, payload) for player.moved control state updates. */
+    public void setControlBroadcaster(BiConsumer<String, JsonElement> controlBroadcaster) {
+        this.controlBroadcaster = controlBroadcaster;
+    }
     private final SessionManager sessionManager;
-    private final PlayerInventoryStore inventoryStore;
-    private final Map<UUID, ServerPlayer> activeExecutors = new ConcurrentHashMap<>();
+    private final Map<String, ShadowHandle> shadowsBySession = new ConcurrentHashMap<>();
+    private final Map<UUID, ShadowHandle> shadowsByUuid = new ConcurrentHashMap<>();
+    private final Map<String, ServerPlayer> proxyExecutors = new ConcurrentHashMap<>();
+    private final Map<String, ViewChunkLease> viewChunkLeases = new HashMap<>();
+    private final Map<String, Integer> viewChunkRefs = new HashMap<>();
+
+    private static final class ViewChunkLease {
+        final String dimension;
+        final int centerChunkX;
+        final int centerChunkZ;
+        final int radius;
+        final Set<Long> chunks;
+
+        ViewChunkLease(String dimension, int centerChunkX, int centerChunkZ, int radius, Set<Long> chunks) {
+            this.dimension = dimension;
+            this.centerChunkX = centerChunkX;
+            this.centerChunkZ = centerChunkZ;
+            this.radius = radius;
+            this.chunks = chunks;
+        }
+    }
+    private static final Field PLAYER_INVENTORY_FIELD = findField(Player.class, "inventory");
+    private static final Field PLAYER_ENDER_CHEST_FIELD = findField(Player.class, "enderChestInventory");
+
+    private static final class ShadowHandle {
+        final String sessionId;
+        final UUID accountUuid;
+        final ServerPlayer player;
+        volatile boolean released;
+
+        ShadowHandle(String sessionId, UUID accountUuid, ServerPlayer player) {
+            this.sessionId = sessionId;
+            this.accountUuid = accountUuid;
+            this.player = player;
+        }
+    }
+
+    private static Field findField(Class<?> type, String name) {
+        try {
+            Field field = type.getDeclaredField(name);
+            field.setAccessible(true);
+            return field;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
 
     /** Main inventory (hotbar 0..8 + backpack 9..35). */
     public static final int MAIN_INVENTORY_SLOTS = 36;
@@ -244,19 +313,102 @@ public class PlayerContextService {
         return s().standingDimension;
     }
 
+    /**
+     * Moves only the Web free-camera / logical action origin. The real player entity stays at its
+     * body anchor, so panning or jumping the Web view no longer drags the player around.
+     */
     public void updateStandingPos(Vec3 pos, String dim) {
         WebSessionContext ctx = s();
+        // In first-person gameplay the camera is the body, so free-camera sync must not drag the
+        // logical action origin away from it. RTS path movement keeps the free camera independent.
+        if (ctx.controlling && "firstPerson".equals(ctx.controlMode)) return;
         if (pos != null) ctx.standingPos = pos;
         if (dim != null && !dim.isBlank()) ctx.standingDimension = dim;
+        if (pos != null) {
+            try {
+                String targetDim = (ctx.standingDimension != null && !ctx.standingDimension.isBlank())
+                    ? ctx.standingDimension : config.dimension;
+                ResourceLocation rl = ResourceLocation.tryParse(targetDim);
+                ServerLevel level = rl != null ? server.getLevel(ResourceKey.create(Registries.DIMENSION, rl)) : null;
+                if (level != null) updateViewChunks(ctx.sessionId, level, (int) Math.floor(pos.x), (int) Math.floor(pos.z));
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    /** Explicit in-game teleport (e.g. /sky home, /tp): moves the body and brings the camera along. */
+    public void onCommandTeleported(Vec3 pos, String dim) {
+        if (pos == null) return;
+        WebSessionContext ctx = s();
+        ctx.bodyPos = pos;
+        ctx.standingPos = pos;
+        if (dim != null && !dim.isBlank()) {
+            ctx.bodyDimension = dim;
+            ctx.standingDimension = dim;
+        }
+        if ("shadow".equals(ctx.executionMode)) {
+            ShadowHandle handle = shadowsBySession.get(ctx.sessionId);
+            if (handle != null && !handle.released) moveShadowPlayer(handle.player, pos, ctx.bodyDimension);
+        }
+        try {
+            ResourceLocation rl = ResourceLocation.tryParse(ctx.standingDimension);
+            ServerLevel level = rl != null ? server.getLevel(ResourceKey.create(Registries.DIMENSION, rl)) : null;
+            if (level != null) updateViewChunks(ctx.sessionId, level, (int) Math.floor(pos.x), (int) Math.floor(pos.z));
+        } catch (Throwable ignored) {}
+    }
+
+    public Vec3 getBodyPos() {
+        return s().bodyPos;
+    }
+
+    private void moveShadowPlayer(ServerPlayer shadow, Vec3 pos, String dim) {
+        try {
+            ServerLevel target = shadow.serverLevel();
+            if (dim != null && !dim.isBlank()) {
+                ResourceLocation rl = ResourceLocation.tryParse(dim);
+                if (rl != null) {
+                    ServerLevel resolved = server.getLevel(ResourceKey.create(Registries.DIMENSION, rl));
+                    if (resolved != null) target = resolved;
+                }
+            }
+            if (target != shadow.serverLevel()) {
+                shadow.teleportTo(target, pos.x, pos.y, pos.z, shadow.getYRot(), shadow.getXRot());
+            } else {
+                shadow.setPos(pos.x, pos.y, pos.z);
+                shadow.setDeltaMovement(Vec3.ZERO);
+                shadow.fallDistance = 0.0f;
+                shadow.setOnGround(true);
+            }
+        } catch (Throwable ignored) {}
     }
 
     public ServerLevel resolveStandingLevel() {
-        String dim = s().standingDimension;
+        WebSessionContext ctx = s();
+        String dim = ctx.standingDimension;
+        if ((dim == null || dim.isBlank()) && ctx.loggedIn) {
+            try {
+                ShadowHandle shadow = shadowsBySession.get(ctx.sessionId);
+                if (shadow != null && !shadow.released && shadow.player != null) return shadow.player.serverLevel();
+                if (ctx.activeUuid != null) {
+                    ServerPlayer real = getRealOnlinePlayer(ctx.activeUuid);
+                    if (real != null) return real.serverLevel();
+                }
+            } catch (Throwable ignored) {}
+        }
         String target = (dim != null && !dim.isBlank()) ? dim : config.dimension;
         ResourceLocation rl = ResourceLocation.tryParse(target);
         if (rl != null) {
             ServerLevel lvl = server.getLevel(ResourceKey.create(Registries.DIMENSION, rl));
             if (lvl != null) return lvl;
+        }
+        if (ctx.loggedIn) {
+            try {
+                ShadowHandle shadow = shadowsBySession.get(ctx.sessionId);
+                if (shadow != null && !shadow.released && shadow.player != null) return shadow.player.serverLevel();
+                if (ctx.activeUuid != null) {
+                    ServerPlayer real = getRealOnlinePlayer(ctx.activeUuid);
+                    if (real != null) return real.serverLevel();
+                }
+            } catch (Throwable ignored) {}
         }
         return server.overworld();
     }
@@ -281,60 +433,279 @@ public class PlayerContextService {
         return null;
     }
 
+    private UUID offlineUuidForName(String name) {
+        return UUID.nameUUIDFromBytes(("OfflinePlayer:" + name).getBytes(StandardCharsets.UTF_8));
+    }
+
+    /**
+     * The skin site can hand back the offline-style UUID for a profile name even when the
+     * server's real account uses a different online-mode UUID (as recorded in ops.json /
+     * usercache.json / playerdata). Binding to that offline UUID would silently lose OP,
+     * the island team and inventory, so reconcile it to the server's known online UUID.
+     */
+    private UUID reconcileOnlineAccountUuid(UUID authUuid, String name) {
+        if (authUuid == null || name == null || name.isBlank() || !server.usesAuthentication()) return authUuid;
+        UUID offline = offlineUuidForName(name);
+        if (!authUuid.equals(offline)) return authUuid;
+
+        UUID fromOps = null;
+        try {
+            Path opsPath = server.getServerDirectory().resolve("ops.json");
+            if (Files.exists(opsPath)) {
+                JsonElement root = JsonParser.parseString(Files.readString(opsPath, StandardCharsets.UTF_8));
+                if (root != null && root.isJsonArray()) {
+                    for (JsonElement el : root.getAsJsonArray()) {
+                        if (!el.isJsonObject()) continue;
+                        JsonObject entry = el.getAsJsonObject();
+                        String opName = entry.has("name") ? entry.get("name").getAsString() : "";
+                        String opUuid = entry.has("uuid") ? entry.get("uuid").getAsString() : "";
+                        if (!opName.equalsIgnoreCase(name) || opUuid.isBlank()) continue;
+                        try {
+                            UUID candidate = UUID.fromString(opUuid);
+                            if (!candidate.equals(offline)) {
+                                fromOps = candidate;
+                                break;
+                            }
+                        } catch (IllegalArgumentException ignored) {}
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        if (fromOps != null) return fromOps;
+
+        UUID fromCache = null;
+        try {
+            Path cachePath = server.getServerDirectory().resolve("usercache.json");
+            if (Files.exists(cachePath)) {
+                JsonElement root = JsonParser.parseString(Files.readString(cachePath, StandardCharsets.UTF_8));
+                if (root != null && root.isJsonArray()) {
+                    for (JsonElement el : root.getAsJsonArray()) {
+                        if (!el.isJsonObject()) continue;
+                        JsonObject entry = el.getAsJsonObject();
+                        String cachedName = entry.has("name") ? entry.get("name").getAsString() : "";
+                        String cachedUuid = entry.has("uuid") ? entry.get("uuid").getAsString() : "";
+                        if (!cachedName.equalsIgnoreCase(name) || cachedUuid.isBlank()) continue;
+                        try {
+                            UUID candidate = UUID.fromString(cachedUuid);
+                            if (candidate.equals(offline)) continue;
+                            Path playerDat = server.getWorldPath(LevelResource.PLAYER_DATA_DIR).resolve(candidate + ".dat");
+                            if (Files.exists(playerDat)) return candidate;
+                            if (fromCache == null) fromCache = candidate;
+                        } catch (IllegalArgumentException ignored) {}
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return fromCache != null ? fromCache : authUuid;
+    }
+
+    public boolean hasPermissionLevel(int requiredLevel) {
+        return s().hasPermissionLevel(requiredLevel);
+    }
+
+    /**
+     * Force-load a small square of chunks around the active Web view. The radius is capped by
+     * the server's own view distance, and chunks are reference-counted across Web sessions so
+     * moving one camera never unloads another session's view.
+     */
+    public void updateViewChunks(String sessionId, ServerLevel level, int blockX, int blockZ) {
+        if (sessionId == null || level == null) return;
+        if (!server.isSameThread()) {
+            final String sid = sessionId;
+            final int bx = blockX;
+            final int bz = blockZ;
+            server.execute(() -> updateViewChunks(sid, level, bx, bz));
+            return;
+        }
+        String normalized = SessionManager.normalizeSessionId(sessionId);
+        int serverViewDistance = 0;
+        try {
+            serverViewDistance = Math.max(0, server.getPlayerList().getViewDistance());
+        } catch (Throwable ignored) {}
+        int radius = Math.max(0, Math.min(config.forceLoadViewRadiusChunks, serverViewDistance));
+        if (radius <= 0) {
+            releaseViewChunks(normalized);
+            return;
+        }
+        String dim = level.dimension().location().toString();
+        int cx = Math.floorDiv(blockX, 16);
+        int cz = Math.floorDiv(blockZ, 16);
+        ViewChunkLease old = viewChunkLeases.get(normalized);
+        if (old != null && old.dimension.equals(dim) && old.centerChunkX == cx && old.centerChunkZ == cz && old.radius == radius) {
+            return;
+        }
+        Set<Long> next = new HashSet<>();
+        for (int dx = -radius; dx <= radius; dx++) {
+            for (int dz = -radius; dz <= radius; dz++) {
+                next.add(ChunkPos.asLong(cx + dx, cz + dz));
+            }
+        }
+        // Release chunks that are no longer in this session's view first.
+        if (old != null) {
+            ServerLevel oldLevel = level;
+            if (!old.dimension.equals(dim)) {
+                ResourceLocation oldRl = ResourceLocation.tryParse(old.dimension);
+                ServerLevel resolvedOld = oldRl != null ? server.getLevel(ResourceKey.create(Registries.DIMENSION, oldRl)) : null;
+                if (resolvedOld != null) oldLevel = resolvedOld;
+            }
+            for (long pos : old.chunks) {
+                if (next.contains(pos)) continue;
+                releaseViewChunkRef(oldLevel, old.dimension, pos);
+            }
+        }
+        for (long pos : next) {
+            if (old != null && old.dimension.equals(dim) && old.chunks.contains(pos)) continue;
+            acquireViewChunkRef(level, dim, pos);
+        }
+        viewChunkLeases.put(normalized, new ViewChunkLease(dim, cx, cz, radius, next));
+    }
+
+    private void acquireViewChunkRef(ServerLevel level, String dim, long pos) {
+        String key = dim + ":" + pos;
+        Integer refs = viewChunkRefs.get(key);
+        if (refs != null) {
+            viewChunkRefs.put(key, refs + 1);
+            return;
+        }
+        try {
+            if (level.getForcedChunks().contains(pos)) return; // already forced by an admin/other mod; leave ownership alone
+            if (level.setChunkForced(ChunkPos.getX(pos), ChunkPos.getZ(pos), true)) {
+                viewChunkRefs.put(key, 1);
+            }
+        } catch (Throwable t) {
+            WebModpacksBridgeMod.LOGGER.debug("[WebModpacksBridge] force-load chunk {} failed: {}", key, t.toString());
+        }
+    }
+
+    private void releaseViewChunkRef(ServerLevel level, String dim, long pos) {
+        String key = dim + ":" + pos;
+        Integer refs = viewChunkRefs.get(key);
+        if (refs == null) return;
+        if (refs > 1) {
+            viewChunkRefs.put(key, refs - 1);
+            return;
+        }
+        viewChunkRefs.remove(key);
+        try {
+            if (level != null) level.setChunkForced(ChunkPos.getX(pos), ChunkPos.getZ(pos), false);
+        } catch (Throwable t) {
+            WebModpacksBridgeMod.LOGGER.debug("[WebModpacksBridge] unforce chunk {} failed: {}", key, t.toString());
+        }
+    }
+
+    public void releaseViewChunks(String sessionId) {
+        if (sessionId == null) return;
+        String normalized = SessionManager.normalizeSessionId(sessionId);
+        if (!server.isSameThread()) {
+            server.execute(() -> releaseViewChunks(normalized));
+            return;
+        }
+        ViewChunkLease lease = viewChunkLeases.remove(normalized);
+        if (lease == null) return;
+        ServerLevel level = null;
+        try {
+            ResourceLocation rl = ResourceLocation.tryParse(lease.dimension);
+            if (rl != null) level = server.getLevel(ResourceKey.create(Registries.DIMENSION, rl));
+        } catch (Throwable ignored) {}
+        for (long pos : lease.chunks) releaseViewChunkRef(level, lease.dimension, pos);
+    }
+
+    public void releaseAllViewChunks() {
+        if (!server.isSameThread()) {
+            server.execute(this::releaseAllViewChunks);
+            return;
+        }
+        for (String sid : List.copyOf(viewChunkLeases.keySet())) releaseViewChunks(sid);
+        viewChunkLeases.clear();
+        viewChunkRefs.clear();
+    }
+
+    /** Clear god flags left in real playerdata by older bridge builds. */
+    public void clearShadowGodFlags(ServerPlayer player) {
+        if (player == null) return;
+        try {
+            player.setInvulnerable(false);
+            player.getAbilities().invulnerable = false;
+            player.setNoGravity(false);
+        } catch (Throwable ignored) {}
+    }
+
+    /** On real-client login, strip the exact residual triple (Invulnerable + abilities.invulnerable + NoGravity). */
+    public void clearResidualGodOnLogin(ServerPlayer player) {
+        if (player == null || player.isCreative() || player.isSpectator()) return;
+        try {
+            boolean residualTriple = player.isInvulnerable()
+                && player.getAbilities().invulnerable
+                && player.isNoGravity();
+            if (!residualTriple) return;
+            player.setInvulnerable(false);
+            player.getAbilities().invulnerable = false;
+            player.setNoGravity(false);
+            WebModpacksBridgeMod.LOGGER.info(
+                "[WebModpacksBridge] Cleared residual Web god flags from {} ({})",
+                player.getGameProfile().getName(), player.getUUID()
+            );
+        } catch (Throwable ignored) {}
+    }
+
+    /** Before vanilla saves players on shutdown, clear transient shadow flags and release view chunks. */
+    public void prepareShutdown() {
+        if (!server.isSameThread()) {
+            server.execute(this::prepareShutdown);
+            return;
+        }
+        for (ShadowHandle handle : List.copyOf(shadowsBySession.values())) {
+            if (handle != null && !handle.released && handle.player != null) clearShadowGodFlags(handle.player);
+        }
+        releaseAllViewChunks();
+    }
+
     public Vec3 bindAccount(UUID uuid, String name, String skinUrl) {
         WebSessionContext ctx = s();
-        UUID effectiveUuid = uuid;
+        if (ctx.controlling) exitControlInternal(ctx, false);
+        UUID originalAuthUuid = uuid;
+        uuid = reconcileOnlineAccountUuid(uuid, name);
+        if (uuid != null && !uuid.equals(originalAuthUuid)) {
+            WebModpacksBridgeMod.LOGGER.warn(
+                "[WebModpacksBridge] Auth returned offline UUID {} for {}; reconciled to server account UUID {}",
+                originalAuthUuid, name, uuid
+            );
+        }
         ctx.activeName = name;
         ctx.activeSkinUrl = skinUrl;
         ctx.loggedIn = true;
+        ctx.hasAe2Pos = false;
+        ctx.ae2DirectTerminal = false;
+        ctx.ae2AccessError = null;
 
-        Vec3 loadedPos = null;
-        String[] loadedDimRef = new String[]{config.dimension != null ? config.dimension : "minecraft:overworld"};
-        boolean foundSaved = false;
+        // Release a shadow owned by this browser session if it was bound to another account.
+        ShadowHandle own = shadowsBySession.get(ctx.sessionId);
+        if (own != null && (uuid == null || !own.accountUuid.equals(uuid))) {
+            releaseShadow(ctx.sessionId, true);
+        }
 
-        // 1. Read-only: exact UUID currently online in MC client
-        ServerPlayer sameOnline = server.getPlayerList().getPlayer(uuid);
-        if (sameOnline != null) {
-            loadedPos = sameOnline.position();
-            loadedDimRef[0] = sameOnline.level().dimension().location().toString();
-            foundSaved = true;
-        }
-        // 2. Saved playerdata NBT for exact UUID
-        if (!foundSaved) {
-            Vec3 datPos = readPlayerDataPos(uuid, loadedDimRef);
-            if (datPos != null) {
-                loadedPos = datPos;
-                foundSaved = true;
-            }
-        }
-        // 3. Fallback by username: currently online real player (handles server offline-mode vs Yggdrasil UUID mismatch)
-        if (!foundSaved && name != null && !name.isBlank()) {
+        // Prefer the exact account UUID currently online in a real MC client. On an offline-mode
+        // server the Yggdrasil UUID can differ, so fall back to a matching online username.
+        ServerPlayer realOnline = getRealOnlinePlayer(uuid);
+        UUID effectiveUuid = uuid;
+        // Name-based fallback is only safe on offline-mode servers; on an online-mode server it
+        // could bind to a different UUID that happens to share the name and lose OP/playerdata.
+        if (realOnline == null && !server.usesAuthentication() && name != null && !name.isBlank()) {
             ServerPlayer byName = server.getPlayerList().getPlayerByName(name);
-            if (byName != null) {
+            if (byName != null && !isShadowPlayer(byName)) {
+                realOnline = byName;
                 effectiveUuid = byName.getUUID();
-                loadedPos = byName.position();
-                loadedDimRef[0] = byName.level().dimension().location().toString();
-                foundSaved = true;
             }
         }
-        // 4. Fallback by username in server usercache.json + playerdata/<cachedUuid>.dat
-        if (!foundSaved && name != null && !name.isBlank() && server.getProfileCache() != null) {
-            var cached = server.getProfileCache().get(name);
-            if (cached.isPresent()) {
-                UUID cachedUuid = cached.get().getId();
-                Vec3 datPos = readPlayerDataPos(cachedUuid, loadedDimRef);
-                if (datPos != null) {
-                    effectiveUuid = cachedUuid;
-                    loadedPos = datPos;
-                    foundSaved = true;
-                }
-            }
+
+        // Never keep two headless shadows for one account. A new Web login replaces the old
+        // shadow; PlayerList.remove saves its playerdata before the new login loads it.
+        ShadowHandle other = effectiveUuid != null ? shadowsByUuid.get(effectiveUuid) : null;
+        if (other != null && !other.sessionId.equals(ctx.sessionId)) {
+            releaseShadow(other.sessionId, true);
         }
 
         ctx.activeUuid = effectiveUuid;
-        ctx.hasSavedLocation = foundSaved;
-        ctx.standingDimension = loadedDimRef[0];
-        // Compute server OP permission level from native ops.json
         int opLevel = 0;
         try {
             opLevel = Math.max(
@@ -343,86 +714,873 @@ public class PlayerContextService {
             );
         } catch (Throwable ignored) {}
         ctx.opLevel = opLevel;
-        if (config.requireOpForCreative && opLevel < 2) {
+        if (opLevel < config.creativePermissionLevel) {
             ctx.creative = false;
         }
 
-        ServerLevel level = resolveStandingLevel();
-        // Always register player in profile cache so FTB Teams / commands recognize the player
         try {
             if (server.getProfileCache() != null && name != null && !name.isBlank()) {
                 server.getProfileCache().add(new GameProfile(effectiveUuid, name));
             }
         } catch (Throwable ignored) {}
-        // Fallback standing pos when UUID has no saved server data (client will NOT auto-teleport)
-        if (loadedPos == null) {
+
+        ServerLevel level = resolveStandingLevel();
+
+        if (realOnline != null) {
+            // A real MC client is already online for this account. Do NOT create a second
+            // ServerPlayer for the same UUID (vanilla would kick one of them); use a proxy
+            // FakePlayer with the real account identity and share the online player's inventory.
+            ctx.executionMode = "proxy";
+            ctx.hasSavedLocation = true;
+            ctx.standingPos = realOnline.position();
+            ctx.standingDimension = realOnline.level().dimension().location().toString();
+            ctx.bodyPos = ctx.standingPos;
+            ctx.bodyDimension = ctx.standingDimension;
+            ctx.creative = realOnline.isCreative();
+            resolveProxyPlayer(ctx, level, realOnline);
+            WebModpacksBridgeMod.LOGGER.info(
+                "[WebModpacksBridge] Web session {} bound to online client {} ({}) in proxy mode",
+                ctx.sessionId, name, effectiveUuid
+            );
+            return ctx.standingPos;
+        }
+
+        ShadowHandle shadow = ensureShadowPlayer(ctx, effectiveUuid, name, skinUrl);
+        if (shadow != null) {
+            ctx.executionMode = "shadow";
+            ctx.hasSavedLocation = true;
+            ctx.standingPos = shadow.player.position();
+            ctx.standingDimension = shadow.player.level().dimension().location().toString();
+            ctx.bodyPos = ctx.standingPos;
+            ctx.bodyDimension = ctx.standingDimension;
+            ctx.creative = shadow.player.isCreative();
+            WebModpacksBridgeMod.LOGGER.info(
+                "[WebModpacksBridge] Web session {} logged in headless real player {} ({})",
+                ctx.sessionId, name, effectiveUuid
+            );
+            return ctx.standingPos;
+        }
+
+        // Last-resort fallback: keep the session usable even if the headless login threw.
+        ctx.executionMode = "proxy";
+        ctx.hasSavedLocation = readPlayerDataPos(effectiveUuid, new String[1]) != null;
+        if (ctx.standingPos == null) {
             BlockPos sp = level.getSharedSpawnPos();
-            loadedPos = new Vec3(sp.getX() + 0.5, sp.getY() + 1.0, sp.getZ() + 0.5);
+            ctx.standingPos = new Vec3(sp.getX() + 0.5, sp.getY() + 1.0, sp.getZ() + 0.5);
         }
-        ctx.standingPos = loadedPos;
-
-        // Bootstrap minimal playerdata & FTB Teams registration for brand-new players (never overwrite existing saves)
-        if (!foundSaved && effectiveUuid != null) {
-            bootstrapNewPlayerSaveAndTeam(level, effectiveUuid, name, loadedPos);
-        }
-
-        // Always position only the strictly isolated Web executor FakePlayer (never touch any online MC client or GameMode)
-        ServerPlayer fp = FakePlayerFactory.get(level, getExecutorProfile());
-        fp.setPos(loadedPos.x, loadedPos.y, loadedPos.z);
+        ctx.bodyPos = ctx.standingPos;
+        ctx.bodyDimension = ctx.standingDimension;
+        ctx.creative = false;
+        ServerPlayer proxy = resolveProxyPlayer(ctx, level, null);
+        if (proxy != null) proxy.setPos(ctx.standingPos.x, ctx.standingPos.y, ctx.standingPos.z);
         return ctx.standingPos;
     }
 
-    private void bootstrapNewPlayerSaveAndTeam(ServerLevel level, UUID uuid, String name, Vec3 pos) {
+    private GameProfile resolveGameProfile(UUID uuid, String name) {
+        String safeName = name != null && !name.isBlank() ? name : uuid.toString().substring(0, 8);
         try {
-            Path playerDataDir = server.getWorldPath(LevelResource.PLAYER_DATA_DIR);
-            Path datFile = playerDataDir.resolve(uuid.toString() + ".dat");
-            if (!Files.exists(datFile)) {
-                Files.createDirectories(playerDataDir);
-                CompoundTag tag = new CompoundTag();
-                tag.putInt("DataVersion", net.minecraft.SharedConstants.getCurrentVersion().getDataVersion().getVersion());
-                ListTag posTag = new ListTag();
-                posTag.add(net.minecraft.nbt.DoubleTag.valueOf(pos.x));
-                posTag.add(net.minecraft.nbt.DoubleTag.valueOf(pos.y));
-                posTag.add(net.minecraft.nbt.DoubleTag.valueOf(pos.z));
-                tag.put("Pos", posTag);
-                ListTag rotTag = new ListTag();
-                rotTag.add(net.minecraft.nbt.FloatTag.valueOf(0.0f));
-                rotTag.add(net.minecraft.nbt.FloatTag.valueOf(0.0f));
-                tag.put("Rotation", rotTag);
-                tag.putString("Dimension", level.dimension().location().toString());
-                tag.putFloat("Health", 20.0f);
-                tag.putInt("foodLevel", 20);
-                tag.putInt("playerGameType", GameType.SURVIVAL.getId());
-                NbtIo.writeCompressed(tag, datFile);
+            ProfileResult result = server.getSessionService().fetchProfile(uuid, false);
+            if (result != null && result.profile() != null) {
+                GameProfile out = new GameProfile(uuid, safeName);
+                out.getProperties().putAll(result.profile().getProperties());
+                return out;
             }
-        } catch (Throwable t) {
-            dev.webmodpacks.bridge.WebModpacksBridgeMod.LOGGER.debug("[PlayerContext] Minimal playerdata bootstrap skipped for {}: {}", name, t.getMessage());
+        } catch (Throwable ignored) {}
+        return new GameProfile(uuid, safeName);
+    }
+
+    /**
+     * Creates and registers a real headless ServerPlayer through the vanilla login flow. This
+     * fires PlayerLoggedInEvent and loads/creates playerdata, FTB Teams, SkyblockBuilder state,
+     * advancements and stats exactly like a normal client login.
+     */
+    private ShadowHandle ensureShadowPlayer(WebSessionContext ctx, UUID uuid, String name, String skinUrl) {
+        if (uuid == null) return null;
+        if (!server.isSameThread()) {
+            throw new IllegalStateException("Headless login must run on the server thread");
         }
+        ShadowHandle current = shadowsBySession.get(ctx.sessionId);
+        if (current != null && current.accountUuid.equals(uuid) && !current.released
+            && server.getPlayerList().getPlayer(uuid) == current.player) {
+            return current;
+        }
+        if (current != null) releaseShadow(ctx.sessionId, true);
+        ShadowHandle other = shadowsByUuid.get(uuid);
+        if (other != null) releaseShadow(other.sessionId, true);
+        if (server.getPlayerList().getPlayer(uuid) != null) {
+            // A real client (or another shadow) is already online for this UUID; use proxy mode.
+            return null;
+        }
+
+        ServerPlayer player = null;
         try {
-            Class<?> apiCls = Class.forName("dev.ftb.mods.ftbteams.api.FTBTeamsAPI");
-            Object api = apiCls.getMethod("api").invoke(null);
-            if (api == null) return;
-            Object mgr = api.getClass().getMethod("getManager").invoke(api);
-            if (mgr == null) return;
-            var existingOpt = (java.util.Optional<?>) mgr.getClass().getMethod("getTeamForPlayerID", UUID.class).invoke(mgr, uuid);
-            if (existingOpt != null && existingOpt.isPresent()) return;
-            ServerPlayer stub = FakePlayerFactory.get(level, new GameProfile(uuid, name != null && !name.isBlank() ? name : uuid.toString().substring(0, 8)));
-            stub.setPos(pos.x, pos.y, pos.z);
-            mgr.getClass().getMethod("playerLoggedIn", ServerPlayer.class, UUID.class, String.class)
-                .invoke(mgr, stub, uuid, name != null ? name : "");
+            GameProfile profile = resolveGameProfile(uuid, name);
+            HeadlessConnection connection = new HeadlessConnection();
+            player = new ServerPlayer(server, server.overworld(), profile, ClientInformation.createDefault());
+            CommonListenerCookie cookie = CommonListenerCookie.createInitial(profile, false);
+            server.getPlayerList().placeNewPlayer(connection, player, cookie);
+            HeadlessGamePacketListener listener = new HeadlessGamePacketListener(
+                server, connection, player, cookie, this::onShadowConnectionClosed
+            );
+            player.connection = listener;
+            applyGodMode(player);
+            try {
+                player.setHealth(player.getMaxHealth());
+                player.getFoodData().setFoodLevel(20);
+            } catch (Throwable ignored) {}
+            ShadowHandle handle = new ShadowHandle(ctx.sessionId, uuid, player);
+            shadowsBySession.put(ctx.sessionId, handle);
+            shadowsByUuid.put(uuid, handle);
+            return handle;
         } catch (Throwable t) {
-            dev.webmodpacks.bridge.WebModpacksBridgeMod.LOGGER.debug("[PlayerContext] FTB Teams bootstrap skipped for {}: {}", name, t.getMessage());
+            WebModpacksBridgeMod.LOGGER.warn(
+                "[WebModpacksBridge] Headless real player login failed for {} ({}): {}",
+                name, uuid, t.toString(), t
+            );
+            try {
+                if (player != null) {
+                    if (server.getPlayerList().getPlayer(uuid) == player) server.getPlayerList().remove(player);
+                    else player.discard();
+                }
+            } catch (Throwable ignored) {}
+            return null;
         }
     }
 
+    private void onShadowConnectionClosed(ServerPlayer player) {
+        if (player == null) return;
+        if (!server.isSameThread()) {
+            server.execute(() -> onShadowConnectionClosed(player));
+            return;
+        }
+        ShadowHandle handle = shadowsByUuid.get(player.getUUID());
+        if (handle == null || handle.player != player) return;
+        releaseShadowHandle(handle, true);
+        WebSessionContext ctx = sessionManager.getExisting(handle.sessionId);
+        if (ctx != null && ctx.loggedIn && handle.accountUuid.equals(ctx.activeUuid)) {
+            exitControlInternal(ctx, true);
+            ctx.executionMode = "proxy";
+            ServerPlayer real = getRealOnlinePlayer(handle.accountUuid);
+            if (real != null) {
+                ctx.standingPos = real.position();
+                ctx.standingDimension = real.level().dimension().location().toString();
+                resolveProxyPlayer(ctx, real.serverLevel(), real);
+                WebModpacksBridgeMod.LOGGER.info(
+                    "[WebModpacksBridge] Session {} switched to proxy mode (real client online)",
+                    ctx.sessionId
+                );
+            } else {
+                // The real client is in the middle of completing its login; the next server tick
+                // binds the proxy to it, or recreates a shadow if no real client arrives.
+                WebModpacksBridgeMod.LOGGER.info(
+                    "[WebModpacksBridge] Headless player {} disconnected; session {} waiting for handover",
+                    handle.accountUuid, ctx.sessionId
+                );
+            }
+        }
+    }
+
+    private void releaseShadow(String sessionId, boolean removeFromList) {
+        if (sessionId == null) return;
+        ShadowHandle handle = shadowsBySession.get(sessionId);
+        if (handle != null) releaseShadowHandle(handle, removeFromList);
+    }
+
+    private void releaseShadowHandle(ShadowHandle handle, boolean removeFromList) {
+        if (handle == null || handle.released) return;
+        handle.released = true;
+        try {
+            if (handle.player != null) clearShadowGodFlags(handle.player);
+        } catch (Throwable ignored) {}
+        shadowsBySession.remove(handle.sessionId, handle);
+        shadowsByUuid.remove(handle.accountUuid, handle);
+        if (!removeFromList) return;
+        Runnable remove = () -> {
+            try {
+                if (server.getPlayerList().getPlayer(handle.accountUuid) == handle.player) {
+                    server.getPlayerList().remove(handle.player);
+                }
+            } catch (Throwable t) {
+                WebModpacksBridgeMod.LOGGER.warn(
+                    "[WebModpacksBridge] Failed to remove headless player {}: {}",
+                    handle.accountUuid, t.toString()
+                );
+            }
+        };
+        if (server.isSameThread()) remove.run();
+        else server.execute(remove);
+    }
+
+    public void endSession(String sessionId) {
+        if (sessionId == null) return;
+        if (!server.isSameThread()) {
+            server.execute(() -> endSession(sessionId));
+            return;
+        }
+        WebSessionContext ctx = sessionManager.getExisting(sessionId);
+        if (ctx != null) {
+            exitControlInternal(ctx, false);
+            flushProxyForContext(ctx);
+        }
+        releaseShadow(sessionId, true);
+        proxyExecutors.remove(sessionId);
+        releaseViewChunks(sessionId);
+        if (ctx != null) ctx.clearAccount(config.dimension);
+    }
+
+    private void applyGodMode(ServerPlayer player) {
+        if (player == null) return;
+        if (isShadowPlayer(player)) {
+            // Never persist god flags into real playerdata. Shadow damage is cancelled transiently
+            // by WebModpacksBridgeMod's LivingIncomingDamageEvent handler, and the body anchor
+            // keeps the real entity in place without saving NoGravity/Invulnerable.
+            clearShadowGodFlags(player);
+            return;
+        }
+        try {
+            // Proxy FakePlayer is transient and never saved to playerdata.
+            player.setInvulnerable(true);
+            player.getAbilities().invulnerable = true;
+            player.setNoGravity(true);
+        } catch (Throwable ignored) {}
+    }
+
+    public boolean isShadowPlayer(ServerPlayer player) {
+        if (player == null) return false;
+        ShadowHandle handle = shadowsByUuid.get(player.getUUID());
+        if (handle != null && handle.player == player) return true;
+        return player.connection instanceof HeadlessGamePacketListener;
+    }
+
+    /** True when {@code player} is the executor entity of the active logged-in Web session (shadow or proxy). */
+    public WebSessionContext findActiveWebSession(ServerPlayer player) {
+        if (player == null) return null;
+        for (WebSessionContext c : sessionManager.allSessions()) {
+            if (c != null && c.loggedIn && c.activeUuid != null && c.activeUuid.equals(player.getUUID())
+                && ("shadow".equals(c.executionMode) || "proxy".equals(c.executionMode))) {
+                return c;
+            }
+        }
+        return null;
+    }
+
+    public boolean isActiveWebExecutor(ServerPlayer player) {
+        return findActiveWebSession(player) != null;
+    }
+
+    public ServerPlayer getRealOnlinePlayer(UUID uuid) {
+        if (uuid == null) return null;
+        ServerPlayer online = server.getPlayerList().getPlayer(uuid);
+        if (online == null || isShadowPlayer(online)) return null;
+        return online;
+    }
+
+    public String getExecutionMode() {
+        WebSessionContext ctx = s();
+        if (!ctx.loggedIn) return "guest";
+        return ctx.executionMode;
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Web player entity control: right-click select / click-to-move / first-person WASD gameplay.
+    // The shadow player is a real ServerPlayer, so vanilla server-side travel physics (collision,
+    // gravity, jumping, sprinting) moves the authoritative entity once its input fields are set.
+    // ---------------------------------------------------------------------------------------------
+
+    public boolean hasControllingSession() {
+        for (WebSessionContext c : sessionManager.sessionsSnapshot()) {
+            if (c != null && c.loggedIn && c.controlling && "shadow".equals(c.executionMode)) return true;
+        }
+        return false;
+    }
+
+    public boolean isControlling() {
+        WebSessionContext ctx = s();
+        return ctx != null && ctx.loggedIn && ctx.controlling;
+    }
+
+    /** Explicitly leave entity control (e.g. before a map teleport moves the free camera). */
+    public void exitControl() {
+        exitControlInternal(s(), true);
+    }
+
+    public JsonObject playerControlRpc(JsonObject params) {
+        WebSessionContext ctx = s();
+        String action = params.has("action") && !params.get("action").isJsonNull()
+            ? params.get("action").getAsString() : "enter";
+        JsonObject out = new JsonObject();
+        if ("exit".equalsIgnoreCase(action)) {
+            exitControlInternal(ctx, true);
+            out.addProperty("ok", true);
+            out.addProperty("controlling", false);
+            out.addProperty("mode", "off");
+            return out;
+        }
+        if (!ctx.loggedIn || ctx.activeUuid == null) {
+            throw new IllegalStateException("请先登录账号再控制角色");
+        }
+        if (!"shadow".equals(ctx.executionMode)) {
+            throw new IllegalStateException("真实 MC 客户端正在线，无法由网页接管该角色");
+        }
+        ShadowHandle handle = shadowsBySession.get(ctx.sessionId);
+        if (handle == null || handle.released || handle.player == null) {
+            throw new IllegalStateException("网页角色实体尚未就绪，请稍后重试");
+        }
+        ServerPlayer player = handle.player;
+        String mode = params.has("mode") && !params.get("mode").isJsonNull()
+            ? params.get("mode").getAsString() : "follow";
+        mode = "firstPerson".equals(mode) ? "firstPerson" : "follow";
+        boolean wasControlling = ctx.controlling;
+        ctx.controlling = true;
+        ctx.controlMode = mode;
+        ctx.controlKeepSelected = "follow".equals(mode);
+        ctx.movingTo = false;
+        ctx.movePath = null;
+        ctx.movePathIndex = 0;
+        ctx.moveStuckTicks = 0;
+        ctx.inputForward = 0f;
+        ctx.inputStrafe = 0f;
+        ctx.inputJump = false;
+        ctx.inputSneak = false;
+        ctx.inputSprint = false;
+        ctx.inputSeq = 0;
+        ctx.lastInputMs = System.currentTimeMillis();
+        player.setJumping(false);
+        player.setSprinting(false);
+        player.setShiftKeyDown(false);
+        player.zza = 0f;
+        player.xxa = 0f;
+        if (!wasControlling) player.setDeltaMovement(Vec3.ZERO);
+        float yaw = params.has("yaw") && !params.get("yaw").isJsonNull()
+            ? (float) params.get("yaw").getAsDouble() : player.getYRot();
+        float pitch = params.has("pitch") && !params.get("pitch").isJsonNull()
+            ? (float) params.get("pitch").getAsDouble() : player.getXRot();
+        yaw = normalizeYaw(yaw);
+        pitch = clampFloat(pitch, -90f, 90f);
+        ctx.controlYaw = yaw;
+        ctx.controlPitch = pitch;
+        if ("firstPerson".equals(mode) || params.has("yaw") || params.has("pitch")) {
+            applyPlayerRotation(player, yaw, pitch);
+        }
+        syncControlledBody(ctx, player);
+        out.addProperty("ok", true);
+        out.addProperty("controlling", true);
+        out.addProperty("mode", mode);
+        sendControlState(ctx, player, 0);
+        return out;
+    }
+
+    public JsonObject playerMoveToRpc(JsonObject params) {
+        WebSessionContext ctx = s();
+        JsonObject out = new JsonObject();
+        if (!ctx.loggedIn || ctx.activeUuid == null) {
+            throw new IllegalStateException("请先登录账号再指挥角色移动");
+        }
+        if (!"shadow".equals(ctx.executionMode)) {
+            throw new IllegalStateException("真实 MC 客户端正在线，无法由网页接管该角色");
+        }
+        if (ctx.controlling && "firstPerson".equals(ctx.controlMode)) {
+            throw new IllegalStateException("第一视角下请使用 WASD 移动");
+        }
+        ShadowHandle handle = shadowsBySession.get(ctx.sessionId);
+        if (handle == null || handle.released || handle.player == null) {
+            out.addProperty("ok", false);
+            out.addProperty("message", "角色实体尚未就绪");
+            return out;
+        }
+        ServerPlayer player = handle.player;
+        boolean wasControlling = ctx.controlling;
+        if (!wasControlling) {
+            // One-shot RTS command straight from free camera: no selection step required.
+            ctx.controlling = true;
+            ctx.controlMode = "follow";
+            ctx.controlKeepSelected = false;
+            ctx.inputForward = 0f;
+            ctx.inputStrafe = 0f;
+            ctx.inputJump = false;
+            ctx.inputSneak = false;
+            ctx.inputSprint = false;
+            ctx.inputSeq = 0;
+            ctx.lastInputMs = System.currentTimeMillis();
+            player.setJumping(false);
+            player.setSprinting(false);
+            player.setShiftKeyDown(false);
+            player.zza = 0f;
+            player.xxa = 0f;
+            player.setDeltaMovement(Vec3.ZERO);
+            syncControlledBody(ctx, player);
+        }
+        // Direct commands are one-shot: after arriving or getting stuck the entity returns to idle.
+        ctx.controlKeepSelected = false;
+        ServerLevel level = player.serverLevel();
+        double tx = params.has("x") && !params.get("x").isJsonNull() ? params.get("x").getAsDouble() : player.getX();
+        double ty = params.has("y") && !params.get("y").isJsonNull() ? params.get("y").getAsDouble() : player.getY();
+        double tz = params.has("z") && !params.get("z").isJsonNull() ? params.get("z").getAsDouble() : player.getZ();
+        GroundPathfinder.Point start = new GroundPathfinder.Point(
+            (int) Math.floor(player.getX()),
+            (int) Math.floor(player.getY() + 0.1),
+            (int) Math.floor(player.getZ())
+        );
+        GroundPathfinder.Point goal = new GroundPathfinder.Point(
+            (int) Math.floor(tx), (int) Math.floor(ty), (int) Math.floor(tz)
+        );
+        List<GroundPathfinder.Point> path = GroundPathfinder.findPath(level, start, goal, 16000, 128.0);
+        if (path == null) {
+            ctx.movingTo = false;
+            ctx.movePath = null;
+            ctx.movePathIndex = 0;
+            ctx.moveStuckTicks = 0;
+            exitControlInternal(ctx, true);
+            out.addProperty("ok", false);
+            out.addProperty("message", "无法到达该位置（被阻挡、悬空或超出 128 格范围）");
+            return out;
+        }
+        ctx.movePath = path;
+        ctx.movePathIndex = 1;
+        ctx.moveStuckTicks = 0;
+        ctx.moveLastX = player.getX();
+        ctx.moveLastZ = player.getZ();
+        ctx.movingTo = path.size() > 1;
+        out.addProperty("ok", true);
+        out.addProperty("pathLength", Math.max(0, path.size() - 1));
+        out.addProperty("arrived", !ctx.movingTo);
+        if (!ctx.movingTo) {
+            out.addProperty("message", "已在该位置");
+            exitControlInternal(ctx, true);
+        } else {
+            sendControlState(ctx, player, 0);
+        }
+        return out;
+    }
+
+    public JsonObject playerStopMoveRpc(JsonObject params) {
+        WebSessionContext ctx = s();
+        JsonObject out = new JsonObject();
+        if (!ctx.controlling || !"follow".equals(ctx.controlMode)) {
+            out.addProperty("ok", true);
+            out.addProperty("stopped", false);
+            return out;
+        }
+        ShadowHandle handle = shadowsBySession.get(ctx.sessionId);
+        ServerPlayer player = handle != null && !handle.released ? handle.player : null;
+        ctx.movingTo = false;
+        ctx.movePath = null;
+        ctx.movePathIndex = 0;
+        ctx.moveStuckTicks = 0;
+        if (player != null) {
+            player.zza = 0f;
+            player.xxa = 0f;
+            player.setJumping(false);
+            player.setSprinting(false);
+            player.setShiftKeyDown(false);
+            Vec3 dm = player.getDeltaMovement();
+            player.setDeltaMovement(0.0, Math.min(0.0, dm.y), 0.0);
+            syncControlledBody(ctx, player);
+        }
+        if (!ctx.controlKeepSelected) {
+            exitControlInternal(ctx, true);
+        } else if (player != null) {
+            sendControlState(ctx, player, 0);
+        }
+        out.addProperty("ok", true);
+        out.addProperty("stopped", true);
+        return out;
+    }
+
+    public JsonObject playerInputRpc(JsonObject params) {
+        WebSessionContext ctx = s();
+        if (!ctx.loggedIn) throw new IllegalStateException("请先登录账号");
+        JsonObject out = new JsonObject();
+        if (!ctx.controlling || !"firstPerson".equals(ctx.controlMode)) {
+            out.addProperty("ok", false);
+            out.addProperty("ignored", true);
+            return out;
+        }
+        ctx.inputForward = clampFloat(paramFloat(params, "forward", 0f), -1f, 1f);
+        ctx.inputStrafe = clampFloat(paramFloat(params, "strafe", 0f), -1f, 1f);
+        ctx.inputJump = paramBool(params, "jump", false);
+        ctx.inputSneak = paramBool(params, "sneak", false);
+        ctx.inputSprint = paramBool(params, "sprint", false);
+        if (params.has("yaw") && !params.get("yaw").isJsonNull()) {
+            ctx.controlYaw = normalizeYaw((float) params.get("yaw").getAsDouble());
+        }
+        if (params.has("pitch") && !params.get("pitch").isJsonNull()) {
+            ctx.controlPitch = clampFloat((float) params.get("pitch").getAsDouble(), -90f, 90f);
+        }
+        if (params.has("seq") && !params.get("seq").isJsonNull()) {
+            ctx.inputSeq = params.get("seq").getAsInt();
+        }
+        ctx.lastInputMs = System.currentTimeMillis();
+        out.addProperty("ok", true);
+        out.addProperty("seq", ctx.inputSeq);
+        return out;
+    }
+
+    private void exitControlInternal(WebSessionContext ctx, boolean notify) {
+        if (ctx == null) return;
+        boolean was = ctx.controlling;
+        boolean wasFirstPerson = "firstPerson".equals(ctx.controlMode);
+        ShadowHandle handle = shadowsBySession.get(ctx.sessionId);
+        ServerPlayer player = handle != null && !handle.released ? handle.player : null;
+        ctx.controlling = false;
+        ctx.controlMode = "off";
+        ctx.controlKeepSelected = false;
+        ctx.movingTo = false;
+        ctx.movePath = null;
+        ctx.movePathIndex = 0;
+        ctx.moveStuckTicks = 0;
+        ctx.inputForward = 0f;
+        ctx.inputStrafe = 0f;
+        ctx.inputJump = false;
+        ctx.inputSneak = false;
+        ctx.inputSprint = false;
+        ctx.inputSeq = 0;
+        if (player != null) {
+            player.zza = 0f;
+            player.xxa = 0f;
+            player.setJumping(false);
+            player.setSprinting(false);
+            player.setShiftKeyDown(false);
+            Vec3 dm = player.getDeltaMovement();
+            player.setDeltaMovement(0.0, Math.min(0.0, dm.y), 0.0);
+            if (was) syncControlledBody(ctx, player);
+        }
+        if (wasFirstPerson) {
+            // Leaving first person: the free camera resumes where the body stands.
+            if (ctx.bodyPos != null) {
+                ctx.standingPos = ctx.bodyPos;
+                ctx.standingDimension = ctx.bodyDimension;
+            } else if (player != null) {
+                ctx.standingPos = player.position();
+                ctx.standingDimension = player.level().dimension().location().toString();
+            }
+        }
+        ctx.hasControlStateSnapshot = false;
+        if (notify && was) sendControlState(ctx, player, 0);
+    }
+
+    private static void syncControlledBody(WebSessionContext ctx, ServerPlayer player) {
+        if (ctx == null || player == null) return;
+        Vec3 pos = player.position();
+        String dim = player.level().dimension().location().toString();
+        ctx.bodyPos = pos;
+        ctx.bodyDimension = dim;
+        // Only first-person gameplay owns the camera origin. During RTS movement the free camera
+        // keeps its own standingPos so the player can look around and build independently.
+        if ("firstPerson".equals(ctx.controlMode)) {
+            ctx.standingPos = pos;
+            ctx.standingDimension = dim;
+        }
+    }
+
+    private void sendControlState(WebSessionContext ctx, ServerPlayer player, int status) {
+        if (controlBroadcaster == null || ctx == null) return;
+        JsonObject o = new JsonObject();
+        o.addProperty("controlling", ctx.controlling);
+        o.addProperty("mode", ctx.controlMode);
+        o.addProperty("uuid", ctx.activeUuid != null ? ctx.activeUuid.toString() : "");
+        double x = 0.0, y = 0.0, z = 0.0;
+        float yaw = 0f, pitch = 0f;
+        boolean onGround = false;
+        String dim = ctx.bodyDimension != null ? ctx.bodyDimension : "minecraft:overworld";
+        if (player != null) {
+            x = player.getX();
+            y = player.getY();
+            z = player.getZ();
+            yaw = player.getYRot();
+            pitch = player.getXRot();
+            onGround = player.onGround();
+            dim = player.level().dimension().location().toString();
+        } else if (ctx.bodyPos != null) {
+            x = ctx.bodyPos.x;
+            y = ctx.bodyPos.y;
+            z = ctx.bodyPos.z;
+            yaw = ctx.controlYaw;
+            pitch = ctx.controlPitch;
+        }
+        o.addProperty("x", Math.round(x * 1000.0) / 1000.0);
+        o.addProperty("y", Math.round(y * 1000.0) / 1000.0);
+        o.addProperty("z", Math.round(z * 1000.0) / 1000.0);
+        o.addProperty("yaw", Math.round(normalizeYaw(yaw) * 100.0) / 100.0);
+        o.addProperty("pitch", Math.round(pitch * 100.0) / 100.0);
+        o.addProperty("dimension", dim);
+        o.addProperty("moving", ctx.movingTo);
+        o.addProperty("selected", ctx.controlKeepSelected);
+        o.addProperty("onGround", onGround);
+        o.addProperty("seq", ctx.inputSeq);
+        if (status == 1) o.addProperty("arrived", true);
+        if (status == 2) o.addProperty("stuck", true);
+        ctx.lastControlStateMs = System.currentTimeMillis();
+        ctx.hasControlStateSnapshot = true;
+        ctx.lastControlStateX = x;
+        ctx.lastControlStateY = y;
+        ctx.lastControlStateZ = z;
+        ctx.lastControlStateYaw = normalizeYaw(yaw);
+        ctx.lastControlStatePitch = pitch;
+        controlBroadcaster.accept(ctx.sessionId, o);
+    }
+
+    /**
+     * Called right before the shadow player's vanilla tick while a Web session controls it.
+     * @return 0 = normal/moving, 1 = click-to-move arrived this tick, 2 = path blocked (stuck).
+     */
+    private int prepareControlledTick(WebSessionContext ctx, ServerPlayer player) {
+        if (player == null || !player.isAlive()) return 0;
+        try {
+            if (player.isPassenger()) player.stopRiding();
+        } catch (Throwable ignored) {}
+        ServerLevel level = player.serverLevel();
+        long now = System.currentTimeMillis();
+        if ("firstPerson".equals(ctx.controlMode)) {
+            boolean fresh = now - ctx.lastInputMs <= 900L;
+            float forward = fresh ? clampFloat(ctx.inputForward, -1f, 1f) : 0f;
+            float strafe = fresh ? clampFloat(ctx.inputStrafe, -1f, 1f) : 0f;
+            boolean jump = fresh && ctx.inputJump;
+            boolean sneak = fresh && ctx.inputSneak;
+            boolean sprint = fresh && ctx.inputSprint;
+            float yaw = normalizeYaw(ctx.controlYaw);
+            float pitch = clampFloat(ctx.controlPitch, -90f, 90f);
+            applyPlayerRotation(player, yaw, pitch);
+            // Vanilla clients scale movement input by 0.3 while sneaking before sending it.
+            float inputScale = sneak ? 0.3f : 1f;
+            player.zza = forward * inputScale;
+            // Web strafe is right-positive; vanilla xxa is left-positive.
+            player.xxa = -strafe * inputScale;
+            player.setShiftKeyDown(sneak);
+            player.setSprinting(sprint && forward > 0.1f && !sneak);
+            boolean autoJump = false;
+            if (forward > 0.1f && player.onGround() && player.horizontalCollision) {
+                double yawRad = Math.toRadians(yaw);
+                double dirX = -Math.sin(yawRad) * forward - Math.cos(yawRad) * strafe;
+                double dirZ = Math.cos(yawRad) * forward - Math.sin(yawRad) * strafe;
+                autoJump = canStepUp(level, player, dirX, dirZ);
+            }
+            player.setJumping(jump || autoJump);
+            return 0;
+        }
+        player.setShiftKeyDown(false);
+        if ("follow".equals(ctx.controlMode) && ctx.movingTo && ctx.movePath != null) {
+            return steerAlongPath(ctx, player, level);
+        }
+        player.zza = 0f;
+        player.xxa = 0f;
+        player.setJumping(false);
+        player.setSprinting(false);
+        return 0;
+    }
+
+    private int steerAlongPath(WebSessionContext ctx, ServerPlayer player, ServerLevel level) {
+        List<GroundPathfinder.Point> path = ctx.movePath;
+        if (path == null || path.isEmpty()) {
+            ctx.movingTo = false;
+            return 0;
+        }
+        int idx = Math.max(1, ctx.movePathIndex);
+        while (idx < path.size()) {
+            GroundPathfinder.Point wp = path.get(idx);
+            double dx = (wp.x() + 0.5) - player.getX();
+            double dz = (wp.z() + 0.5) - player.getZ();
+            double horizSq = dx * dx + dz * dz;
+            if (horizSq < 0.30 * 0.30 && player.getY() >= wp.y() - 0.75) {
+                idx++;
+                continue;
+            }
+            break;
+        }
+        ctx.movePathIndex = idx;
+        if (idx >= path.size()) {
+            ctx.movingTo = false;
+            ctx.movePath = null;
+            ctx.movePathIndex = 0;
+            ctx.moveStuckTicks = 0;
+            player.zza = 0f;
+            player.xxa = 0f;
+            player.setJumping(false);
+            player.setSprinting(false);
+            Vec3 dm = player.getDeltaMovement();
+            player.setDeltaMovement(0.0, dm.y, 0.0);
+            return 1;
+        }
+        GroundPathfinder.Point wp = path.get(idx);
+        double dx = (wp.x() + 0.5) - player.getX();
+        double dz = (wp.z() + 0.5) - player.getZ();
+        double horiz = Math.hypot(dx, dz);
+        if (horiz < 1e-4) {
+            player.zza = 0f;
+            return 0;
+        }
+        float desiredYaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+        float nextYaw = approachAngle(player.getYRot(), desiredYaw, 28f);
+        applyPlayerRotation(player, nextYaw, 0f);
+        ctx.controlYaw = nextYaw;
+        ctx.controlPitch = 0f;
+        // Turn in place first when the target is behind us so we never walk off the path.
+        boolean facingTarget = Math.abs(angleDelta(nextYaw, desiredYaw)) <= 75f;
+        player.zza = facingTarget ? 1.0f : 0.0f;
+        player.xxa = 0f;
+        player.setSprinting(facingTarget);
+        player.setShiftKeyDown(false);
+        boolean autoJump = player.onGround() && player.horizontalCollision && canStepUp(level, player, dx, dz);
+        player.setJumping(autoJump);
+        double moved = Math.hypot(player.getX() - ctx.moveLastX, player.getZ() - ctx.moveLastZ);
+        if (moved < 0.002) {
+            ctx.moveStuckTicks++;
+        } else {
+            ctx.moveStuckTicks = 0;
+            ctx.moveLastX = player.getX();
+            ctx.moveLastZ = player.getZ();
+        }
+        if (ctx.moveStuckTicks > 50) {
+            ctx.movingTo = false;
+            ctx.movePath = null;
+            ctx.movePathIndex = 0;
+            ctx.moveStuckTicks = 0;
+            player.zza = 0f;
+            player.xxa = 0f;
+            player.setJumping(false);
+            player.setSprinting(false);
+            Vec3 dm = player.getDeltaMovement();
+            player.setDeltaMovement(0.0, dm.y, 0.0);
+            return 2;
+        }
+        return 0;
+    }
+
+    private void afterControlledTick(WebSessionContext ctx, ServerPlayer player, int status) {
+        if (player == null) return;
+        syncControlledBody(ctx, player);
+        ctx.creative = player.isCreative();
+        if ("firstPerson".equals(ctx.controlMode)) {
+            try {
+                updateViewChunks(ctx.sessionId, player.serverLevel(), (int) Math.floor(player.getX()), (int) Math.floor(player.getZ()));
+            } catch (Throwable ignored) {}
+        }
+        // Throttle player.moved: stream immediately while the body moves or turns, but fall back
+        // to a 5 Hz heartbeat when idle so a standing first-person session does not spam packets.
+        boolean shouldSend = status != 0 || !ctx.hasControlStateSnapshot;
+        if (!shouldSend) {
+            long now = System.currentTimeMillis();
+            double dx = player.getX() - ctx.lastControlStateX;
+            double dy = player.getY() - ctx.lastControlStateY;
+            double dz = player.getZ() - ctx.lastControlStateZ;
+            double movedSq = dx * dx + dy * dy + dz * dz;
+            float yawDiff = Math.abs(angleDelta(ctx.lastControlStateYaw, normalizeYaw(player.getYRot())));
+            float pitchDiff = Math.abs(player.getXRot() - ctx.lastControlStatePitch);
+            shouldSend = movedSq > 0.0001 || yawDiff > 0.5f || pitchDiff > 0.5f
+                || (now - ctx.lastControlStateMs) >= 200L;
+        }
+        if (shouldSend) sendControlState(ctx, player, status);
+        if (status != 0 && "follow".equals(ctx.controlMode) && !ctx.controlKeepSelected) {
+            // One-shot RTS command finished (arrived or stuck): return the entity to idle.
+            exitControlInternal(ctx, true);
+        }
+    }
+
+    private static boolean canStepUp(ServerLevel level, ServerPlayer player, double dirX, double dirZ) {
+        double len = Math.hypot(dirX, dirZ);
+        if (len < 1e-4) return false;
+        dirX /= len;
+        dirZ /= len;
+        BlockPos ahead = BlockPos.containing(player.getX() + dirX * 0.62, player.getY() + 0.1, player.getZ() + dirZ * 0.62);
+        BlockState st = level.getBlockState(ahead);
+        if (st.getCollisionShape(level, ahead).isEmpty()) return false;
+        BlockPos up1 = ahead.above();
+        BlockPos up2 = up1.above();
+        return level.getBlockState(up1).getCollisionShape(level, up1).isEmpty()
+            && level.getBlockState(up2).getCollisionShape(level, up2).isEmpty();
+    }
+
+    private static void applyPlayerRotation(ServerPlayer player, float yaw, float pitch) {
+        player.setYRot(yaw);
+        player.setXRot(pitch);
+        player.setYHeadRot(yaw);
+        player.setYBodyRot(yaw);
+    }
+
+    private static float normalizeYaw(float yaw) {
+        float y = yaw % 360f;
+        if (y >= 180f) y -= 360f;
+        if (y < -180f) y += 360f;
+        return y;
+    }
+
+    private static float angleDelta(float from, float to) {
+        float delta = to - from;
+        return ((delta + 180f) % 360f + 360f) % 360f - 180f;
+    }
+
+    private static float approachAngle(float current, float target, float maxStep) {
+        float delta = angleDelta(current, target);
+        if (Math.abs(delta) <= maxStep) return normalizeYaw(target);
+        return normalizeYaw(current + Math.signum(delta) * maxStep);
+    }
+
+    private static float clampFloat(float value, float min, float max) {
+        return Math.max(min, Math.min(max, value));
+    }
+
+    private static float paramFloat(JsonObject params, String key, float fallback) {
+        try {
+            if (params.has(key) && !params.get(key).isJsonNull()) return params.get(key).getAsFloat();
+        } catch (Throwable ignored) {}
+        return fallback;
+    }
+
+    private static boolean paramBool(JsonObject params, String key, boolean fallback) {
+        try {
+            if (params.has(key) && !params.get(key).isJsonNull()) return params.get(key).getAsBoolean();
+        } catch (Throwable ignored) {}
+        return fallback;
+    }
+
+    public void setAuthProvider(String provider) {
+        WebSessionContext ctx = s();
+        ctx.authProvider = (provider != null && !provider.isBlank()) ? provider : "yggdrasil";
+    }
+
+    public String getAuthProvider() {
+        WebSessionContext ctx = s();
+        return (ctx.authProvider != null && !ctx.authProvider.isBlank()) ? ctx.authProvider : "yggdrasil";
+    }
+
     public void clearBoundAccount() {
-        s().clearAccount(config.dimension);
+        WebSessionContext ctx = s();
+        exitControlInternal(ctx, true);
+        releaseShadow(ctx.sessionId, true);
+        proxyExecutors.remove(ctx.sessionId);
+        releaseViewChunks(ctx.sessionId);
+        ctx.clearAccount(config.dimension);
     }
 
     public void restoreIdleSpectator(ServerPlayer player) {
         WebSessionContext ctx = s();
-        if (ctx.loggedIn && ctx.standingPos != null) {
-            player.setPos(ctx.standingPos.x, ctx.standingPos.y, ctx.standingPos.z);
+        if (!ctx.loggedIn) return;
+        if ("shadow".equals(ctx.executionMode)) {
+            Vec3 anchor = ctx.bodyPos != null ? ctx.bodyPos : ctx.standingPos;
+            String dim = ctx.bodyPos != null ? ctx.bodyDimension : ctx.standingDimension;
+            if (anchor == null) return;
+            if (ctx.controlling) {
+                // Controlled entity: actions temporarily move the body for interaction reach;
+                // put it back at its tick position without wiping movement velocity.
+                ServerLevel target = player.serverLevel();
+                if (dim != null && !dim.isBlank()) {
+                    ResourceLocation rl = ResourceLocation.tryParse(dim);
+                    if (rl != null) {
+                        ServerLevel resolved = server.getLevel(ResourceKey.create(Registries.DIMENSION, rl));
+                        if (resolved != null) target = resolved;
+                    }
+                }
+                if (target != player.serverLevel()) {
+                    player.teleportTo(target, anchor.x, anchor.y, anchor.z, player.getYRot(), player.getXRot());
+                } else {
+                    player.setPos(anchor.x, anchor.y, anchor.z);
+                }
+            } else {
+                moveShadowPlayer(player, anchor, dim);
+            }
+        } else {
+            Vec3 anchor = ctx.bodyPos != null ? ctx.bodyPos : ctx.standingPos;
+            if (anchor != null) player.setPos(anchor.x, anchor.y, anchor.z);
         }
     }
 
@@ -439,7 +1597,6 @@ public class PlayerContextService {
         this.server = server;
         this.config = config;
         this.sessionManager = sessionManager;
-        this.inventoryStore = new PlayerInventoryStore(server);
     }
 
     /** Real logged-in account identity (read-only for permissions, teams, quests, and skin head). */
@@ -459,43 +1616,311 @@ public class PlayerContextService {
         return new GameProfile(getAccountUuid(), getAccountName());
     }
 
-    /** Strictly separate FakePlayer identity so Web never collides with an online MC client player. */
-    public GameProfile getExecutorProfile() {
-        UUID baseUuid = getAccountUuid();
-        String baseName = getAccountName();
-        UUID execUuid = UUID.nameUUIDFromBytes(("WebModpacksExecutor:" + baseUuid).getBytes(StandardCharsets.UTF_8));
+    private GameProfile getGuestExecutorProfile(WebSessionContext ctx) {
+        UUID guestUuid = UUID.nameUUIDFromBytes(("WebGuest:" + ctx.sessionId).getBytes(StandardCharsets.UTF_8));
+        UUID execUuid = UUID.nameUUIDFromBytes(("WebModpacksExecutor:" + guestUuid).getBytes(StandardCharsets.UTF_8));
+        String baseName = ctx.guestName;
         String execName = (baseName.length() > 12 ? baseName.substring(0, 12) : baseName) + "_Web";
         return new GameProfile(execUuid, execName);
     }
 
-    public ServerPlayer resolvePlayer(ServerLevel level) {
-        ServerPlayer fp = FakePlayerFactory.get(level, getExecutorProfile());
+    /**
+     * Proxy identity for fallback mode: the FakePlayer carries the real account UUID/name, so
+     * command sources, FTB Teams, FTB Chunks and SkyblockBuilder resolve the real player's team.
+     * Guests keep the isolated derived identity.
+     */
+    public GameProfile getExecutorProfile() {
         WebSessionContext ctx = s();
         if (ctx.loggedIn && ctx.activeUuid != null) {
-            inventoryStore.loadOnce(ctx.activeUuid, fp);
-            activeExecutors.put(ctx.activeUuid, fp);
-        } else if (config.guestSpawnEditEnabled) {
-            ensureGuestPalette(fp);
+            String name = ctx.activeName != null && !ctx.activeName.isBlank()
+                ? ctx.activeName : ctx.activeUuid.toString().substring(0, 8);
+            return new GameProfile(ctx.activeUuid, name);
         }
-        return fp;
+        return getGuestExecutorProfile(ctx);
+    }
+
+    private ServerPlayer resolveProxyPlayer(WebSessionContext ctx, ServerLevel level, ServerPlayer realOnline) {
+        if (ctx.activeUuid == null) {
+            ServerPlayer guest = FakePlayerFactory.get(level, getGuestExecutorProfile(ctx));
+            if (config.guestSpawnEditEnabled) ensureGuestPalette(guest);
+            return guest;
+        }
+        String name = ctx.activeName != null && !ctx.activeName.isBlank()
+            ? ctx.activeName : ctx.activeUuid.toString().substring(0, 8);
+        ServerPlayer proxy = FakePlayerFactory.get(level, new GameProfile(ctx.activeUuid, name));
+        applyGodMode(proxy);
+        if (realOnline != null) {
+            bindProxyInventory(proxy, realOnline);
+            syncProxyVitalsFromReal(proxy, realOnline);
+            try {
+                proxy.setPos(realOnline.getX(), realOnline.getY(), realOnline.getZ());
+                proxy.setYRot(realOnline.getYRot());
+                proxy.setXRot(realOnline.getXRot());
+                proxy.setYHeadRot(realOnline.getYHeadRot());
+            } catch (Throwable ignored) {}
+        }
+        proxyExecutors.put(ctx.sessionId, proxy);
+        return proxy;
+    }
+
+    /** Shares the real online player's main inventory and ender chest with the proxy FakePlayer. */
+    private void bindProxyInventory(ServerPlayer proxy, ServerPlayer real) {
+        if (proxy == null || real == null || proxy == real) return;
+        try {
+            if (proxy.getInventory() != real.getInventory() && PLAYER_INVENTORY_FIELD != null) {
+                PLAYER_INVENTORY_FIELD.set(proxy, real.getInventory());
+            }
+            if (proxy.getEnderChestInventory() != real.getEnderChestInventory() && PLAYER_ENDER_CHEST_FIELD != null) {
+                PLAYER_ENDER_CHEST_FIELD.set(proxy, real.getEnderChestInventory());
+            }
+        } catch (Throwable t) {
+            WebModpacksBridgeMod.LOGGER.debug("[WebModpacksBridge] Proxy inventory share failed: {}", t.toString());
+        }
+    }
+
+    private boolean sharesInventory(ServerPlayer proxy, ServerPlayer real) {
+        return proxy != null && real != null
+            && proxy.getInventory() == real.getInventory()
+            && proxy.getEnderChestInventory() == real.getEnderChestInventory();
+    }
+
+    private void syncProxyVitalsFromReal(ServerPlayer proxy, ServerPlayer real) {
+        if (proxy == null || real == null) return;
+        try {
+            proxy.experienceLevel = real.experienceLevel;
+            proxy.experienceProgress = real.experienceProgress;
+            proxy.totalExperience = real.totalExperience;
+        } catch (Throwable ignored) {}
+    }
+
+    private void copyInventoryState(ServerPlayer from, ServerPlayer to) {
+        if (from == null || to == null || from == to) return;
+        try {
+            ListTag invTag = from.getInventory().save(new ListTag());
+            to.getInventory().load(invTag);
+            ListTag enderTag = from.getEnderChestInventory().createTag(from.level().registryAccess());
+            to.getEnderChestInventory().fromTag(enderTag, to.level().registryAccess());
+        } catch (Throwable t) {
+            WebModpacksBridgeMod.LOGGER.debug("[WebModpacksBridge] Proxy inventory copy failed: {}", t.toString());
+        }
+    }
+
+    private void flushProxyForContext(WebSessionContext ctx) {
+        if (ctx == null || !ctx.loggedIn || ctx.activeUuid == null) return;
+        ServerPlayer real = getRealOnlinePlayer(ctx.activeUuid);
+        if (real == null) return;
+        String name = ctx.activeName != null && !ctx.activeName.isBlank()
+            ? ctx.activeName : ctx.activeUuid.toString().substring(0, 8);
+        ServerPlayer proxy = proxyExecutors.get(ctx.sessionId);
+        if (proxy == null) {
+            proxy = FakePlayerFactory.get(real.serverLevel(), new GameProfile(ctx.activeUuid, name));
+        }
+        if (!sharesInventory(proxy, real)) copyInventoryState(proxy, real);
+        try {
+            real.experienceLevel = proxy.experienceLevel;
+            real.experienceProgress = proxy.experienceProgress;
+            real.totalExperience = proxy.totalExperience;
+        } catch (Throwable ignored) {}
+    }
+
+    /** Called around every RPC so the fallback proxy sees the online client's latest inventory/XP. */
+    public void beforeAction() {
+        WebSessionContext ctx = s();
+        if (!ctx.loggedIn || ctx.activeUuid == null || !"proxy".equals(ctx.executionMode)) return;
+        ServerPlayer real = getRealOnlinePlayer(ctx.activeUuid);
+        if (real == null) return;
+        ServerPlayer proxy = resolveProxyPlayer(ctx, real.serverLevel(), real);
+        if (!sharesInventory(proxy, real)) copyInventoryState(real, proxy);
+    }
+
+    public void afterAction() {
+        WebSessionContext ctx = s();
+        if (!ctx.loggedIn || ctx.activeUuid == null || !"proxy".equals(ctx.executionMode)) return;
+        flushProxyForContext(ctx);
+    }
+
+    public ServerPlayer resolvePlayer(ServerLevel level) {
+        WebSessionContext ctx = s();
+        if (!ctx.loggedIn) {
+            ServerPlayer guest = FakePlayerFactory.get(level, getGuestExecutorProfile(ctx));
+            if (config.guestSpawnEditEnabled) ensureGuestPalette(guest);
+            return guest;
+        }
+        if ("shadow".equals(ctx.executionMode) && ctx.activeUuid != null) {
+            ShadowHandle handle = shadowsBySession.get(ctx.sessionId);
+            if (handle != null && !handle.released && handle.accountUuid.equals(ctx.activeUuid)
+                && server.getPlayerList().getPlayer(ctx.activeUuid) == handle.player) {
+                applyGodMode(handle.player);
+                return handle.player;
+            }
+        }
+        ServerPlayer real = getRealOnlinePlayer(ctx.activeUuid);
+        if (real == null && "proxy".equals(ctx.executionMode) && ctx.activeUuid != null) {
+            ShadowHandle shadow = ensureShadowPlayer(ctx, ctx.activeUuid, ctx.activeName, ctx.activeSkinUrl);
+            if (shadow != null) return shadow.player;
+        }
+        return resolveProxyPlayer(ctx, level, real);
+    }
+
+    /** Shadow lifecycle + real/proxy handover reconciliation, run once per server tick. */
+    public void tick() {
+        if (!server.isSameThread()) return;
+        for (WebSessionContext ctx : sessionManager.sessionsSnapshot()) {
+            if (!ctx.loggedIn || ctx.activeUuid == null) continue;
+            if ("shadow".equals(ctx.executionMode)) {
+                ShadowHandle handle = shadowsBySession.get(ctx.sessionId);
+                boolean alive = handle != null && !handle.released
+                    && server.getPlayerList().getPlayer(ctx.activeUuid) == handle.player;
+                if (!alive) {
+                    if (ctx.controlling) exitControlInternal(ctx, false);
+                    if (handle != null) releaseShadowHandle(handle, false);
+                    ServerPlayer real = getRealOnlinePlayer(ctx.activeUuid);
+                    if (real != null) {
+                        ctx.executionMode = "proxy";
+                        ctx.standingPos = real.position();
+                        ctx.standingDimension = real.level().dimension().location().toString();
+                        ctx.bodyPos = ctx.standingPos;
+                        ctx.bodyDimension = ctx.standingDimension;
+                        ctx.creative = real.isCreative();
+                        resolveProxyPlayer(ctx, real.serverLevel(), real);
+                    } else {
+                        ShadowHandle shadow = ensureShadowPlayer(ctx, ctx.activeUuid, ctx.activeName, ctx.activeSkinUrl);
+                        if (shadow != null) {
+                            ctx.standingPos = shadow.player.position();
+                            ctx.standingDimension = shadow.player.level().dimension().location().toString();
+                            ctx.bodyPos = ctx.standingPos;
+                            ctx.bodyDimension = ctx.standingDimension;
+                            ctx.creative = shadow.player.isCreative();
+                        }
+                    }
+                } else {
+                    applyGodMode(handle.player);
+                    if (ctx.controlling) {
+                        // Entity is being driven by the Web session: the body follows vanilla physics,
+                        // so only mirror its current position into the session anchors here.
+                        syncControlledBody(ctx, handle.player);
+                        ctx.creative = handle.player.isCreative();
+                        if ("firstPerson".equals(ctx.controlMode)) {
+                            updateViewChunks(ctx.sessionId, handle.player.serverLevel(), (int) Math.floor(handle.player.getX()), (int) Math.floor(handle.player.getZ()));
+                        } else if (ctx.standingPos != null) {
+                            // RTS movement keeps the free camera independent: force-load around it.
+                            ServerLevel viewLevel = handle.player.serverLevel();
+                            if (ctx.standingDimension != null && !ctx.standingDimension.isBlank()) {
+                                ResourceLocation rl = ResourceLocation.tryParse(ctx.standingDimension);
+                                if (rl != null) {
+                                    ServerLevel resolved = server.getLevel(ResourceKey.create(Registries.DIMENSION, rl));
+                                    if (resolved != null) viewLevel = resolved;
+                                }
+                            }
+                            updateViewChunks(ctx.sessionId, viewLevel, (int) Math.floor(ctx.standingPos.x), (int) Math.floor(ctx.standingPos.z));
+                        }
+                    } else {
+                        // Free-camera: the real body stays anchored; actions may move it only temporarily.
+                        // Snap back here as a safety net if an action threw before its restore block ran.
+                        if (ctx.bodyPos == null) {
+                            ctx.bodyPos = handle.player.position();
+                            ctx.bodyDimension = handle.player.level().dimension().location().toString();
+                        }
+                        String currentDim = handle.player.level().dimension().location().toString();
+                        if (handle.player.position().distanceToSqr(ctx.bodyPos) > 1.0e-6
+                            || (ctx.bodyDimension != null && !ctx.bodyDimension.isBlank() && !ctx.bodyDimension.equals(currentDim))) {
+                            moveShadowPlayer(handle.player, ctx.bodyPos, ctx.bodyDimension);
+                        }
+                        ctx.creative = handle.player.isCreative();
+                        if (ctx.standingPos != null) {
+                            updateViewChunks(ctx.sessionId, handle.player.serverLevel(), (int) Math.floor(ctx.standingPos.x), (int) Math.floor(ctx.standingPos.z));
+                        }
+                    }
+                    if (handle.player.isDeadOrDying()) {
+                        try {
+                            handle.player.revive();
+                            handle.player.setHealth(handle.player.getMaxHealth());
+                        } catch (Throwable ignored) {}
+                    }
+                }
+            } else if ("proxy".equals(ctx.executionMode)) {
+                ServerPlayer real = getRealOnlinePlayer(ctx.activeUuid);
+                if (real != null) {
+                    ctx.standingPos = real.position();
+                    ctx.standingDimension = real.level().dimension().location().toString();
+                    ctx.bodyPos = ctx.standingPos;
+                    ctx.bodyDimension = ctx.standingDimension;
+                    ctx.creative = real.isCreative();
+                    updateViewChunks(ctx.sessionId, real.serverLevel(), (int) Math.floor(real.getX()), (int) Math.floor(real.getZ()));
+                    ServerPlayer proxy = resolveProxyPlayer(ctx, real.serverLevel(), real);
+                    if (proxy != null && !sharesInventory(proxy, real)) copyInventoryState(real, proxy);
+                } else {
+                    ShadowHandle shadow = ensureShadowPlayer(ctx, ctx.activeUuid, ctx.activeName, ctx.activeSkinUrl);
+                    if (shadow != null) {
+                        ctx.executionMode = "shadow";
+                        ctx.hasSavedLocation = true;
+                        ctx.standingPos = shadow.player.position();
+                        ctx.standingDimension = shadow.player.level().dimension().location().toString();
+                        ctx.bodyPos = ctx.standingPos;
+                        ctx.bodyDimension = ctx.standingDimension;
+                        ctx.creative = shadow.player.isCreative();
+                        WebModpacksBridgeMod.LOGGER.info(
+                            "[WebModpacksBridge] Session {} upgraded to headless real player {}",
+                            ctx.sessionId, ctx.activeUuid
+                        );
+                    }
+                }
+            }
+        }
+        for (ShadowHandle handle : List.copyOf(shadowsBySession.values())) {
+            if (handle.released) continue;
+            try {
+                WebSessionContext ctx = sessionManager.getExisting(handle.sessionId);
+                boolean controlled = ctx != null && ctx.loggedIn && ctx.controlling && "shadow".equals(ctx.executionMode);
+                int controlStatus = 0;
+                if (controlled) {
+                    try {
+                        controlStatus = prepareControlledTick(ctx, handle.player);
+                    } catch (Throwable t) {
+                        WebModpacksBridgeMod.LOGGER.warn(
+                            "[WebModpacksBridge] Control input failed for {}: {}",
+                            handle.player.getGameProfile().getName(), t.toString()
+                        );
+                    }
+                }
+                if (handle.player.connection != null) handle.player.connection.tick();
+                if (controlled) {
+                    afterControlledTick(ctx, handle.player, controlStatus);
+                } else if (ctx != null && ctx.loggedIn && "shadow".equals(ctx.executionMode) && ctx.bodyPos != null) {
+                    // Free-camera body anchor: keep the real entity exactly at its anchor even after
+                    // its own player tick (gravity, effects, or a failed action before restore).
+                    String currentDim = handle.player.level().dimension().location().toString();
+                    if (handle.player.position().distanceToSqr(ctx.bodyPos) > 1.0e-6
+                        || (ctx.bodyDimension != null && !ctx.bodyDimension.isBlank() && !ctx.bodyDimension.equals(currentDim))) {
+                        moveShadowPlayer(handle.player, ctx.bodyPos, ctx.bodyDimension);
+                    }
+                }
+            } catch (Throwable t) {
+                WebModpacksBridgeMod.LOGGER.warn(
+                    "[WebModpacksBridge] Headless tick failed for {}: {}",
+                    handle.player.getGameProfile().getName(), t.toString()
+                );
+            }
+        }
     }
 
     public void saveCurrentAccountInventory() {
         WebSessionContext ctx = s();
-        if (ctx.loggedIn && ctx.activeUuid != null) {
-            ServerPlayer fp = activeExecutors.get(ctx.activeUuid);
-            if (fp != null) inventoryStore.save(ctx.activeUuid, fp);
+        if (ctx.loggedIn && ctx.activeUuid != null && "proxy".equals(ctx.executionMode)) {
+            flushProxyForContext(ctx);
         }
     }
 
     public void saveAllInventories() {
-        for (Map.Entry<UUID, ServerPlayer> e : activeExecutors.entrySet()) {
-            inventoryStore.save(e.getKey(), e.getValue());
+        for (WebSessionContext ctx : sessionManager.sessionsSnapshot()) {
+            if (ctx.loggedIn && ctx.activeUuid != null && "proxy".equals(ctx.executionMode)) {
+                flushProxyForContext(ctx);
+            }
         }
     }
 
     public boolean isOnlineRealPlayer(ServerPlayer player) {
-        return server.getPlayerList().getPlayer(player.getUUID()) != null;
+        return player != null && server.getPlayerList().getPlayer(player.getUUID()) != null;
     }
 
     public boolean isAccountOnlineInGame(UUID uuid) {
@@ -543,6 +1968,8 @@ public class PlayerContextService {
             out.addProperty("guestName", ctx.guestName);
             out.addProperty("sessionId", ctx.sessionId);
             out.addProperty("onlineInGame", false);
+            out.addProperty("executionMode", "guest");
+            out.addProperty("realClientOnline", false);
             out.addProperty("creative", false);
             out.addProperty("loggedIn", false);
             out.addProperty("spectator", true);
@@ -611,6 +2038,19 @@ public class PlayerContextService {
             }
         }
 
+        // Append virtual AE entries (items stored in the bound, powered ME network) after the real
+        // inventory slots. They are display overlays only; equipping extracts the real item from ME.
+        boolean aeInventoryLinked = false;
+        try {
+            if (ae2Adapter != null) {
+                JsonArray aeSlots = ae2Adapter.getVirtualInventorySlots();
+                for (JsonElement el : aeSlots) slots.add(el);
+                aeInventoryLinked = ae2Adapter.isNetworkPoweredForUse();
+            }
+        } catch (Throwable t) {
+            dev.webmodpacks.bridge.WebModpacksBridgeMod.LOGGER.debug("[PlayerContext] virtual AE inventory skipped: {}", t.toString());
+        }
+
         JsonObject invObj = new JsonObject();
         counts.forEach(invObj::addProperty);
 
@@ -633,6 +2073,12 @@ public class PlayerContextService {
         out.addProperty("name", getAccountName());
         out.addProperty("sessionId", ctx.sessionId);
         out.addProperty("onlineInGame", accountOnline);
+        out.addProperty("executionMode", ctx.executionMode);
+        out.addProperty("realClientOnline", getRealOnlinePlayer(ctx.activeUuid) != null);
+        out.addProperty("controlling", ctx.controlling);
+        out.addProperty("controlMode", ctx.controlMode);
+        out.addProperty("executorUuid", player.getUUID().toString());
+        out.addProperty("executorName", player.getGameProfile().getName());
         out.addProperty("creative", ctx.creative);
         out.addProperty("loggedIn", true);
         out.addProperty("spectator", false);
@@ -646,9 +2092,12 @@ public class PlayerContextService {
         out.add("hotbar", hotbar);
         out.add("inventory", invObj);
         out.add("slots", slots);
+        out.addProperty("aeInventoryLinked", aeInventoryLinked);
         out.addProperty("dimension", displayDim);
         out.add("position", posObj);
-        out.addProperty("xpLevel", player.experienceLevel);
+        ServerPlayer realOnline = getRealOnlinePlayer(ctx.activeUuid);
+        out.addProperty("xpLevel", realOnline != null && "proxy".equals(ctx.executionMode)
+            ? realOnline.experienceLevel : player.experienceLevel);
         return out;
     }
 
@@ -777,10 +2226,44 @@ public class PlayerContextService {
         if (!ctx.loggedIn) {
             throw new SecurityException("观察者模式无法切换创造模式，请先登录皮肤站账号");
         }
-        if (config.requireOpForCreative && !ctx.isOp()) {
-            throw new SecurityException("需要服务器 OP 权限才能切换创造模式");
+        if (ctx.opLevel < config.creativePermissionLevel) {
+            throw new SecurityException("需要服务器权限等级 " + config.creativePermissionLevel + " 才能切换创造模式（当前等级 " + ctx.opLevel + "）");
         }
-        ctx.creative = params.has("creative") && params.get("creative").getAsBoolean();
+        boolean wanted = params.has("creative") && params.get("creative").getAsBoolean();
+        ServerPlayer real = getRealOnlinePlayer(ctx.activeUuid);
+        ServerPlayer target = null;
+        if ("shadow".equals(ctx.executionMode)) {
+            ShadowHandle handle = shadowsBySession.get(ctx.sessionId);
+            if (handle != null && !handle.released) target = handle.player;
+        }
+        if (target == null && real != null) target = real;
+        if (target != null) {
+            GameType desired = wanted ? GameType.CREATIVE : GameType.SURVIVAL;
+            try {
+                if (target.gameMode.getGameModeForPlayer() != desired) {
+                    boolean changed = target.setGameMode(desired);
+                    if (!changed) {
+                        throw new IllegalStateException("服务器拒绝了游戏模式切换");
+                    }
+                }
+            } catch (IllegalStateException ex) {
+                throw ex;
+            } catch (Throwable t) {
+                throw new IllegalStateException("切换游戏模式失败: " + t.getMessage());
+            }
+            if (target != real) {
+                // Shadow real player must stay god-mode after switching between survival and creative.
+                applyGodMode(target);
+            }
+            if (real != null && real != target) {
+                // Fallback proxy: the online client owns the actual game mode.
+                try {
+                    GameType desiredReal = wanted ? GameType.CREATIVE : GameType.SURVIVAL;
+                    if (real.gameMode.getGameModeForPlayer() != desiredReal) real.setGameMode(desiredReal);
+                } catch (Throwable ignored) {}
+            }
+        }
+        ctx.creative = wanted;
         return getPlayerStateJson();
     }
 
@@ -915,11 +2398,12 @@ public class PlayerContextService {
         if (!ctx.loggedIn) {
             throw new SecurityException("观察者模式无法获取物品，请先登录");
         }
-        if (config.requireOpForCreative && !ctx.isOp()) {
-            throw new SecurityException("需要服务器 OP 权限才能在创造模式获取物品");
+        if (ctx.opLevel < config.creativePermissionLevel) {
+            throw new SecurityException("需要服务器权限等级 " + config.creativePermissionLevel + " 才能获取物品（当前等级 " + ctx.opLevel + "）");
         }
-        if (!ctx.creative) {
-            throw new IllegalStateException("Creative mode is required to spawn items");
+        // High-permission players can use JEI's give mode without switching to creative.
+        if (!ctx.creative && ctx.opLevel < 2) {
+            throw new IllegalStateException("Creative mode or permission level 2 is required to spawn items");
         }
         String itemId = params.get("itemId").getAsString();
         boolean dropOnGround = params.has("dropOnGround") && params.get("dropOnGround").getAsBoolean();
@@ -963,9 +2447,62 @@ public class PlayerContextService {
 
     public JsonObject pickBlockRpc(JsonObject params) {
         WebSessionContext ctx = s();
-        String itemId = params.get("itemId").getAsString();
+        String itemId = params.has("itemId") && !params.get("itemId").isJsonNull()
+            ? params.get("itemId").getAsString()
+            : "";
         ServerLevel level = ctx.loggedIn ? resolveStandingLevel() : server.overworld();
         ServerPlayer player = resolvePlayer(level);
+
+        // When world coordinates are provided, ask the real block/multipart (including ae2:cable_bus,
+        // Mekanism bounding blocks, and blocks whose block id != item id) for its exact clone item.
+        if (params.has("x") && params.has("y") && params.has("z")
+            && !params.get("x").isJsonNull() && !params.get("y").isJsonNull() && !params.get("z").isJsonNull()) {
+            BlockPos pos = new BlockPos(params.get("x").getAsInt(), params.get("y").getAsInt(), params.get("z").getAsInt());
+            BlockEntity be = level.getBlockEntity(pos);
+            if (be != null && "mekanism.common.tile.TileEntityBoundingBlock".equals(be.getClass().getName())) {
+                try {
+                    Object mainPos = be.getClass().getMethod("getMainPos").invoke(be);
+                    if (mainPos instanceof BlockPos bp) pos = bp;
+                } catch (Throwable ignored) {}
+            }
+            BlockState state = level.getBlockState(pos);
+            if (!state.isAir()) {
+                Direction dir = Direction.UP;
+                if (params.has("face") && !params.get("face").isJsonNull()) {
+                    Direction parsed = Direction.byName(params.get("face").getAsString());
+                    if (parsed != null) dir = parsed;
+                }
+                double hx = 0.5, hy = 0.5, hz = 0.5;
+                if (params.has("hit") && params.get("hit").isJsonObject()) {
+                    JsonObject h = params.getAsJsonObject("hit");
+                    if (h.has("x")) hx = Math.max(0.0, Math.min(1.0, h.get("x").getAsDouble()));
+                    if (h.has("y")) hy = Math.max(0.0, Math.min(1.0, h.get("y").getAsDouble()));
+                    if (h.has("z")) hz = Math.max(0.0, Math.min(1.0, h.get("z").getAsDouble()));
+                }
+                try {
+                    BlockHitResult bhr = new BlockHitResult(
+                        new Vec3(pos.getX() + hx, pos.getY() + hy, pos.getZ() + hz),
+                        dir,
+                        pos,
+                        false
+                    );
+                    ItemStack clone = state.getCloneItemStack(bhr, level, pos, player);
+                    if (clone != null && !clone.isEmpty()) {
+                        String resolved = BuiltInRegistries.ITEM.getKey(clone.getItem()).toString();
+                        if (!resolved.isBlank() && !"minecraft:air".equals(resolved)) {
+                            itemId = resolved;
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }
+
+        if (itemId == null || itemId.isBlank() || "minecraft:air".equals(itemId) || "ae2:cable_bus".equals(itemId)) {
+            JsonObject out = getPlayerStateJson();
+            if (itemId != null && !itemId.isBlank()) out.addProperty("pickedItemId", itemId);
+            return out;
+        }
+
         Inventory inv = player.getInventory();
 
         // 1. Already in hotbar (0..8)? Just select it.
@@ -974,7 +2511,9 @@ public class PlayerContextService {
             if (!st.isEmpty() && BuiltInRegistries.ITEM.getKey(st.getItem()).toString().equals(itemId)) {
                 ctx.selectedHotbar = i;
                 inv.selected = i;
-                return getPlayerStateJson();
+                JsonObject out = getPlayerStateJson();
+                out.addProperty("pickedItemId", itemId);
+                return out;
             }
         }
 
@@ -994,12 +2533,14 @@ public class PlayerContextService {
                 setInventoryItem(player, i, displaced);
                 ctx.selectedHotbar = target;
                 inv.selected = target;
-                return getPlayerStateJson();
+                JsonObject out = getPlayerStateJson();
+                out.addProperty("pickedItemId", itemId);
+                return out;
             }
         }
 
         // 3. Creative mode: spawn into hotbar; move displaced item cleanly back into backpack (9..35)
-        if (ctx.creative && (!config.requireOpForCreative || ctx.isOp())) {
+        if (ctx.opLevel >= config.creativePermissionLevel && (ctx.creative || ctx.opLevel >= 2)) {
             ResourceLocation rl = ResourceLocation.tryParse(itemId);
             Item item = rl != null ? BuiltInRegistries.ITEM.get(rl) : Items.AIR;
             if (item != Items.AIR) {
@@ -1028,7 +2569,9 @@ public class PlayerContextService {
                 inv.selected = target;
             }
         }
-        return getPlayerStateJson();
+        JsonObject out = getPlayerStateJson();
+        out.addProperty("pickedItemId", itemId);
+        return out;
     }
 
     public JsonObject dropItemRpc(JsonObject params) {
@@ -1132,6 +2675,33 @@ public class PlayerContextService {
                 break;
             }
         }
+        // 3. Not in the physical inventory: if this item is shown as a virtual AE backpack entry,
+        //    withdraw it from the bound powered ME network on demand and place it in the hotbar.
+        if (ae2Adapter != null) {
+            boolean foundPhysical = false;
+            for (int i = 0; i < TOTAL_INVENTORY_SLOTS; i++) {
+                ItemStack cur = getInventoryItem(player, i);
+                if (!cur.isEmpty() && BuiltInRegistries.ITEM.getKey(cur.getItem()).toString().equals(itemId)) {
+                    foundPhysical = true;
+                    break;
+                }
+            }
+            if (!foundPhysical) {
+                ItemStack fromAe = ae2Adapter.withdrawItemStack(itemId, 64);
+                if (!fromAe.isEmpty()) {
+                    ItemStack prev = inv.getItem(slot);
+                    if (!prev.isEmpty()) {
+                        insertNoDrop(inv, prev.copy(), false);
+                    }
+                    inv.setItem(slot, fromAe);
+                    ctx.selectedHotbar = slot;
+                    inv.selected = slot;
+                    normalizeHotbarUnique(inv);
+                    saveCurrentAccountInventory();
+                    return getPlayerStateJson();
+                }
+            }
+        }
         normalizeHotbarUnique(inv);
         return getPlayerStateJson();
     }
@@ -1217,6 +2787,29 @@ public class PlayerContextService {
             }
         }
         return true;
+    }
+
+    /** True when the bound ME network is online and powered, enabling AE-first pickups/virtual backpack. */
+    public boolean isAe2PoweredForInventory() {
+        return ae2Adapter != null && ae2Adapter.isNetworkPoweredForUse();
+    }
+
+    /** Attempts to insert a picked-up stack into ME; returns inserted count (0 if offline/unpowered/full). */
+    public int insertPickedUpIntoAe(ServerPlayer player, ItemStack stack) {
+        if (ae2Adapter == null || player == null || stack == null || stack.isEmpty()) return 0;
+        WebSessionContext ctx = findActiveWebSession(player);
+        if (ctx == null) return 0;
+        try {
+            final int[] result = {0};
+            sessionManager.runWithSession(ctx.sessionId, () -> {
+                result[0] = ae2Adapter.insertPickedUpStack(player, stack);
+                return null;
+            });
+            return result[0];
+        } catch (Throwable t) {
+            dev.webmodpacks.bridge.WebModpacksBridgeMod.LOGGER.warn("[AE2Bridge] pickup insert failed: {}", t.toString());
+            return 0;
+        }
     }
 
     public boolean giveItem(ServerPlayer player, String itemId, int amount) {

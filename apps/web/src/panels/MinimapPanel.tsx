@@ -3,6 +3,7 @@ import type { FtbChunkCell } from '@wmp/protocol';
 import { useGameStore, type MapLayoutMode } from '../store/gameStore';
 import { gatewayClient } from '../lib/ws-client';
 import { TeamsPanel } from './TeamsPanel';
+import { showTextTooltip, moveItemTooltip, hideItemTooltip } from '../components/ItemTooltip';
 
 type RadiusOption = 4 | 7 | 10 | 12;
 
@@ -68,6 +69,49 @@ interface HoveredInfo {
   cell: FtbChunkCell | null;
 }
 
+function CameraLockButton({ locked, onToggle }: { locked: boolean; onToggle: () => void }) {
+  const posRef = useRef({ x: 0, y: 0 });
+  const [hovered, setHovered] = useState(false);
+  useEffect(() => {
+    if (!hovered) return;
+    showTextTooltip({
+      title: locked ? '解锁相机跟随' : '锁定相机为小地图中心',
+      lines: [locked ? '当前：小地图中心跟随相机位置与朝向' : '当前：小地图使用世界/玩家默认中心'],
+      x: posRef.current.x,
+      y: posRef.current.y,
+    });
+  }, [locked, hovered]);
+  return (
+    <button
+      type="button"
+      className={`minimap-dock-btn camera-lock ${locked ? 'active' : ''}`}
+      aria-label={locked ? '解锁相机跟随' : '锁定相机为小地图中心'}
+      aria-pressed={locked}
+      onMouseEnter={(e) => {
+        posRef.current = { x: e.clientX, y: e.clientY };
+        setHovered(true);
+        showTextTooltip({
+          title: locked ? '解锁相机跟随' : '锁定相机为小地图中心',
+          lines: [locked ? '当前：小地图中心跟随相机位置与朝向' : '当前：小地图使用世界/玩家默认中心'],
+          x: e.clientX,
+          y: e.clientY,
+        });
+      }}
+      onMouseMove={(e) => {
+        posRef.current = { x: e.clientX, y: e.clientY };
+        moveItemTooltip(e.clientX, e.clientY);
+      }}
+      onMouseLeave={() => {
+        setHovered(false);
+        hideItemTooltip();
+      }}
+      onClick={onToggle}
+    >
+      ◎
+    </button>
+  );
+}
+
 export function MinimapPanel() {
   const connected = useGameStore((s) => s.connected);
   const chunksMap = useGameStore((s) => s.chunksMap);
@@ -82,6 +126,7 @@ export function MinimapPanel() {
   const showMobs = useGameStore((s) => s.showMobs);
   const hoverPos = useGameStore((s) => s.hoverPos);
   const player = useGameStore((s) => s.player);
+  const liveCamera = useGameStore((s) => s.liveCamera);
   const teamsModalOpen = useGameStore((s) => s.teamsModalOpen);
 
   const setMapLayout = useGameStore((s) => s.setMapLayout);
@@ -93,13 +138,44 @@ export function MinimapPanel() {
   const teleportTo = useGameStore((s) => s.teleportTo);
 
   const [radius, setRadius] = useState<RadiusOption>(7);
+  const [lockCamera, setLockCamera] = useState<boolean>(() => {
+    try { return localStorage.getItem('wmp_minimap_lock_camera_v1') === '1'; } catch { return false; }
+  });
+  const toggleLockCamera = useCallback(() => {
+    setLockCamera((prev) => {
+      const next = !prev;
+      try { localStorage.setItem('wmp_minimap_lock_camera_v1', next ? '1' : '0'); } catch {}
+      return next;
+    });
+  }, []);
   const [miniZoom, setMiniZoom] = useState<number>(DEFAULT_MINI_ZOOM);
   const [panOffset, setPanOffset] = useState<{ cx: number; cz: number } | null>(null);
   // Compact (top-right / bottom-right / floating) temporary pan, in CSS pixels of the canvas.
   const [miniPan, setMiniPan] = useState<{ x: number; y: number } | null>(null);
   const [miniDragging, setMiniDragging] = useState(false);
   const [fullscreenSize, setFullscreenSize] = useState<number>(() => computeFullscreenSize());
+  const [viewport, setViewport] = useState(() => ({
+    w: typeof window !== 'undefined' ? window.innerWidth : 1280,
+    h: typeof window !== 'undefined' ? window.innerHeight : 800,
+    topbarBottom: 48,
+  }));
   const [canvasBox, setCanvasBox] = useState<{ w: number; h: number }>(DEFAULT_CANVAS_BOX);
+
+  useEffect(() => {
+    const sync = () => {
+      const topbarBottom = Math.ceil(document.querySelector('.topbar')?.getBoundingClientRect().bottom ?? 48);
+      setViewport({ w: window.innerWidth, h: window.innerHeight, topbarBottom });
+    };
+    sync();
+    window.addEventListener('resize', sync);
+    window.addEventListener('orientationchange', sync);
+    window.visualViewport?.addEventListener('resize', sync);
+    return () => {
+      window.removeEventListener('resize', sync);
+      window.removeEventListener('orientationchange', sync);
+      window.visualViewport?.removeEventListener('resize', sync);
+    };
+  }, []);
   const [hovered, setHovered] = useState<HoveredInfo | null>(null);
   const hoveredWorldRef = useRef<{ x: number; z: number } | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -126,6 +202,15 @@ export function MinimapPanel() {
     moved: boolean;
   } | null>(null);
 
+  useEffect(() => {
+    if (!lockCamera) return;
+    panStateRef.current = null;
+    miniPanStateRef.current = null;
+    setMiniDragging(false);
+    setPanOffset(null);
+    setMiniPan(null);
+  }, [lockCamera]);
+
   const isFullscreen = mapLayout === 'fullscreen';
   const isFloating = mapLayout === 'floating';
   const isDocked = mapLayout === 'top-right' || mapLayout === 'bottom-right';
@@ -135,19 +220,21 @@ export function MinimapPanel() {
   const canvasW = isFullscreen ? fullscreenSize : canvasBox.w;
   const canvasH = isFullscreen ? fullscreenSize : canvasBox.h;
   // Compact pan is purely visual (does not refetch chunks); fullscreen pan shifts the queried chunk center.
-  const miniPanX = !isFullscreen && miniPan ? miniPan.x : 0;
-  const miniPanY = !isFullscreen && miniPan ? miniPan.y : 0;
-  const hasMiniPan = !isFullscreen && !!miniPan && (miniPan.x !== 0 || miniPan.y !== 0);
+  const miniPanX = !isFullscreen && !lockCamera && miniPan ? miniPan.x : 0;
+  const miniPanY = !isFullscreen && !lockCamera && miniPan ? miniPan.y : 0;
+  const hasMiniPan = !lockCamera && !isFullscreen && !!miniPan && (miniPan.x !== 0 || miniPan.y !== 0);
 
-  // Smart default center: worldCenter -> player -> worldSpawn -> chunksMap
+  // Smart default center: locked camera -> worldCenter -> player -> worldSpawn -> chunksMap
+  const cameraCenterX = lockCamera && liveCamera ? liveCamera.x : null;
+  const cameraCenterZ = lockCamera && liveCamera ? liveCamera.z : null;
   const defaultCenterCx = Math.floor(
-    (worldCenter?.x ?? player?.position.x ?? worldSpawn?.x ?? chunksMap?.playerX ?? 0) / 16,
+    (cameraCenterX ?? worldCenter?.x ?? player?.position.x ?? worldSpawn?.x ?? chunksMap?.playerX ?? 0) / 16,
   );
   const defaultCenterCz = Math.floor(
-    (worldCenter?.z ?? player?.position.z ?? worldSpawn?.z ?? chunksMap?.playerZ ?? 0) / 16,
+    (cameraCenterZ ?? worldCenter?.z ?? player?.position.z ?? worldSpawn?.z ?? chunksMap?.playerZ ?? 0) / 16,
   );
-  const queryCenterCx = isFullscreen && panOffset ? panOffset.cx : defaultCenterCx;
-  const queryCenterCz = isFullscreen && panOffset ? panOffset.cz : defaultCenterCz;
+  const queryCenterCx = !lockCamera && isFullscreen && panOffset ? panOffset.cx : defaultCenterCx;
+  const queryCenterCz = !lockCamera && isFullscreen && panOffset ? panOffset.cz : defaultCenterCz;
 
   useEffect(() => {
     return () => {
@@ -536,6 +623,62 @@ export function MinimapPanel() {
       ctx.stroke();
     }
 
+    // Free-camera / first-person camera marker with view direction cone + arrow.
+    if (liveCamera) {
+      const camPt = toCanvas(liveCamera.x, liveCamera.z);
+      if (camPt.x >= -20 && camPt.x <= cw + 20 && camPt.y >= -20 && camPt.y <= ch + 20) {
+        const dLen = Math.hypot(liveCamera.dirX, liveCamera.dirZ);
+        const ux = dLen > 1e-6 ? liveCamera.dirX / dLen : 0;
+        const uz = dLen > 1e-6 ? liveCamera.dirZ / dLen : 1;
+        const r = isFullscreen ? 5.8 : isFloating ? 4.6 : 3.8;
+        const arrowLen = isFullscreen ? 18 : isFloating ? 14 : 12;
+        const ang = Math.atan2(uz, ux);
+        const coneR = r + arrowLen + (isFullscreen ? 10 : 7);
+        ctx.save();
+        ctx.translate(camPt.x, camPt.y);
+        // View cone
+        ctx.fillStyle = 'rgba(250, 204, 21, 0.22)';
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.arc(0, 0, coneR, ang - 0.42, ang + 0.42);
+        ctx.closePath();
+        ctx.fill();
+        // Direction shaft
+        ctx.strokeStyle = '#fde047';
+        ctx.lineWidth = isFullscreen ? 2 : 1.5;
+        ctx.beginPath();
+        ctx.moveTo(ux * r, uz * r);
+        ctx.lineTo(ux * (r + arrowLen), uz * (r + arrowLen));
+        ctx.stroke();
+        // Arrow head
+        const tipX = ux * (r + arrowLen + 2.5);
+        const tipZ = uz * (r + arrowLen + 2.5);
+        const bx = ux * (r + arrowLen - 3);
+        const bz = uz * (r + arrowLen - 3);
+        const hw = isFullscreen ? 3.4 : 2.5;
+        ctx.fillStyle = '#fde047';
+        ctx.beginPath();
+        ctx.moveTo(tipX, tipZ);
+        ctx.lineTo(bx - uz * hw, bz + ux * hw);
+        ctx.lineTo(bx + uz * hw, bz - ux * hw);
+        ctx.closePath();
+        ctx.fill();
+        // Camera dot
+        ctx.fillStyle = '#f59e0b';
+        ctx.strokeStyle = '#fffbeb';
+        ctx.lineWidth = isFullscreen ? 1.8 : 1.4;
+        ctx.beginPath();
+        ctx.arc(0, 0, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#fff7ed';
+        ctx.beginPath();
+        ctx.arc(0, 0, isFullscreen ? 1.9 : 1.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
     ctx.font = `700 ${isFullscreen ? 13 : 10}px system-ui, sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
@@ -552,6 +695,7 @@ export function MinimapPanel() {
     isDocked,
     isFloating,
     isFullscreen,
+    liveCamera,
     mapVisible,
     miniPanX,
     miniPanY,
@@ -618,7 +762,7 @@ export function MinimapPanel() {
     (e: React.PointerEvent<HTMLCanvasElement>) => {
       if (!isFullscreen) {
         // Compact minimap: left button drags the view; no claim / force-load actions here.
-        if (e.button !== 0) return;
+        if (e.button !== 0 || lockCamera) return;
         const rect = e.currentTarget.getBoundingClientRect();
         const drawSize = Math.max(rect.width, rect.height) * activeZoom;
         miniPanStateRef.current = {
@@ -639,6 +783,7 @@ export function MinimapPanel() {
         return;
       }
       if (e.button === 1 || (e.button === 0 && e.altKey)) {
+        if (lockCamera) return;
         e.preventDefault();
         panStateRef.current = {
           startX: e.clientX,
@@ -649,7 +794,7 @@ export function MinimapPanel() {
         };
       }
     },
-    [activeZoom, isFullscreen, miniPan, queryCenterCx, queryCenterCz],
+    [activeZoom, isFullscreen, lockCamera, miniPan, queryCenterCx, queryCenterCz],
   );
 
   const handlePointerMove = useCallback(
@@ -755,20 +900,25 @@ export function MinimapPanel() {
       const panelH = rect.height;
 
       dragCleanupRef.current?.();
+      let curX = originLeft;
+      let curY = originTop;
 
       const onMove = (ev: PointerEvent) => {
         const maxX = Math.max(8, window.innerWidth - panelW - 8);
         const maxY = Math.max(8, window.innerHeight - panelH - 8);
-        setMapFreePos(
-          Math.max(8, Math.min(maxX, originLeft + ev.clientX - startX)),
-          Math.max(8, Math.min(maxY, originTop + ev.clientY - startY)),
-        );
+        curX = Math.max(8, Math.min(maxX, originLeft + ev.clientX - startX));
+        curY = Math.max(8, Math.min(maxY, originTop + ev.clientY - startY));
+        panel.style.transform = `translate3d(${curX - originLeft}px, ${curY - originTop}px, 0)`;
       };
 
       const cleanup = () => {
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', cleanup);
         window.removeEventListener('pointercancel', cleanup);
+        panel.style.transform = '';
+        if (curX !== originLeft || curY !== originTop) {
+          setMapFreePos(curX, curY);
+        }
         if (dragCleanupRef.current === cleanup) dragCleanupRef.current = null;
       };
 
@@ -793,6 +943,7 @@ export function MinimapPanel() {
           {opt.icon}
         </button>
       ))}
+      <CameraLockButton locked={lockCamera} onToggle={toggleLockCamera} />
       <button
         type="button"
         className={`minimap-dock-btn ${teamsModalOpen && !isFullscreen ? 'active' : ''}`}
@@ -896,6 +1047,13 @@ export function MinimapPanel() {
                   )}
                   <button
                     type="button"
+                    className={`map-ctrl-btn ${lockCamera ? 'active' : ''}`}
+                    onClick={toggleLockCamera}
+                  >
+                    {lockCamera ? '解锁相机' : '锁定相机'}
+                  </button>
+                  <button
+                    type="button"
                     className="map-ctrl-btn"
                     onClick={() =>
                       void refreshChunksMap({
@@ -959,7 +1117,15 @@ export function MinimapPanel() {
   }
 
   // Docked (top-right / bottom-right) and Floating modes
-  const freeStyle = isFloating ? { left: mapFreePos.x, top: mapFreePos.y } : undefined;
+  const freeStyle = isFloating
+    ? {
+        left: Math.max(8, Math.min(Math.max(8, viewport.w - 224), mapFreePos.x)),
+        top: Math.max(
+          Math.max(8, viewport.topbarBottom + 4),
+          Math.min(Math.max(8, viewport.h - 240), mapFreePos.y),
+        ),
+      }
+    : undefined;
   return (
     <aside
       ref={panelRef}
