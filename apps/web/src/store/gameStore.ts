@@ -3297,21 +3297,45 @@ export const useGameStore = create<GameStore>((set, get) => ({
   },
 
   fillCraftingFromRecipe: (recipe) => {
-    const inv = get().player?.inventory ?? {};
+    const { player, ae2 } = get();
+    const inv = player?.inventory ?? {};
+    const aeLinked = Boolean(player?.aeInventoryLinked || (ae2?.online && ae2?.available));
+    const aeMap = new Map<string, number>();
+    if (aeLinked) {
+      if (player?.slots) {
+        for (const st of player.slots) {
+          if (st?.ae && st.id && st.count > 0) {
+            aeMap.set(st.id, Math.max(aeMap.get(st.id) ?? 0, st.count));
+          }
+        }
+      }
+      if (ae2?.items) {
+        for (const it of ae2.items) {
+          if ((!it.kind || it.kind === 'item') && it.amount > 0) {
+            aeMap.set(it.id, Math.max(aeMap.get(it.id) ?? 0, it.amount));
+          }
+        }
+      }
+    }
+    const totalAvailOf = (id: string) => (inv[id] ?? 0) + (aeMap.get(id) ?? 0);
     const remaining = new Map<string, number>();
     const grid: Array<CraftingSlotItem | null> = Array(9).fill(null);
+    let usedAeStock = false;
+    let ghostCount = 0;
 
     const placeItem = (slotIdx: number, id: string | null) => {
       if (!id) {
         grid[slotIdx] = null;
         return;
       }
-      if (!remaining.has(id)) remaining.set(id, inv[id] ?? 0);
+      if (!remaining.has(id)) remaining.set(id, totalAvailOf(id));
       const avail = remaining.get(id) ?? 0;
       if (avail > 0) {
         remaining.set(id, avail - 1);
+        if ((inv[id] ?? 0) <= 0 && (aeMap.get(id) ?? 0) > 0) usedAeStock = true;
         grid[slotIdx] = { itemId: id, ghost: false };
       } else {
+        ghostCount++;
         grid[slotIdx] = { itemId: id, ghost: true };
       }
     };
@@ -3320,7 +3344,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
       for (let i = 0; i < Math.min(9, recipe.grid.length); i++) {
         const spec = recipe.grid[i];
         const alts = [spec?.item, ...(spec?.alternatives ?? [])].filter(Boolean) as string[];
-        const picked = alts.find((a) => (remaining.has(a) ? remaining.get(a)! : inv[a] ?? 0) > 0) ?? alts[0] ?? null;
+        const picked = alts.find((a) => (remaining.has(a) ? remaining.get(a)! : totalAvailOf(a)) > 0) ?? alts[0] ?? null;
         placeItem(i, picked);
       }
     } else {
@@ -3328,7 +3352,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
       for (const inp of recipe.inputs) {
         const alts = [inp.item, ...(inp.alternatives ?? [])].filter(Boolean) as string[];
         for (let c = 0; c < inp.count && idx < 9; c++) {
-          const picked = alts.find((a) => (remaining.has(a) ? remaining.get(a)! : inv[a] ?? 0) > 0) ?? alts[0] ?? null;
+          const picked = alts.find((a) => (remaining.has(a) ? remaining.get(a)! : totalAvailOf(a)) > 0) ?? alts[0] ?? null;
           placeItem(idx++, picked);
         }
       }
@@ -3338,7 +3362,13 @@ export const useGameStore = create<GameStore>((set, get) => ({
       ui: { ...s.ui, workbenchDock: true },
     }));
     void get().refreshCraftPreview();
-    get().pushToast('info', '已填充至底部工作台（缺货槽位标记为虚影）');
+    if (ghostCount > 0) {
+      get().pushToast('info', aeLinked ? '已填充至工作台（缺料槽位已标虚影，AE 有样板时可点 ⚡ 直接下单）' : '已填充至底部工作台（缺货槽位标记为虚影）');
+    } else if (usedAeStock) {
+      get().pushToast('info', '已填充至底部工作台（已自动联动 AE2 网络库存）');
+    } else {
+      get().pushToast('info', '已填充至底部工作台');
+    }
   },
 
   setCraftingSlot: (idx, slot) => {
@@ -3355,8 +3385,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
   refreshCraftPreview: async () => {
     const grid = get().craftingGrid;
     const hasAny = grid.some(Boolean);
-    const hasGhost = grid.some((s) => s?.ghost);
-    if (!hasAny || hasGhost) {
+    if (!hasAny) {
       set({ craftPreview: null });
       return;
     }
@@ -3487,7 +3516,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
       }
     }
     try {
-      const nextPlayer = await gatewayClient.call<PlayerState & { pickedItemId?: string }>('player.pickBlock', {
+      const nextPlayer = await gatewayClient.call<PlayerState & { pickedItemId?: string; pickedFromAe?: boolean }>('player.pickBlock', {
         itemId,
         x,
         y,
@@ -3498,10 +3527,13 @@ export const useGameStore = create<GameStore>((set, get) => ({
       const resolvedId = nextPlayer.pickedItemId || itemId;
       const label = getLocalizedNameFromMap(resolvedId, itemMap);
       set({ player: nextPlayer });
-      if (nextPlayer.hotbar[nextPlayer.selectedHotbar] === resolvedId) {
+      if (nextPlayer.pickedFromAe) {
+        get().pushToast('info', `已从 ME 网络取出：${label} → 热栏 #${nextPlayer.selectedHotbar + 1}`);
+        void get().refreshAe2Status();
+      } else if (nextPlayer.hotbar[nextPlayer.selectedHotbar] === resolvedId) {
         get().pushToast('info', `已选取：${label} → 热栏 #${nextPlayer.selectedHotbar + 1}`);
       } else if (resolvedId && resolvedId !== 'ae2:cable_bus') {
-        get().pushToast('info', `背包中没有 ${label}（切换创造模式可直接吸取）`);
+        get().pushToast('info', `背包${nextPlayer.aeInventoryLinked ? '与 ME 网络' : ''}中没有 ${label}（切换创造模式可直接吸取）`);
       }
     } catch (err) {
       get().pushToast('error', err instanceof Error ? err.message : String(err));
@@ -4430,9 +4462,12 @@ export const useGameStore = create<GameStore>((set, get) => ({
         const first = res.crafted?.[0];
         if (first) {
           soundManager.playEvent('minecraft:entity.experience_orb.pickup', { volume: 0.55 });
-          get().pushToast('success', `合成成功：${first.count}x ${getLocalizedNameFromMap(first.item, get().itemMap)}`);
+          get().pushToast('success', `合成成功${res?.usedAe ? '（已联动 AE）' : ''}：${first.count}x ${getLocalizedNameFromMap(first.item, get().itemMap)}`);
         }
         void get().refreshCraftPreview();
+        if (res?.usedAe || get().player?.aeInventoryLinked) {
+          void get().refreshAe2Status();
+        }
         return true;
       }
       get().pushToast('error', res?.error || '合成失败');

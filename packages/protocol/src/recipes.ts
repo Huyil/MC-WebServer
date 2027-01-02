@@ -61,11 +61,13 @@ export interface CraftPreviewResult {
   output?: { item: string; count: number };
   canCraft: boolean;
   maxCraftable: number;
+  usedAe?: boolean;
   missing?: Array<{ id: string; need: number; have: number }>;
 }
 
 export interface CraftResult {
   ok: boolean;
   crafted: Array<{ item: string; count: number }>;
+  usedAe?: boolean;
   error?: string;
 }

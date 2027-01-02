@@ -688,6 +688,42 @@ public class Ae2BridgeAdapter {
         }
     }
 
+    /** Count an item in the current session's bound, powered ME network (0 if offline/unpowered). */
+    public long countItemInBoundMe(String itemId) {
+        if (itemId == null || itemId.isBlank()) return 0L;
+        try {
+            WebSessionContext ctx = playerService.getSessionManager().current();
+            if (ctx == null || !ctx.loggedIn) return 0L;
+            Object grid = resolveGrid();
+            if (!isGridPowered(grid)) return 0L;
+            return Math.max(0L, countInMeStorage(grid, itemId));
+        } catch (Throwable ignored) {
+            return 0L;
+        }
+    }
+
+    /**
+     * Extract up to {@code amount} of an item from the current session's bound, powered ME network
+     * without a single-stack cap (used by workbench crafting when pulling ingredients directly from AE).
+     */
+    public int consumeFromBoundMe(String itemId, int amount) {
+        if (itemId == null || itemId.isBlank() || amount <= 0) return 0;
+        try {
+            WebSessionContext ctx = playerService.getSessionManager().current();
+            if (ctx == null || !ctx.loggedIn) return 0;
+            Object grid = resolveGrid();
+            if (!isGridPowered(grid)) return 0;
+            long extracted = meExtract(grid, playerService.resolvePlayer(activeLevel()), itemId, amount, false);
+            if (extracted <= 0) return 0;
+            virtualInvCacheAt = 0L;
+            invalidateStorageCache(grid);
+            return (int) Math.min(amount, extracted);
+        } catch (Throwable t) {
+            WebModpacksBridgeMod.LOGGER.debug("[AE2Bridge] consumeFromBoundMe({}, {}) failed: {}", itemId, amount, t.toString());
+            return 0;
+        }
+    }
+
     /**
      * Virtual backpack entries: item keys currently stored in the bound, powered ME network.
      * These are display-only overlays appended after the real player inventory slots; the items

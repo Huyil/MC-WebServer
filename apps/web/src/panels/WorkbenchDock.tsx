@@ -48,8 +48,10 @@ export function WorkbenchDock() {
   const keybindings = useGameStore((s) => s.keybindings);
   const activeMachine = useGameStore((s) => s.activeMachine);
   const openMachines = useGameStore((s) => s.openMachines);
+  const ae2 = useGameStore((s) => s.ae2);
   const ae2Window = useGameStore((s) => s.ae2Window);
   const aeStore = useGameStore((s) => s.aeStore);
+  const openAe2CraftReq = useGameStore((s) => s.openAe2CraftReq);
   const setHoveredInvItem = useGameStore((s) => s.setHoveredInvItem);
 
   const togglePanel = useGameStore((s) => s.togglePanel);
@@ -98,20 +100,48 @@ export function WorkbenchDock() {
   // Ready state while the pointer is not over another drop target (craft grid, machine slot, world...).
   const hotbarClearReady = hotbarDragSlot !== null && (hoveredZone === null || hoveredZone === 'inventory');
 
+  const aeLinked = Boolean(player?.aeInventoryLinked || (ae2?.online && ae2?.available));
+  const { aeItemCounts, aeCraftableSet } = useMemo(() => {
+    const counts = new Map<string, number>();
+    const craftables = new Set<string>();
+    if (aeLinked) {
+      if (player?.slots) {
+        for (const st of player.slots) {
+          if (st?.ae && st.id && st.count > 0) {
+            counts.set(st.id, Math.max(counts.get(st.id) ?? 0, st.count));
+          }
+        }
+      }
+      if (ae2?.items) {
+        for (const it of ae2.items) {
+          if (!it.kind || it.kind === 'item') {
+            if (it.amount > 0) counts.set(it.id, Math.max(counts.get(it.id) ?? 0, it.amount));
+            if (it.craftable) craftables.add(it.id);
+          }
+        }
+      }
+    }
+    return { aeItemCounts: counts, aeCraftableSet: craftables };
+  }, [aeLinked, player?.slots, ae2?.items]);
+
+  const combinedHaveOf = (id: string | null | undefined): number => {
+    if (!id) return 0;
+    return (player?.inventory?.[id] ?? 0) + (aeLinked ? aeItemCounts.get(id) ?? 0 : 0);
+  };
+
   const applyCraftDrop = (payload: DragItemPayload, targetIdx: number) => {
     if (!payload?.itemId) return;
     if (payload.source === 'inventory' || payload.source === 'hotbar') {
       setSlot(targetIdx, { itemId: payload.itemId, ghost: false });
-    } else if (payload.source === 'jei') {
-      setSlot(targetIdx, { itemId: payload.itemId, ghost: true });
-    } else if (payload.source === 'ae2') {
-      const have = useGameStore.getState().player?.inventory[payload.itemId] ?? 0;
+    } else if (payload.source === 'jei' || payload.source === 'ae2') {
+      const have = combinedHaveOf(payload.itemId);
       setSlot(targetIdx, { itemId: payload.itemId, ghost: have <= 0 });
     } else if (payload.source === 'craft') {
       if (payload.fromSlot !== undefined && payload.fromSlot !== targetIdx) {
         setSlot(payload.fromSlot, null);
       }
-      setSlot(targetIdx, { itemId: payload.itemId, ghost: Boolean(payload.ghost) });
+      const have = combinedHaveOf(payload.itemId);
+      setSlot(targetIdx, { itemId: payload.itemId, ghost: Boolean(payload.ghost && have <= 0) });
     }
   };
 
@@ -223,11 +253,31 @@ export function WorkbenchDock() {
     window.addEventListener('pointercancel', onEnd);
   };
 
-  const usedSlots = player?.slots ? player.slots.reduce((n, st) => n + (st && st.count > 0 ? 1 : 0), 0) : 0;
-  const totalSlots = player?.slots && player.slots.length > 0 ? player.slots.length : 36;
-  const hasGhost = grid.some((s) => s?.ghost);
+  const usedSlots = player?.slots ? player.slots.reduce((n, st) => n + (st && st.count > 0 && !st.ae ? 1 : 0), 0) : 0;
+  const totalSlots = player?.slots ? player.slots.filter((st) => !st?.ae).length || 36 : 36;
+  const hasGhost = grid.some((s) => Boolean(s?.ghost && combinedHaveOf(s.itemId) <= 0));
   const rawGrid = useMemo(() => grid.map((s) => (s ? s.itemId : null)), [grid]);
   const canCraft = Boolean(!hasGhost && craftPreview?.matched && craftPreview.canCraft && craftPreview.output);
+  const outputAeCraftable = Boolean(
+    aeLinked && craftPreview?.output?.item && aeCraftableSet.has(craftPreview.output.item),
+  );
+  const firstMissingAeCraftable = useMemo(() => {
+    if (!aeLinked) return null;
+    if (craftPreview?.missing) {
+      for (const m of craftPreview.missing) {
+        if (aeCraftableSet.has(m.id)) {
+          return { id: m.id, need: Math.max(1, m.need - m.have) };
+        }
+      }
+    }
+    for (const s of grid) {
+      if (s?.itemId && combinedHaveOf(s.itemId) <= 0 && aeCraftableSet.has(s.itemId)) {
+        return { id: s.itemId, need: 1 };
+      }
+    }
+    return null;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [aeLinked, craftPreview?.missing, grid, aeCraftableSet, aeItemCounts, player?.inventory]);
 
   const invEntries = useMemo(() => {
     if (!player) return [];
@@ -342,7 +392,18 @@ export function WorkbenchDock() {
   const workbenchPanel = (
           <div className="dock-workbench">
             <div className="dock-section-head">
-              <span className="dock-section-title">内置 3×3 工作台（拖拽 / JEI 填充）</span>
+              <span className="dock-section-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <span>内置 3×3 工作台（拖拽 / JEI 填充）</span>
+                {aeLinked && (
+                  <span
+                    className="tag-chip"
+                    style={{ fontSize: 10, padding: '0 5px', background: 'rgba(56,189,248,0.18)', color: '#7dd3fc' }}
+                    title="已联动绑定的 AE2 ME 网络：工作台可直接消耗 ME 库存合成，并支持一键调用 AE 自动合成"
+                  >
+                    ⚡ ME 联动
+                  </span>
+                )}
+              </span>
               <button className="mini-btn mobile-craft-clear" onClick={clearGrid}>
                 清空
               </button>
@@ -356,12 +417,13 @@ export function WorkbenchDock() {
               <div className="craft-grid compact">
                 {grid.map((slot, i) => {
                   const id = slot?.itemId ?? null;
-                  const isGhost = Boolean(slot?.ghost);
-                  const have = id ? player.inventory[id] ?? 0 : 0;
+                  const have = combinedHaveOf(id);
+                  const isGhost = Boolean(slot?.ghost && have <= 0);
                   const lacked = Boolean(id && !isGhost && have <= 0);
+                  const canAeOrder = Boolean(aeLinked && id && (isGhost || lacked) && aeCraftableSet.has(id));
                   const isOver = dragOverSlot === i || hoveredZone === `craft:${i}`;
                   const craftPayload: DragItemPayload | null = slot
-                    ? { source: 'craft', itemId: slot.itemId, fromSlot: i, ghost: slot.ghost }
+                    ? { source: 'craft', itemId: slot.itemId, fromSlot: i, ghost: isGhost }
                     : null;
                   return (
                     <button
@@ -381,9 +443,20 @@ export function WorkbenchDock() {
                         if (dragOverSlot === i) setDragOverSlot(null);
                       }}
                       onDrop={(e) => handleDropOnCraftSlot(e, i)}
-                      onClick={() => setSlot(i, null)}
+                      onClick={(e) => {
+                        if (canAeOrder && id && (e.shiftKey || e.ctrlKey)) {
+                          e.stopPropagation();
+                          openAe2CraftReq(id, 1);
+                          return;
+                        }
+                        setSlot(i, null);
+                      }}
                       onContextMenu={(e) => {
                         e.preventDefault();
+                        if (canAeOrder && id) {
+                          openAe2CraftReq(id, 1);
+                          return;
+                        }
                         setSlot(i, null);
                       }}
                       onMouseEnter={(e) => {
@@ -392,7 +465,11 @@ export function WorkbenchDock() {
                           showItemTooltip({
                             itemId: id,
                             count: isGhost ? undefined : have,
-                            hint: isGhost ? 'JEI 虚影（仅参考无法合成）· 点击清空' : '点击清空合成格',
+                            hint: canAeOrder
+                              ? '缺料但 AE 可自动合成 · 点 ⚡ 或右键发起 AE 下单 · 左键清空'
+                              : isGhost
+                                ? 'JEI 虚影（背包与 ME 均缺货）· 点击清空'
+                                : '点击清空合成格',
                             x: e.clientX,
                             y: e.clientY,
                           });
@@ -406,7 +483,21 @@ export function WorkbenchDock() {
                       }}
                     >
                       {id ? <ItemBadge id={id} size={30} disableTooltip /> : null}
-                      {isGhost && <span className="ghost-tag">虚影</span>}
+                      {canAeOrder && id ? (
+                        <span
+                          className="ghost-tag"
+                          style={{ background: 'rgba(56,189,248,0.88)', color: '#082f49', fontWeight: 700, cursor: 'pointer' }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openAe2CraftReq(id, 1);
+                          }}
+                          title="点击直接调用 AE 自动合成此原料"
+                        >
+                          ⚡AE
+                        </span>
+                      ) : isGhost ? (
+                        <span className="ghost-tag">虚影</span>
+                      ) : null}
                     </button>
                   );
                 })}
@@ -414,15 +505,15 @@ export function WorkbenchDock() {
               <div className="craft-arrow">⇒</div>
               <div className="craft-output-col">
                 <div className={`craft-output-slot sm ${canCraft ? 'ready' : ''}`}>
-                  {hasGhost ? (
-                    <span className="muted" style={{ fontSize: 10 }}>
-                      含虚影
-                    </span>
-                  ) : craftPreview?.output ? (
+                  {craftPreview?.output ? (
                     <>
                       <ItemBadge id={craftPreview.output.item} size={34} />
                       <span className="slot-count">{craftPreview.output.count}</span>
                     </>
+                  ) : hasGhost ? (
+                    <span className="muted" style={{ fontSize: 10 }}>
+                      含虚影
+                    </span>
                   ) : (
                     <span className="muted" style={{ fontSize: 10 }}>
                       待放入
@@ -444,10 +535,30 @@ export function WorkbenchDock() {
                   >
                     ×{Math.min(16, Math.max(2, craftPreview?.maxCraftable ?? 16))}
                   </button>
+                  {outputAeCraftable && craftPreview?.output && (
+                    <button
+                      className="mini-btn"
+                      style={{ borderColor: '#38bdf8', color: '#7dd3fc' }}
+                      onClick={() => openAe2CraftReq(craftPreview.output!.item, 1)}
+                      title="直接调用 AE2 自动合成此产物"
+                    >
+                      ⚡AE合成
+                    </button>
+                  )}
                 </div>
-                {hasGhost ? (
+                {!canCraft && firstMissingAeCraftable ? (
+                  <button
+                    type="button"
+                    className="mini-btn"
+                    style={{ fontSize: 10, padding: '1px 6px', borderColor: 'rgba(56,189,248,0.55)', color: '#7dd3fc' }}
+                    onClick={() => openAe2CraftReq(firstMissingAeCraftable.id, firstMissingAeCraftable.need)}
+                    title={`AE2 可自动合成缺失原料 ${labelOf(firstMissingAeCraftable.id)}`}
+                  >
+                    ⚡AE补缺：{labelOf(firstMissingAeCraftable.id)}
+                  </button>
+                ) : hasGhost ? (
                   <div className="text-err" style={{ fontSize: 10.5 }}>
-                    JEI 虚影不可合成
+                    缺料（虚影不可直接合成）
                   </div>
                 ) : craftPreview?.matched && craftPreview.missing && craftPreview.missing.length > 0 ? (
                   <div className="text-err" style={{ fontSize: 10.5 }}>

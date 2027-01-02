@@ -2539,8 +2539,47 @@ public class PlayerContextService {
             }
         }
 
-        // 3. Creative mode: spawn into hotbar; move displaced item cleanly back into backpack (9..35)
-        if (ctx.opLevel >= config.creativePermissionLevel && (ctx.creative || ctx.opLevel >= 2)) {
+        // 2.5. Survival (or any logged-in mode) with a bound, powered AE2 network:
+        // pull up to one real stack from ME into the hotbar instead of spawning items.
+        if (ctx.loggedIn && ae2Adapter != null && ae2Adapter.isNetworkPoweredForUse()) {
+            ResourceLocation rl = ResourceLocation.tryParse(itemId);
+            Item item = rl != null ? BuiltInRegistries.ITEM.get(rl) : Items.AIR;
+            if (item != Items.AIR) {
+                int reqCount = Math.max(1, item.getDefaultMaxStackSize());
+                ItemStack fromAe = ae2Adapter.withdrawItemStack(itemId, reqCount);
+                if (!fromAe.isEmpty()) {
+                    int target = ctx.selectedHotbar;
+                    if (!inv.getItem(target).isEmpty()) {
+                        int emptyHot = -1;
+                        for (int h = 0; h < 9; h++) {
+                            if (inv.getItem(h).isEmpty()) {
+                                emptyHot = h;
+                                break;
+                            }
+                        }
+                        if (emptyHot >= 0) {
+                            target = emptyHot;
+                        } else {
+                            ItemStack displaced = inv.getItem(target);
+                            inv.setItem(target, ItemStack.EMPTY);
+                            insertNoDrop(inv, displaced, false);
+                        }
+                    }
+                    inv.setItem(target, fromAe);
+                    ctx.selectedHotbar = target;
+                    inv.selected = target;
+                    normalizeHotbarUnique(inv);
+                    saveCurrentAccountInventory();
+                    JsonObject out = getPlayerStateJson();
+                    out.addProperty("pickedItemId", itemId);
+                    out.addProperty("pickedFromAe", true);
+                    return out;
+                }
+            }
+        }
+
+        // 3. Creative mode ONLY: spawn into hotbar; never spawn free stacks in survival mode even for OPs.
+        if (ctx.creative && ctx.opLevel >= config.creativePermissionLevel) {
             ResourceLocation rl = ResourceLocation.tryParse(itemId);
             Item item = rl != null ? BuiltInRegistries.ITEM.get(rl) : Items.AIR;
             if (item != Items.AIR) {
@@ -2792,6 +2831,35 @@ public class PlayerContextService {
     /** True when the bound ME network is online and powered, enabling AE-first pickups/virtual backpack. */
     public boolean isAe2PoweredForInventory() {
         return ae2Adapter != null && ae2Adapter.isNetworkPoweredForUse();
+    }
+
+    /** Counts an item across the unified 63-slot backpack PLUS the bound, powered AE2 ME network. */
+    public int countItemWithAe(ServerPlayer player, String itemId) {
+        long total = countItem(player, itemId);
+        if (ae2Adapter != null && ae2Adapter.isNetworkPoweredForUse()) {
+            total += ae2Adapter.countItemInBoundMe(itemId);
+        }
+        return (int) Math.min(Integer.MAX_VALUE, total);
+    }
+
+    /**
+     * Consumes an item from the unified 63-slot backpack first, then pulls any remaining quantity
+     * from the bound, powered AE2 ME network. Returns true if the full amount was consumed.
+     */
+    public boolean consumeItemWithAe(ServerPlayer player, String itemId, int amount) {
+        if (amount <= 0) return true;
+        int invHave = countItem(player, itemId);
+        int fromInv = Math.min(invHave, amount);
+        if (fromInv > 0) {
+            consumeItem(player, itemId, fromInv);
+        }
+        int rem = amount - fromInv;
+        if (rem <= 0) return true;
+        if (ae2Adapter != null && ae2Adapter.isNetworkPoweredForUse()) {
+            int fromAe = ae2Adapter.consumeFromBoundMe(itemId, rem);
+            return fromAe >= rem;
+        }
+        return false;
     }
 
     /** Attempts to insert a picked-up stack into ME; returns inserted count (0 if offline/unpowered/full). */

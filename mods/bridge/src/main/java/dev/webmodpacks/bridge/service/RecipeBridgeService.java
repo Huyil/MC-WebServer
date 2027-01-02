@@ -359,10 +359,13 @@ public class RecipeBridgeService {
         }
 
         int maxCraftable = Integer.MAX_VALUE;
+        boolean usedAe = false;
         JsonArray missing = new JsonArray();
         for (Map.Entry<String, Integer> e : reqCounts.entrySet()) {
-            int have = playerService.countItem(player, e.getKey());
+            int invHave = playerService.countItem(player, e.getKey());
+            int have = playerService.countItemWithAe(player, e.getKey());
             int need = e.getValue();
+            if (invHave < need && have >= need) usedAe = true;
             maxCraftable = Math.min(maxCraftable, have / Math.max(1, need));
             if (have < need) {
                 JsonObject m = new JsonObject();
@@ -383,6 +386,7 @@ public class RecipeBridgeService {
         out.add("output", output);
         out.addProperty("canCraft", maxCraftable >= 1);
         out.addProperty("maxCraftable", Math.min(64, maxCraftable));
+        out.addProperty("usedAe", usedAe);
         if (!missing.isEmpty()) out.add("missing", missing);
         return out;
     }
@@ -407,30 +411,52 @@ public class RecipeBridgeService {
             if (result.isEmpty()) {
                 return errorResult("Recipe has empty output");
             }
+            boolean usedAe = false;
             for (Map.Entry<String, Integer> e : reqCounts.entrySet()) {
                 int needTotal = e.getValue() * times;
-                if (playerService.countItem(player, e.getKey()) < needTotal) {
+                int invHave = playerService.countItem(player, e.getKey());
+                int totalHave = playerService.countItemWithAe(player, e.getKey());
+                if (totalHave < needTotal) {
                     return errorResult("Missing ingredient: " + e.getKey() + " (need " + needTotal + ")");
                 }
+                if (invHave < needTotal) usedAe = true;
             }
             String gridOutId = BuiltInRegistries.ITEM.getKey(result.getItem()).toString();
             int gridOutCount = result.getCount() * times;
-            if (!playerService.canFitAll(player, gridOutId, gridOutCount)) {
+            boolean fitsBackpack = playerService.canFitAll(player, gridOutId, gridOutCount);
+            if (!fitsBackpack && !playerService.isAe2PoweredForInventory()) {
                 return errorResult("背包已满，无法放入合成产物（" + gridOutId + " x" + gridOutCount + "），请先腾出空间");
             }
             for (Map.Entry<String, Integer> e : reqCounts.entrySet()) {
-                playerService.consumeItem(player, e.getKey(), e.getValue() * times);
+                playerService.consumeItemWithAe(player, e.getKey(), e.getValue() * times);
             }
             NonNullList<ItemStack> remainders = holder.value().getRemainingItems(input);
             for (ItemStack rem : remainders) {
                 if (!rem.isEmpty()) {
                     String remId = BuiltInRegistries.ITEM.getKey(rem.getItem()).toString();
-                    playerService.giveItem(player, remId, rem.getCount() * times);
+                    int remCount = rem.getCount() * times;
+                    if (playerService.canFitAll(player, remId, remCount)) {
+                        playerService.giveItem(player, remId, remCount);
+                    } else if (playerService.isAe2PoweredForInventory()) {
+                        ItemStack remStack = rem.copy();
+                        remStack.setCount(remCount);
+                        int inAe = playerService.insertPickedUpIntoAe(player, remStack);
+                        if (inAe < remCount) playerService.giveItem(player, remId, remCount - inAe);
+                    } else {
+                        playerService.giveItem(player, remId, remCount);
+                    }
                 }
             }
             String outId = BuiltInRegistries.ITEM.getKey(result.getItem()).toString();
             int outCount = result.getCount() * times;
-            playerService.giveItem(player, outId, outCount);
+            if (fitsBackpack) {
+                playerService.giveItem(player, outId, outCount);
+            } else {
+                ItemStack outStack = result.copy();
+                outStack.setCount(outCount);
+                int inAe = playerService.insertPickedUpIntoAe(player, outStack);
+                if (inAe < outCount) playerService.giveItem(player, outId, outCount - inAe);
+            }
 
             JsonArray crafted = new JsonArray();
             JsonObject c = new JsonObject();
@@ -440,6 +466,7 @@ public class RecipeBridgeService {
 
             JsonObject out = new JsonObject();
             out.addProperty("ok", true);
+            out.addProperty("usedAe", usedAe);
             out.add("crafted", crafted);
             out.add("player", playerService.getPlayerStateJson());
             return out;
@@ -462,16 +489,18 @@ public class RecipeBridgeService {
             return errorResult("Recipe has empty output");
         }
 
-        // Resolve required items from player inventory
+        // Resolve required items from player inventory + bound powered AE2 ME network
         Map<String, Integer> toConsume = new LinkedHashMap<>();
+        boolean usedAe = false;
         for (Ingredient ing : recipe.getIngredients()) {
             if (ing.isEmpty()) continue;
             String matched = null;
             for (ItemStack alt : ing.getItems()) {
                 String id = BuiltInRegistries.ITEM.getKey(alt.getItem()).toString();
                 int alreadyPlanned = toConsume.getOrDefault(id, 0);
-                if (playerService.countItem(player, id) >= alreadyPlanned + times) {
+                if (playerService.countItemWithAe(player, id) >= alreadyPlanned + times) {
                     matched = id;
+                    if (playerService.countItem(player, id) < alreadyPlanned + times) usedAe = true;
                     break;
                 }
             }
@@ -485,13 +514,21 @@ public class RecipeBridgeService {
 
         String outId = BuiltInRegistries.ITEM.getKey(result.getItem()).toString();
         int outCount = result.getCount() * times;
-        if (!playerService.canFitAll(player, outId, outCount)) {
+        boolean fitsBackpack = playerService.canFitAll(player, outId, outCount);
+        if (!fitsBackpack && !playerService.isAe2PoweredForInventory()) {
             return errorResult("背包已满，无法放入合成产物（" + outId + " x" + outCount + "），请先腾出空间");
         }
         for (Map.Entry<String, Integer> e : toConsume.entrySet()) {
-            playerService.consumeItem(player, e.getKey(), e.getValue());
+            playerService.consumeItemWithAe(player, e.getKey(), e.getValue());
         }
-        playerService.giveItem(player, outId, outCount);
+        if (fitsBackpack) {
+            playerService.giveItem(player, outId, outCount);
+        } else {
+            ItemStack outStack = result.copy();
+            outStack.setCount(outCount);
+            int inAe = playerService.insertPickedUpIntoAe(player, outStack);
+            if (inAe < outCount) playerService.giveItem(player, outId, outCount - inAe);
+        }
 
         JsonArray crafted = new JsonArray();
         JsonObject c = new JsonObject();
@@ -501,6 +538,7 @@ public class RecipeBridgeService {
 
         JsonObject out = new JsonObject();
         out.addProperty("ok", true);
+        out.addProperty("usedAe", usedAe);
         out.add("crafted", crafted);
         out.add("player", playerService.getPlayerStateJson());
         return out;
